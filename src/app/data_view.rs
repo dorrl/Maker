@@ -1,18 +1,21 @@
+mod markdown;
 mod markup;
 mod model;
 
 use super::*;
 use model::Model;
 
-pub(super) const FIRST_MODE: usize = 396;
-pub(super) const LAST_MODE: usize = FIRST_MODE + 5;
+pub(super) const FIRST_MODE: usize = 3200;
+pub(super) const LAST_MODE: usize = FIRST_MODE + MAX_EDITOR_PANES * MODES.len() - 1;
 pub(super) const TREE: usize = 402;
 pub(super) const PRETTY_EDITOR: usize = 403;
 pub(super) const EXPAND_ALL: usize = 404;
 pub(super) const COLLAPSE_ALL: usize = 405;
 const NOTICE: usize = 406;
-pub(super) const OPEN_WEB_FIRST: usize = 407;
-pub(super) const OPEN_WEB_LAST: usize = 408;
+pub(super) const EDIT_VALUE: usize = 407;
+pub(super) const TREE_INPUT: usize = 408;
+pub(super) const OPEN_WEB_FIRST: usize = 2600;
+pub(super) const OPEN_WEB_LAST: usize = OPEN_WEB_FIRST + MAX_EDITOR_PANES - 1;
 pub(super) const READY: u32 = 0x8027;
 pub(super) const TOGGLE: u32 = 0x8028;
 
@@ -26,51 +29,68 @@ pub(super) enum ViewMode {
     Raw,
     Pretty,
     Tree,
+    Image,
+    Markdown,
 }
 
-const MODES: [ViewMode; 3] = [ViewMode::Raw, ViewMode::Pretty, ViewMode::Tree];
+const MODES: [ViewMode; 5] = [
+    ViewMode::Raw,
+    ViewMode::Pretty,
+    ViewMode::Tree,
+    ViewMode::Image,
+    ViewMode::Markdown,
+];
+
+pub(super) const BUTTON_LABELS: [&str; 6] = [
+    "ui.source",
+    "data.pretty",
+    "ui.tree",
+    "image.preview",
+    "image.preview",
+    "ui.open.in.browser",
+];
 
 pub(super) fn supports(language: Language, path: Option<&Path>) -> bool {
-    matches!(language, Language::Yaml | Language::Html | Language::Xml)
-        || language == Language::Json
-            && !path
-                .and_then(Path::extension)
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonc"))
+    matches!(
+        language,
+        Language::Yaml | Language::Html | Language::Xml | Language::Markdown
+    ) || language == Language::Json
+        && !path
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonc"))
 }
 
-pub(super) fn pane_buttons(parent: Handle) -> io::Result<[[Handle; 4]; 2]> {
-    let mut groups = [[0; 4]; 2];
-    for (group, buttons) in groups.iter_mut().enumerate() {
-        for (index, text) in [
-            crate::i18n::text("ui.source"),
-            i18n::text("data.pretty"),
-            crate::i18n::text("ui.tree"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let handle = child(
-                parent,
-                FIRST_MODE + group * 3 + index,
-                "BUTTON",
-                text,
-                BS_OWNERDRAW | WS_TABSTOP,
-            )?;
-            chrome::watch_control(handle, true);
-            buttons[index] = handle;
-        }
-    }
-    for (group, buttons) in groups.iter_mut().enumerate() {
-        buttons[3] = child(
+fn supports_svg(doc: &Document) -> bool {
+    doc.git_diff.is_none() && doc.path.as_deref().is_some_and(image_view::is_svg)
+}
+
+pub(super) fn pane_buttons(
+    parent: Handle,
+    group: usize,
+) -> io::Result<[Handle; BUTTON_LABELS.len()]> {
+    let mut buttons = [0; BUTTON_LABELS.len()];
+    for (index, key) in BUTTON_LABELS.into_iter().enumerate() {
+        let id = if index < MODES.len() {
+            FIRST_MODE + group * MODES.len() + index
+        } else {
+            OPEN_WEB_FIRST + group
+        };
+        let handle = child(
             parent,
-            OPEN_WEB_FIRST + group,
+            id,
             "BUTTON",
-            crate::i18n::text("ui.open.in.browser"),
+            i18n::text(key),
             BS_OWNERDRAW | WS_TABSTOP,
         )?;
-        chrome::watch_control(buttons[3], true);
+        chrome::watch_control(handle, true);
+        buttons[index] = handle;
     }
-    Ok(groups)
+    Ok(buttons)
+}
+
+enum Parsed {
+    Structured(Model),
+    Markdown(markdown::Preview),
 }
 
 pub(super) struct View {
@@ -78,16 +98,21 @@ pub(super) struct View {
     list: Handle,
     pretty: Handle,
     notice: Handle,
-    all: [Handle; 2],
-    pending: Option<mpsc::Receiver<io::Result<Model>>>,
+    all: [Handle; 3],
+    input: Handle,
+    editing: Option<usize>,
+    editable: bool,
+    pending: Option<mpsc::Receiver<io::Result<Parsed>>>,
     data: Option<Model>,
+    markdown: Option<markdown::Preview>,
     preview_ready: bool,
+    pretty_edited: bool,
     open: Vec<bool>,
     rows: Vec<usize>,
 }
 
 impl View {
-    fn new(parent: Handle, settings: &Settings) -> io::Result<Self> {
+    fn new(parent: Handle, settings: &Settings, editable: bool) -> io::Result<Self> {
         let mut controls = Vec::new();
         let mut create = |id, class: &str, text: &str, style| {
             let control = child(parent, id, class, text, style)?;
@@ -123,7 +148,7 @@ impl View {
             chrome::watch_control(pretty, false);
             send(pretty, EM_EXLIMITTEXT, 0, 32 * 1024 * 1024);
             send(pretty, EM_SETREADONLY, 1, 0);
-            send(pretty, EM_SETEVENTMASK, 0, ENM_SCROLL);
+            send(pretty, EM_SETEVENTMASK, 0, ENM_SCROLL | ENM_CHANGE);
             let notice = create(NOTICE, "STATIC", "", SS_NOPREFIX | SS_CENTERIMAGE)?;
             let expand = create(
                 EXPAND_ALL,
@@ -137,7 +162,20 @@ impl View {
                 crate::i18n::text("ui.collapse.all"),
                 BS_OWNERDRAW | WS_TABSTOP,
             )?;
-            for button in [expand, collapse] {
+            let edit = create(
+                EDIT_VALUE,
+                "BUTTON",
+                i18n::text("data.edit.value"),
+                BS_OWNERDRAW | WS_TABSTOP,
+            )?;
+            let input = create(
+                TREE_INPUT,
+                "EDIT",
+                "",
+                WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL,
+            )?;
+            send(input, 0x00c5, model::MAX_INPUT, 0); // EM_SETLIMITTEXT
+            for button in [expand, collapse, edit] {
                 chrome::watch_control(button, true);
             }
             Ok::<Self, io::Error>(Self {
@@ -145,10 +183,15 @@ impl View {
                 list,
                 pretty,
                 notice,
-                all: [expand, collapse],
+                all: [expand, collapse, edit],
+                input,
+                editing: None,
+                editable,
                 pending: None,
                 data: None,
+                markdown: None,
                 preview_ready: false,
+                pretty_edited: false,
                 open: Vec::new(),
                 rows: Vec::new(),
             })
@@ -173,6 +216,10 @@ impl View {
         self.mode
     }
 
+    pub fn edited_pretty(&self) -> Option<Handle> {
+        self.pretty_edited.then_some(self.pretty)
+    }
+
     pub fn apply_style(&self, settings: &Settings) {
         let Some(palette) = PAINT.get() else {
             return;
@@ -183,14 +230,17 @@ impl View {
             0,
             (24 * palette.dpi / 96) as isize,
         );
-        for handle in [self.list, self.notice].into_iter().chain(self.all) {
+        for handle in [self.list, self.notice, self.input]
+            .into_iter()
+            .chain(self.all)
+        {
             set_font(handle, palette.font);
             repaint(handle);
         }
-        for (button, key) in self
-            .all
-            .into_iter()
-            .zip(["ui.expand.all", "ui.collapse.all"])
+        for (button, key) in
+            self.all
+                .into_iter()
+                .zip(["ui.expand.all", "ui.collapse.all", "data.edit.value"])
         {
             title(button, i18n::text(key));
         }
@@ -200,6 +250,11 @@ impl View {
             0,
             palette.editor_rgb as isize,
         );
+        if let Some(markdown) = &self.markdown {
+            let _ = markdown.show(self.pretty, palette);
+            repaint(self.pretty);
+            return;
+        }
         send(self.pretty, EM_SETTARGETDEVICE, 0, 1);
         let font = Some((settings.font.as_str(), settings.points));
         char_format(self.pretty, 4, palette.foreground, None, font);
@@ -212,11 +267,18 @@ impl View {
         let tree = active && self.mode == ViewMode::Tree && self.data.is_some();
         let pretty = active && self.pretty_editor().is_some();
         let message = active && !tree && !pretty;
+        let editing = tree && self.editing.is_some();
         if let Some(area) = area.filter(|_| active) {
             let px = |n: i32| n * dpi / 96;
             if tree {
                 let toolbar = px(34).min(area.height());
-                let width = px(92).min((area.width() - px(18)).max(0) / 2);
+                let count = if self.editable { 3 } else { 2 };
+                let width = px(105).min((area.width() - px(6) * (count + 1)).max(0) / count);
+                let editor_height = if editing {
+                    px(104).min((area.height() - toolbar).max(0) / 2)
+                } else {
+                    0
+                };
                 for (index, button) in self.all.into_iter().enumerate() {
                     place(
                         button,
@@ -231,8 +293,26 @@ impl View {
                     area.left,
                     area.top + toolbar,
                     area.width(),
-                    area.height() - toolbar,
+                    area.height() - toolbar - editor_height,
                 );
+                if editing {
+                    let y = area.bottom - editor_height;
+                    let label = px(23).min(editor_height);
+                    place(
+                        self.notice,
+                        area.left + px(8),
+                        y,
+                        area.width() - px(16),
+                        label,
+                    );
+                    place(
+                        self.input,
+                        area.left + px(8),
+                        y + label,
+                        area.width() - px(16),
+                        (editor_height - label - px(4)).max(0),
+                    );
+                }
             } else if pretty {
                 place(
                     self.pretty,
@@ -253,41 +333,58 @@ impl View {
         }
         show(self.list, tree);
         show(self.pretty, pretty);
-        show(self.notice, message);
-        for button in self.all {
-            show(button, tree);
+        show(self.notice, message || editing);
+        show(self.input, editing);
+        for (index, button) in self.all.into_iter().enumerate() {
+            show(button, tree && (index != 2 || self.editable));
         }
     }
 
     pub fn focus(&self) -> Option<Handle> {
         match self.mode {
             ViewMode::Raw => None,
-            ViewMode::Pretty => self.pretty_editor(),
-            ViewMode::Tree if self.data.is_some() => Some(self.list),
+            ViewMode::Pretty | ViewMode::Markdown => self.pretty_editor(),
+            ViewMode::Tree if self.data.is_some() => Some(if self.editing.is_some() {
+                self.input
+            } else {
+                self.list
+            }),
             _ => None,
         }
     }
 
     pub fn pretty_editor(&self) -> Option<Handle> {
-        (self.mode == ViewMode::Pretty && self.preview_ready).then_some(self.pretty)
+        (matches!(self.mode, ViewMode::Pretty | ViewMode::Markdown) && self.preview_ready)
+            .then_some(self.pretty)
     }
 
     fn owns(&self, handle: Handle) -> bool {
-        self.list == handle || self.pretty == handle || self.all.contains(&handle)
+        self.list == handle
+            || self.pretty == handle
+            || self.input == handle
+            || self.all.contains(&handle)
     }
 
     pub fn keyboard_controls(&self) -> impl Iterator<Item = Handle> {
-        self.all.into_iter().chain(self.focus())
+        self.all
+            .into_iter()
+            .chain(self.focus())
+            .chain((self.editing.is_some()).then_some(self.list))
     }
 
     fn start(&mut self, window: Handle, editor: Handle, language: Language) -> io::Result<()> {
-        if self.pending.is_some() || self.data.is_some() {
+        if self.pending.is_some() || self.data.is_some() || self.markdown.is_some() {
             return Ok(());
         }
+        let markdown = language == Language::Markdown;
         if editor_size(editor) > model::MAX_INPUT {
             title(
                 self.notice,
-                crate::i18n::text("ui.structured.views.are.available.for.documents.up"),
+                i18n::text(if markdown {
+                    "markdown.too_large"
+                } else {
+                    "ui.structured.views.are.available.for.documents.up"
+                }),
             );
             return Ok(());
         }
@@ -296,7 +393,11 @@ impl View {
         thread::Builder::new()
             .name("maker-structured-view".into())
             .spawn(move || {
-                let result = model::parse(&text, language);
+                let result = if markdown {
+                    markdown::Preview::parse(&text).map(Parsed::Markdown)
+                } else {
+                    model::parse(&text, language).map(Parsed::Structured)
+                };
                 if tx.send(result).is_ok() {
                     unsafe {
                         PostMessageW(window, READY, editor as usize, 0);
@@ -306,7 +407,11 @@ impl View {
         self.pending = Some(rx);
         title(
             self.notice,
-            crate::i18n::text("ui.reading.document.structure"),
+            i18n::text(if markdown {
+                "markdown.loading"
+            } else {
+                "ui.reading.document.structure"
+            }),
         );
         Ok(())
     }
@@ -314,20 +419,35 @@ impl View {
     fn receive(&mut self, settings: &Settings) -> Option<io::Result<()>> {
         let parsed = self.pending.as_ref()?.try_recv().ok()?;
         self.pending = None;
-        Some(parsed.map(|model| {
-            self.open = vec![false; model.entries.len()];
-            for &root in &model.roots {
-                self.open[root] = true;
+        Some(parsed.and_then(|parsed| {
+            match parsed {
+                Parsed::Structured(model) => {
+                    self.open = vec![false; model.entries.len()];
+                    for &root in &model.roots {
+                        self.open[root] = true;
+                    }
+                    self.data = Some(model);
+                    self.rebuild(None, 0);
+                }
+                Parsed::Markdown(markdown) => self.markdown = Some(markdown),
             }
-            self.data = Some(model);
-            self.rebuild(None, 0);
-            self.prepare(settings);
+            self.prepare(settings)
         }))
     }
 
-    fn prepare(&mut self, settings: &Settings) {
-        if self.mode != ViewMode::Pretty || self.preview_ready {
-            return;
+    fn prepare(&mut self, settings: &Settings) -> io::Result<()> {
+        if self.preview_ready {
+            return Ok(());
+        }
+        if self.mode == ViewMode::Markdown {
+            if let (Some(markdown), Some(palette)) = (&self.markdown, PAINT.get()) {
+                markdown.show(self.pretty, palette)?;
+                self.preview_ready = true;
+            }
+            return Ok(());
+        }
+        if self.mode != ViewMode::Pretty {
+            return Ok(());
         }
         if let Some(model) = &self.data {
             if let Some(text) = &model.pretty {
@@ -335,6 +455,9 @@ impl View {
                 select(self.pretty, 0, 0);
                 self.preview_ready = true;
                 self.apply_style(settings);
+                send(self.pretty, EM_SETREADONLY, usize::from(!self.editable), 0);
+                send(self.pretty, EM_EMPTYUNDOBUFFER, 0, 0);
+                send(self.pretty, EM_SETMODIFY, 0, 0);
             } else {
                 title(
                     self.notice,
@@ -342,6 +465,7 @@ impl View {
                 );
             }
         }
+        Ok(())
     }
 
     fn rebuild(&mut self, selected_node: Option<usize>, top: usize) {
@@ -478,7 +602,7 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        for control in [self.list, self.pretty, self.notice]
+        for control in [self.list, self.pretty, self.notice, self.input]
             .into_iter()
             .chain(self.all)
         {
@@ -490,23 +614,185 @@ impl Drop for View {
 }
 
 impl App {
+    fn replace_structured_source(&mut self, index: usize, text: &str) {
+        let editor = self.documents[index].editor;
+        let previous = selection(editor);
+        let mut scroll = Point::default();
+        send(editor, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
+        self.invalidate_editor_styles(editor);
+        send(editor, EM_STOPGROUPTYPING, 0, 0);
+        select(editor, 0, -1);
+        replace_selection(editor, text);
+        send(editor, EM_STOPGROUPTYPING, 0, 0);
+        select(editor, previous.start, previous.end);
+        send(editor, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
+        self.record_text_edit(index);
+    }
+
+    pub(super) fn pretty_changed(&mut self, sender: Handle) {
+        let Some(index) = self.documents.iter().position(|doc| {
+            doc.data_view.as_ref().is_some_and(|view| {
+                view.pretty == sender
+                    && view.editable
+                    && view.mode == ViewMode::Pretty
+                    && view.preview_ready
+            })
+        }) else {
+            return;
+        };
+        let doc = &mut self.documents[index];
+        doc.data_view.as_mut().unwrap().pretty_edited = true;
+        doc.revision = doc.revision.wrapping_add(1);
+        self.update_document_dirty(index);
+        self.queue_session_save();
+    }
+
+    pub(super) fn sync_pretty_to_source(&mut self, index: usize) {
+        let doc = &self.documents[index];
+        let Some(view) = doc.data_view.as_ref().filter(|view| view.pretty_edited) else {
+            return;
+        };
+        let text = editor_text(view.pretty);
+        let baseline = view.data.as_ref().and_then(|data| data.pretty.as_deref());
+        let changed = baseline != Some(text.as_str()) && text != editor_text(doc.editor);
+        let view = self.documents[index].data_view.as_mut().unwrap();
+        view.pretty_edited = false;
+        if changed {
+            view.data = None;
+            view.pending = None;
+            self.replace_structured_source(index, &text);
+        } else {
+            self.update_document_dirty(index);
+        }
+    }
+
+    pub(super) fn start_tree_edit(
+        &mut self,
+        list: Handle,
+        row: usize,
+        allow_container: bool,
+    ) -> bool {
+        let Some(index) = self.documents.iter().position(|doc| {
+            doc.data_view
+                .as_ref()
+                .is_some_and(|view| view.list == list && view.editable)
+        }) else {
+            return false;
+        };
+        let doc = &mut self.documents[index];
+        let view = doc.data_view.as_mut().unwrap();
+        if view.editing.is_some() {
+            unsafe { SetFocus(view.input) };
+            return true;
+        }
+        let Some((&id, model)) = view.rows.get(row).zip(view.data.as_ref()) else {
+            return false;
+        };
+        if model.entries[id].expandable(id) && !allow_container {
+            return false;
+        }
+        let Some(edit) = model.entries[id].edit.as_ref() else {
+            return false;
+        };
+        let source = editor_text(doc.editor);
+        title(view.input, &edit.input(&source).replace('\n', "\r\n"));
+        title(view.notice, i18n::text("data.edit.hint"));
+        view.editing = Some(id);
+        let input = view.input;
+        send(list, LB_SETCURSEL, row, 0);
+        self.layout();
+        unsafe { SetFocus(input) };
+        send(input, 0x00b1, 0, -1); // EM_SETSEL
+        true
+    }
+
+    pub(super) fn edit_selected_tree_value(&mut self, button: Handle) {
+        self.data_view_focus(button);
+        if let Some((list, row)) = self
+            .active
+            .and_then(|index| self.documents[index].data_view.as_ref())
+            .and_then(|view| view.selected().map(|(row, _)| (view.list, row)))
+            && !self.start_tree_edit(list, row, true)
+        {
+            self.report(i18n::text("data.edit.select_value"));
+        }
+    }
+
+    pub(super) fn commit_tree_edit(&mut self, index: usize) -> io::Result<()> {
+        let doc = &self.documents[index];
+        let Some((view, id)) = doc
+            .data_view
+            .as_ref()
+            .and_then(|view| view.editing.map(|id| (view, id)))
+        else {
+            return Ok(());
+        };
+        let source = editor_text(doc.editor);
+        let input = caption(view.input).replace("\r\n", "\n");
+        let edit = view
+            .data
+            .as_ref()
+            .and_then(|data| data.entries.get(id))
+            .and_then(|entry| entry.edit.as_ref())
+            .ok_or_else(|| io::Error::other(i18n::text("data.edit.missing")))?;
+        if input != edit.input(&source) {
+            let text = edit.apply(&source, &input)?;
+            let data = model::parse(&text, doc.language)?;
+            let previous_end = (doc.language == Language::Json)
+                .then(|| view.data.as_ref().unwrap().entries[id].end);
+            let list = view.list;
+            let top = send(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+            let view = self.documents[index].data_view.as_mut().unwrap();
+            view.preview_ready = false;
+            if let Some(end) = previous_end {
+                let count = data.entries[id].end - (id + 1);
+                view.open
+                    .splice(id + 1..end, std::iter::repeat_n(false, count));
+            }
+            view.open.resize(data.entries.len(), false);
+            view.data = Some(data);
+            view.rebuild(Some(id), top);
+            self.replace_structured_source(index, &text);
+        }
+        self.documents[index].data_view.as_mut().unwrap().editing = None;
+        self.layout();
+        Ok(())
+    }
+
     pub(super) fn layout_data_buttons(&self, group: usize, area: Rect, visible: bool) -> i32 {
-        let active = self.group_document(group).is_some_and(|index| {
-            let doc = &self.documents[index];
-            doc.browser.is_none() && supports(doc.language, doc.path.as_deref())
-        });
-        let web = active
-            && self.group_document(group).is_some_and(|index| {
-                let doc = &self.documents[index];
-                doc.language == Language::Html && (doc.path.is_some() || doc.response_url.is_some())
+        let doc = self
+            .group_document(group)
+            .map(|index| &self.documents[index])
+            .filter(|doc| {
+                doc.browser.is_none()
+                    && !doc.is_raster()
+                    && supports(doc.language, doc.path.as_deref())
             });
-        let count = if web { 4 } else { 3 };
+        let markdown = doc.is_some_and(|doc| doc.language == Language::Markdown);
+        let structured = doc.is_some() && !markdown;
+        let svg = doc.is_some_and(supports_svg);
+        let web = doc.is_some_and(|doc| {
+            doc.language == Language::Html && (doc.path.is_some() || doc.response_url.is_some())
+        });
+        let buttons = [
+            (48, doc.is_some()),
+            (88, structured),
+            (45, structured),
+            (80, svg),
+            (80, markdown),
+            (130, web),
+        ];
+        let count = buttons
+            .iter()
+            .filter(|(_, enabled)| *enabled)
+            .count()
+            .max(1) as i32;
         let margin = self.px(5).min(area.width());
         let max_width = (area.width() - margin) / count;
         let mut x = area.right - margin;
-        for (index, width) in [48, 88, 45, 130].into_iter().enumerate().rev() {
-            let button = self.data_buttons[group][index];
-            let show_button = visible && active && max_width > 0 && (index != 3 || web);
+        for (index, (width, enabled)) in buttons.into_iter().enumerate().rev() {
+            let button = self.editor_panes[group].data_buttons[index];
+            let show_button = visible && doc.is_some() && max_width > 0 && enabled;
             if show_button {
                 let width = self.px(width).min(max_width);
                 x -= width;
@@ -514,7 +800,11 @@ impl App {
             }
             show(button, show_button);
         }
-        if active { x - area.left } else { area.width() }
+        if doc.is_some() {
+            x - area.left
+        } else {
+            area.width()
+        }
     }
 
     pub(super) fn open_markup_in_browser(&self, group: usize) -> io::Result<()> {
@@ -540,16 +830,16 @@ impl App {
 
     pub(super) fn data_mode_selected(&self, id: usize) -> bool {
         let slot = id - FIRST_MODE;
-        self.group_document(slot / 3)
-            .is_some_and(|index| self.documents[index].data_mode() == MODES[slot % 3])
+        self.group_document(slot / MODES.len())
+            .is_some_and(|index| self.documents[index].data_mode() == MODES[slot % MODES.len()])
     }
 
     pub(super) fn change_data_mode(&mut self, id: usize) -> io::Result<()> {
         let slot = id - FIRST_MODE;
-        let Some(index) = self.group_document(slot / 3) else {
+        let Some(index) = self.group_document(slot / MODES.len()) else {
             return Ok(());
         };
-        self.change_document_data_mode(index, MODES[slot % 3])
+        self.change_document_data_mode(index, MODES[slot % MODES.len()])
     }
 
     pub(super) fn change_document_data_mode(
@@ -558,25 +848,67 @@ impl App {
         mode: ViewMode,
     ) -> io::Result<()> {
         let doc = &self.documents[index];
-        if doc.browser.is_some() || !supports(doc.language, doc.path.as_deref()) {
+        if doc.browser.is_some() || doc.is_raster() || !supports(doc.language, doc.path.as_deref())
+        {
+            return Ok(());
+        }
+        if mode == ViewMode::Image && !supports_svg(doc) {
+            return Ok(());
+        }
+        if mode != ViewMode::Raw
+            && (mode == ViewMode::Markdown) != (doc.language == Language::Markdown)
+        {
+            return Ok(());
+        }
+        if doc.data_mode() != mode {
+            self.commit_tree_edit(index)?;
+            self.sync_pretty_to_source(index);
+        } else if mode == ViewMode::Pretty
+            && doc
+                .data_view
+                .as_ref()
+                .is_some_and(|view| view.preview_ready)
+        {
+            self.activate(index, true);
             return Ok(());
         }
         self.dismiss_completion();
         let doc = &mut self.documents[index];
-        if mode != ViewMode::Raw && doc.data_view.is_none() {
-            doc.data_view = Some(View::new(self.window, &self.settings)?);
-        }
-        if let Some(view) = doc.data_view.as_mut() {
-            view.mode = mode;
-            if mode != ViewMode::Raw {
-                view.start(self.window, doc.editor, doc.language)?;
-                view.prepare(&self.settings);
+        if mode == ViewMode::Image {
+            if doc.image.is_none() {
+                doc.image = Some(image_view::View::svg(self.window)?);
             }
+            if let Some(view) = &mut doc.data_view {
+                view.mode = ViewMode::Raw;
+            }
+        } else {
+            if mode != ViewMode::Raw && doc.data_view.is_none() {
+                doc.data_view = Some(View::new(
+                    self.window,
+                    &self.settings,
+                    !doc.is_preview() && doc.language != Language::Markdown,
+                )?);
+            }
+            if let Some(view) = doc.data_view.as_mut() {
+                if mode != ViewMode::Raw {
+                    view.start(self.window, doc.editor, doc.language)?;
+                }
+                let previous = std::mem::replace(&mut view.mode, mode);
+                if mode != ViewMode::Raw
+                    && let Err(error) = view.prepare(&self.settings)
+                {
+                    view.mode = previous;
+                    return Err(error);
+                }
+            }
+            doc.image = None;
         }
         self.activate(index, true);
         self.redraw_terminal();
-        for button in self.data_buttons.into_iter().flatten() {
-            repaint(button);
+        for pane in &self.editor_panes {
+            for button in pane.data_buttons {
+                repaint(button);
+            }
         }
         Ok(())
     }
@@ -607,9 +939,9 @@ impl App {
         if self.active == Some(index)
             && self.documents[index].data_mode() != ViewMode::Raw
             && self
-                .data_buttons
-                .into_iter()
-                .flatten()
+                .editor_panes
+                .iter()
+                .flat_map(|pane| pane.data_buttons)
                 .any(|button| button == unsafe { GetFocus() })
         {
             self.focus_editor();
@@ -649,8 +981,39 @@ impl App {
     }
 
     pub(super) fn keyboard_data_view(&mut self, handle: Handle, key: i32) -> bool {
-        if !matches!(key, 13 | 0x25 | 0x27) {
+        if let Some(index) = self.documents.iter().position(|doc| {
+            doc.data_view
+                .as_ref()
+                .is_some_and(|view| view.input == handle)
+        }) {
+            match key {
+                13 if unsafe { GetKeyState(0x10) >= 0 } => {
+                    if let Err(error) = self.commit_tree_edit(index) {
+                        self.report(&error.to_string());
+                        return true;
+                    }
+                }
+                0x1b => {
+                    self.documents[index].data_view.as_mut().unwrap().editing = None;
+                    self.layout();
+                }
+                _ => return false,
+            }
+            self.focus_editor();
+            return true;
+        }
+        if !matches!(key, 13 | 0x25 | 0x27 | 0x71) {
             return false;
+        }
+        if key == 0x71
+            && let Some(row) = self
+                .documents
+                .iter()
+                .filter_map(|doc| doc.data_view.as_ref())
+                .find(|view| view.list == handle)
+                .and_then(|view| view.selected().map(|(row, _)| row))
+        {
+            return self.start_tree_edit(handle, row, true);
         }
         let Some(view) = self
             .documents
@@ -691,5 +1054,75 @@ impl App {
         } else {
             fill(item.dc, item.rect, palette.background);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_editable_data_views(&mut self) -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("maker-structured-edit-{}.json", std::process::id()));
+        let source = r#"{"count":1,"keep":"한글"}"#;
+        fs::write(&path, source)?;
+        self.open_path(&path)?;
+        let index = self.active.unwrap();
+        let editor = self.documents[index].editor;
+        let wait_for = |app: &mut App, mode: ViewMode| -> io::Result<Handle> {
+            app.change_document_data_mode(index, mode)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                app.complete_data_view(editor);
+                if let Some(handle) = app.documents[index]
+                    .data_view
+                    .as_ref()
+                    .and_then(View::focus)
+                {
+                    return Ok(handle);
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "data view was not ready"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let pretty = wait_for(self, ViewMode::Pretty)?;
+        self.change_document_data_mode(index, ViewMode::Raw)?;
+        assert_eq!(editor_text(editor), source);
+        assert!(!self.documents[index].modified());
+        wait_for(self, ViewMode::Pretty)?;
+
+        let change_pretty = |app: &mut App, control, old: char, new: &str| {
+            let text = editor_text(control);
+            let off = crate::text::wide_offset(&text, text.find(old).unwrap());
+            select(control, off, off + 1);
+            replace_selection(control, new);
+            app.pretty_changed(control);
+        };
+        change_pretty(self, pretty, '1', "2");
+        assert_eq!(self.documents[index].content_editor(), pretty);
+        assert!(self.documents[index].modified());
+        assert!(editor_text(pretty).contains("\"count\": 2"));
+
+        let list = wait_for(self, ViewMode::Tree)?;
+        assert!(editor_text(editor).contains("\"count\": 2"));
+        assert!(self.start_tree_edit(list, 1, false));
+        let input = self.documents[index].data_view.as_ref().unwrap().input;
+        assert_eq!(caption(input), "2");
+        title(input, "]");
+        assert!(self.commit_tree_edit(index).is_err());
+        assert!(editor_text(editor).contains("\"count\": 2"));
+        title(input, "42");
+        self.commit_tree_edit(index)?;
+        assert!(editor_text(editor).contains("\"count\": 42"));
+        assert!(!is_shown(input));
+
+        let pretty = wait_for(self, ViewMode::Pretty)?;
+        change_pretty(self, pretty, '4', "7");
+        assert!(self.save_document(index, false)?);
+        assert!(!self.documents[index].modified());
+        assert!(fs::read_to_string(&path)?.contains("\"count\": 72"));
+        self.change_document_data_mode(index, ViewMode::Raw)?;
+        assert!(editor_text(editor).contains("\"keep\": \"한글\""));
+        self.remove_document(index, false);
+        fs::remove_file(path)
     }
 }

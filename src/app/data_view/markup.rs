@@ -3,8 +3,27 @@ use std::{fmt::Write, io};
 use roxmltree::{Document, Node as XmlNode, ParsingOptions};
 use scraper::{ElementRef, Html, Node};
 
-use super::model::{Entry, MAX_NODES, Model, Output, check_budget, indent, preview};
+use super::model::{Edit, Entry, MAX_NODES, Model, Output, check_budget, indent, preview};
 use crate::text::{Color, Language};
+
+pub(super) fn edit_html(
+    source: &str,
+    id: ego_tree::NodeId,
+    attribute: Option<usize>,
+    input: &str,
+) -> io::Result<String> {
+    let mut document = Html::parse_document(source);
+    let missing = || io::Error::other(crate::i18n::text("data.edit.missing"));
+    let mut node = document.tree.get_mut(id).ok_or_else(missing)?;
+    match (node.value(), attribute) {
+        (Node::Element(element), Some(attribute)) => {
+            element.attrs.get_mut(attribute).ok_or_else(missing)?.1 = input.into();
+        }
+        (Node::Text(text), None) => text.text = input.into(),
+        _ => return Err(missing()),
+    }
+    Ok(document.html())
+}
 
 pub(super) fn parse(code: &str, language: Language) -> io::Result<Model> {
     let mut entries = Vec::new();
@@ -73,6 +92,7 @@ fn row(
         depth,
         parent,
         end: index + 1,
+        edit: None,
     });
     Ok(index)
 }
@@ -96,8 +116,8 @@ fn html_tree(
         depth,
         parent,
     )?;
-    for (name, value) in element.value().attrs() {
-        row(
+    for (attribute, (name, value)) in element.value().attrs().enumerate() {
+        let index = row(
             entries,
             format!("@{name}"),
             value.to_owned(),
@@ -105,11 +125,16 @@ fn html_tree(
             depth + 1,
             Some(id),
         )?;
+        entries[index].edit = Some(Edit::Html {
+            node: element.id(),
+            attribute: Some(attribute),
+            value: value.to_owned(),
+        });
     }
     for child in element.children() {
         match child.value() {
             Node::Text(text) if !text.trim().is_empty() => {
-                row(
+                let index = row(
                     entries,
                     String::new(),
                     text.trim().to_owned(),
@@ -117,6 +142,11 @@ fn html_tree(
                     depth + 1,
                     Some(id),
                 )?;
+                entries[index].edit = Some(Edit::Html {
+                    node: child.id(),
+                    attribute: None,
+                    value: text.to_string(),
+                });
             }
             Node::Comment(comment) => {
                 row(
@@ -274,15 +304,35 @@ fn xml_tree(
         } else {
             Color::String
         };
-        return row(
+        let range = node.range();
+        let id = row(
             entries,
             String::new(),
-            code[node.range()].to_owned(),
+            code[range.clone()].to_owned(),
             color,
             depth,
             parent,
-        )
-        .map(|_| ());
+        )?;
+        if node.is_text()
+            && let Some(value) = node.text()
+            && let Some(parent) = node.parent()
+            && let Some(end) = if let Some(next) = node.next_sibling() {
+                Some(next.range().start)
+            } else {
+                code[parent.range()]
+                    .rfind("</")
+                    .map(|end| parent.range().start + end)
+            }
+            && range.start > parent.range().start
+            && (range.end..parent.range().end).contains(&end)
+        {
+            entries[id].edit = Some(Edit::Xml {
+                range: range.start..end,
+                value: value.to_owned(),
+                attribute: false,
+            });
+        }
+        return Ok(());
     };
     for attr in node.attributes() {
         let prefix = attr.namespace().and_then(|ns| node.lookup_prefix(ns));
@@ -290,7 +340,7 @@ fn xml_tree(
             || format!("@{}", attr.name()),
             |prefix| format!("@{prefix}:{}", attr.name()),
         );
-        row(
+        let index = row(
             entries,
             name,
             attr.value().to_owned(),
@@ -298,6 +348,11 @@ fn xml_tree(
             depth + 1,
             Some(id),
         )?;
+        entries[index].edit = Some(Edit::Xml {
+            range: attr.range_value(),
+            value: attr.value().to_owned(),
+            attribute: true,
+        });
     }
     for child in node.children() {
         if !child.is_text() || child.text().is_some_and(|text| !text.trim().is_empty()) {
@@ -357,6 +412,60 @@ fn xml_print(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_edits_escape_markup_values_and_keep_other_content() {
+        let code = r#"<!DOCTYPE html><!--note--><p title="old">Hello <em>world</em></p>"#;
+        let parsed = parse(code, Language::Html).unwrap();
+        let edit = parsed
+            .entries
+            .iter()
+            .find(|entry| entry.key == "@title")
+            .unwrap()
+            .edit
+            .as_ref()
+            .unwrap();
+        let code = edit.apply(code, "A & \"B\"").unwrap();
+        assert!(code.contains("title=\"A &amp; &quot;B&quot;\""));
+        assert!(code.contains("<!--note-->"));
+        let parsed = parse(&code, Language::Html).unwrap();
+        let edit = parsed
+            .entries
+            .iter()
+            .find(|entry| entry.value == "Hello")
+            .unwrap()
+            .edit
+            .as_ref()
+            .unwrap();
+        let code = edit.apply(&code, "한글 <ok> ").unwrap();
+        assert!(code.contains("한글 &lt;ok&gt; <em>world</em>"));
+        let xml = "<root name='old'><!--keep-->one<![CDATA[example]]>two</root>";
+        let parsed = parse(xml, Language::Xml).unwrap();
+        let attribute = parsed
+            .entries
+            .iter()
+            .find(|entry| entry.key == "@name")
+            .unwrap()
+            .edit
+            .as_ref()
+            .unwrap();
+        let revised = attribute.apply(xml, "a'b < c").unwrap();
+        assert_eq!(
+            revised,
+            "<root name='a&apos;b &lt; c'><!--keep-->one<![CDATA[example]]>two</root>"
+        );
+        let text = parsed.entries.last().unwrap().edit.as_ref().unwrap();
+        let revised = text.apply(xml, "a < b").unwrap();
+        assert_eq!(
+            Document::parse(&revised)
+                .unwrap()
+                .root_element()
+                .children()
+                .find(XmlNode::is_text)
+                .and_then(|node| node.text()),
+            Some("a < b")
+        );
+    }
     #[test]
     fn html_keeps_inline_text_and_handles_implied_tags() {
         let result = parse("<!doctype html><main><p>Hi <strong>there</strong><p>Again<script>if (a < b) a++;</script></main>", Language::Html).unwrap();

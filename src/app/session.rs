@@ -1,13 +1,19 @@
+use super::panes::PaneTree;
 use super::*;
 use std::{
+    collections::HashMap,
     ffi::OsString,
     io::{BufReader, BufWriter, Read, Write},
     os::windows::ffi::{OsStrExt, OsStringExt},
 };
 
 const MAGIC: &[u8] = b"MAKER-SESSION\x01";
+const PANE_APPENDIX: u8 = b'P';
+const PANE_APPENDIX_VERSION: u8 = 1;
+const TERMINAL_LAYOUT_APPENDIX: u8 = b'T';
 const MAX_ITEMS: usize = 16_384;
 const MAX_BUFFER: usize = 64 * 1024 * 1024;
+const MAX_IMAGE_DRAFT: usize = 176 * 1024 * 1024;
 const MAX_SESSION: u64 = 256 * 1024 * 1024;
 pub(super) const TIMER: usize = 4;
 
@@ -40,6 +46,97 @@ struct Session {
     secondary: Option<PathBuf>,
     fullscreen: bool,
     groups: Vec<usize>,
+    editor_panes: Option<EditorLayout>,
+}
+
+struct EditorLayout {
+    tree: PaneTree,
+    groups: Vec<usize>,
+    selected: Vec<Option<usize>>,
+}
+
+impl EditorLayout {
+    fn legacy(state: &Session) -> Self {
+        let mut tree = PaneTree::new(0);
+        let mut groups = vec![0; state.open.len()];
+        let mut selected = vec![state.active];
+        if let (Some(active), Some(other)) = (state.active, state.other)
+            && active != other
+            && active < groups.len()
+            && other < groups.len()
+        {
+            let (stacked, ratio, _) = state.editor_layout.unwrap_or((false, 50, 50));
+            tree.split(0, 1, 0, stacked, true);
+            tree.set_ratio(0, ratio);
+            for (group, legacy) in groups.iter_mut().zip(&state.groups) {
+                *group = *legacy;
+            }
+            groups[active] = usize::from(state.active_right);
+            groups[other] = usize::from(!state.active_right);
+            selected = vec![Some(active), Some(other)];
+            if state.active_right {
+                selected.swap(0, 1);
+            }
+        }
+        Self {
+            tree,
+            groups,
+            selected,
+        }
+    }
+
+    fn prune(&mut self, present: &HashSet<usize>) {
+        if present.is_empty() {
+            self.tree = PaneTree::new(0);
+            return;
+        }
+        for pane in self.tree.groups() {
+            if !present.contains(&pane) {
+                self.tree.remove(pane);
+            }
+        }
+    }
+
+    fn write(&self, writer: &mut impl Write) -> io::Result<()> {
+        write_pane_tree(writer, &self.tree)?;
+        write_u32(writer, self.groups.len())?;
+        for &group in &self.groups {
+            write_u32(writer, group)?;
+        }
+        write_u32(writer, self.selected.len())?;
+        for &selected in &self.selected {
+            write_index(writer, selected)?;
+        }
+        Ok(())
+    }
+
+    fn read(reader: &mut impl Read, documents: usize) -> io::Result<Self> {
+        let mut remaining = MAX_EDITOR_PANES * 2 - 1;
+        let mut panes = HashSet::new();
+        let mut dividers = HashSet::new();
+        let tree = read_pane_tree(reader, &mut remaining, &mut panes, &mut dividers)?;
+        if read_count(reader, MAX_ITEMS)? != documents {
+            return Err(invalid());
+        }
+        let mut groups = Vec::with_capacity(documents);
+        for _ in 0..documents {
+            let group = read_u32(reader)?;
+            if !panes.contains(&group) {
+                return Err(invalid());
+            }
+            groups.push(group);
+        }
+        let count = read_count(reader, MAX_EDITOR_PANES)?;
+        let mut selected = Vec::with_capacity(count);
+        for group in 0..count {
+            selected.push(read_index(reader)?.filter(|&index| groups.get(index) == Some(&group)));
+        }
+        Ok(Self {
+            tree,
+            groups,
+            selected,
+        })
+    }
 }
 
 impl App {
@@ -61,28 +158,79 @@ impl App {
         }
         if self.fresh_window
             && self.root.is_none()
-            && !self.documents.iter().any(|doc| {
-                !doc.is_preview()
-                    && (session_path(doc).is_some() || send(doc.editor, EM_GETMODIFY, 0, 0) != 0)
-            })
+            && !self
+                .documents
+                .iter()
+                .any(|doc| !doc.is_preview() && (session_path(doc).is_some() || doc.modified()))
         {
             return Ok(());
         }
         let save = |doc: &Document| {
             !doc.is_preview() && (doc.browser.is_none() || session_path(doc).is_some())
         };
-        let saved_index = |index: Option<usize>| {
-            index
-                .filter(|&i| save(&self.documents[i]))
-                .map(|i| self.documents[..i].iter().filter(|doc| save(doc)).count())
+        let docs: Vec<_> = self.documents.iter().filter(|doc| save(doc)).collect();
+        let saved_indices: HashMap<_, _> = docs
+            .iter()
+            .enumerate()
+            .map(|(index, doc)| (doc.editor, index))
+            .collect();
+        let mut selected = vec![None; self.editor_panes.len()];
+        for (index, doc) in docs.iter().enumerate() {
+            selected[doc.group] = Some(index);
+        }
+        for (group, pane) in self.editor_panes.iter().enumerate() {
+            if let Some(index) = pane
+                .selected
+                .and_then(|handle| saved_indices.get(&handle).copied())
+                .filter(|&index| docs[index].group == group)
+            {
+                selected[group] = Some(index);
+            }
+        }
+        let mut editor_panes = EditorLayout {
+            tree: self.dock.tree.clone(),
+            groups: docs.iter().map(|doc| doc.group).collect(),
+            selected,
         };
-        let active = saved_index(self.active);
-        let other = saved_index(self.other);
+        editor_panes.prune(&editor_panes.groups.iter().copied().collect());
+        let groups = editor_panes.tree.groups();
+        let active = self
+            .active
+            .and_then(|index| saved_indices.get(&self.documents[index].editor).copied())
+            .or_else(|| {
+                groups
+                    .iter()
+                    .find_map(|&group| editor_panes.selected.get(group).copied().flatten())
+            })
+            .or_else(|| (!docs.is_empty()).then_some(0));
+        let mut legacy_layout = (false, 50, self.dock.sidebar_ratio);
+        let mut legacy_groups = vec![0; docs.len()];
+        let (other, active_right) = if let (Some(active), [first, second]) =
+            (active, groups.as_slice())
+            && let PaneTree::Split { stacked, ratio, .. } = &editor_panes.tree
+        {
+            legacy_layout = (*stacked, *ratio, self.dock.sidebar_ratio);
+            let right = docs[active].group == *second;
+            let other_group = if right { *first } else { *second };
+            legacy_groups = docs
+                .iter()
+                .map(|doc| usize::from(doc.group == *second))
+                .collect();
+            let companion = editor_panes
+                .selected
+                .get(other_group)
+                .copied()
+                .flatten()
+                .or_else(|| docs.iter().position(|doc| doc.group == other_group));
+            (companion, right)
+        } else {
+            (None, false)
+        };
         let mut state = Session {
             root: self.root.clone(),
-            active: active.or(other),
-            other: other.filter(|_| active.is_some()),
-            active_right: self.active_right && active.is_some() && other.is_some(),
+            active,
+            other,
+            active_right,
             sidebar: self.sidebar,
             expanded: self.expanded.iter().cloned().collect(),
             selected: self.explorer_selection.clone(),
@@ -103,8 +251,9 @@ impl App {
             git_view: self.git.open,
             window: self.fullscreen.or_else(|| window_placement(self.window)),
             fullscreen: self.fullscreen.is_some(),
-            groups: Vec::new(),
-            editor_layout: Some((self.dock.stacked, self.dock.ratio, self.dock.sidebar_ratio)),
+            groups: legacy_groups,
+            editor_layout: Some(legacy_layout),
+            editor_panes: Some(editor_panes),
             secondary: self
                 .secondary_browser
                 .as_ref()
@@ -113,21 +262,28 @@ impl App {
             open: Vec::new(),
         };
         state.recent.reverse();
-        for doc in self.documents.iter().filter(|doc| save(doc)) {
-            state.groups.push(doc.group);
+        for doc in docs {
+            let editor = doc.content_editor();
             let mut scroll = Point::default();
-            send(
-                doc.editor,
-                EM_GETSCROLLPOS,
-                0,
-                &mut scroll as *mut _ as isize,
-            );
+            send(editor, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
+            let draft = if !doc.modified() {
+                None
+            } else if doc.is_raster() {
+                let raster = doc
+                    .image
+                    .as_ref()
+                    .and_then(|view| view.raster.as_ref())
+                    .expect("dirty image pixels");
+                Some(raster.draft()?)
+            } else {
+                Some(editor_text(editor))
+            };
             state.open.push(Entry {
                 path: session_path(doc).map(Path::to_owned),
                 label: doc.label.clone(),
-                draft: (send(doc.editor, EM_GETMODIFY, 0, 0) != 0).then(|| editor_text(doc.editor)),
+                draft,
                 encoding: doc.encoding,
-                position: selection(doc.editor),
+                position: selection(editor),
                 scroll,
             });
         }
@@ -158,6 +314,15 @@ impl App {
                 return false;
             }
         };
+        self.restore_session_state(state)
+    }
+
+    fn restore_session_state(&mut self, mut state: Session) -> bool {
+        let editor_panes = state
+            .editor_panes
+            .take()
+            .unwrap_or_else(|| EditorLayout::legacy(&state));
+        let keep_empty_tabs = editor_panes.tree.groups().len() > 1;
         if let Some(saved) = state.window {
             position_main_window(self.window, saved);
             if state.fullscreen {
@@ -183,8 +348,21 @@ impl App {
         let mut positions = Vec::new();
         let mut skipped = 0;
         for entry in state.open {
-            if entry.path.is_none() && entry.draft.is_none() {
+            if entry.path.is_none() && entry.draft.is_none() && !keep_empty_tabs {
                 index_map.push(None);
+                continue;
+            }
+            if let Some(draft) = entry
+                .draft
+                .as_deref()
+                .filter(|draft| image_view::is_draft(draft))
+            {
+                let before = self.documents.len();
+                let opened = image_view::read_draft(draft)
+                    .and_then(|raster| self.add_raster_draft(entry.path, entry.label, raster))
+                    .is_ok();
+                index_map.push(opened.then_some(before));
+                skipped += usize::from(!opened);
                 continue;
             }
             if entry.draft.is_none()
@@ -192,6 +370,18 @@ impl App {
             {
                 let before = self.documents.len();
                 let opened = self.add_browser(folder.clone(), true).is_ok();
+                index_map.push(opened.then_some(before));
+                skipped += usize::from(!opened);
+                continue;
+            }
+            if entry.draft.is_none()
+                && let Some(path) = entry
+                    .path
+                    .as_ref()
+                    .filter(|path| image_view::is_raster(path))
+            {
+                let before = self.documents.len();
+                let opened = self.add_raster_document(path.clone(), entry.label).is_ok();
                 index_map.push(opened.then_some(before));
                 skipped += usize::from(!opened);
                 continue;
@@ -222,22 +412,17 @@ impl App {
                 skipped += 1;
             }
         }
-        let resolve = |index: Option<usize>| index.and_then(|i| *index_map.get(i)?);
-        self.active = resolve(state.active).or(self.active);
-        self.other = resolve(state.other).filter(|index| self.active != Some(*index));
-        self.active_right = state.active_right && self.other.is_some();
-        if let (Some(active), Some(other)) = (self.active, self.other) {
-            for (saved, loaded) in index_map.iter().enumerate() {
-                if let Some(index) = loaded {
-                    self.documents[*index].group = state.groups.get(saved).copied().unwrap_or(0);
-                }
+        self.restore_editor_panes(editor_panes, state.active, &index_map);
+        for &index in index_map.iter().flatten() {
+            let doc = &mut self.documents[index];
+            if !doc.is_raster()
+                && let Some(path) = doc.path.as_deref()
+                && let Ok(Some(view)) = image_view::View::for_svg_file(self.window, path)
+            {
+                doc.image = Some(view);
             }
-            self.documents[active].group = usize::from(self.active_right);
-            self.documents[other].group = usize::from(!self.active_right);
         }
-        if let Some((stacked, ratio, sidebar_ratio)) = state.editor_layout {
-            self.dock.stacked = stacked;
-            self.dock.ratio = ratio.clamp(18, 82);
+        if let Some((_, _, sidebar_ratio)) = state.editor_layout {
             self.dock.sidebar_ratio = sidebar_ratio.clamp(22, 78);
         }
         self.secondary_browser = state
@@ -268,6 +453,99 @@ impl App {
             ));
         }
         state.window.is_some_and(|window| window.maximized)
+    }
+
+    #[cfg(test)]
+    pub(super) fn restore_split_test_session(&mut self, svg: PathBuf) -> io::Result<()> {
+        let mut tree = PaneTree::new(0);
+        assert!(tree.split(0, 1, 0, false, true));
+        assert!(tree.split(0, 2, 1, true, true));
+        assert!(tree.split(1, 3, 2, true, true));
+        let folder = std::env::current_dir()?;
+        let snapshot = Session {
+            open: (0..4)
+                .map(|pane| Entry {
+                    path: (pane == 2).then(|| svg.clone()),
+                    label: format!("Tab {pane}"),
+                    draft: None,
+                    encoding: Encoding::default(),
+                    position: Selection::default(),
+                    scroll: Point::default(),
+                })
+                .collect(),
+            active: Some(2),
+            editor_layout: Some((false, 50, 50)),
+            editor_panes: Some(EditorLayout {
+                tree,
+                groups: vec![0, 1, 2, 3],
+                selected: vec![Some(0), Some(1), Some(2), Some(3)],
+            }),
+            terminal: terminal::SavedPanel {
+                tabs: vec![(0, folder); 4],
+                active: 1,
+                panes: vec![0, 3, 1, 2],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut data = Vec::new();
+        snapshot.write(&mut data)?;
+        self.restore_session_state(Session::read(&mut data.as_slice())?);
+        Ok(())
+    }
+
+    fn restore_editor_panes(
+        &mut self,
+        mut layout: EditorLayout,
+        active: Option<usize>,
+        index_map: &[Option<usize>],
+    ) {
+        let resolve = |index: Option<usize>| index.and_then(|i| *index_map.get(i)?);
+        let loaded_groups: Vec<_> = index_map
+            .iter()
+            .enumerate()
+            .filter_map(|(saved, loaded)| {
+                loaded.map(|index| (index, layout.groups.get(saved).copied().unwrap_or(0)))
+            })
+            .collect();
+        let mut fallback = HashMap::new();
+        for &(index, group) in &loaded_groups {
+            fallback.insert(group, index);
+        }
+        layout.prune(&fallback.keys().copied().collect());
+        let groups = layout.tree.groups();
+        let ready = groups
+            .iter()
+            .all(|&group| self.ensure_editor_pane(group).is_ok())
+            && layout
+                .tree
+                .layout(Rect::default(), 0)
+                .dividers
+                .into_iter()
+                .all(|divider| self.dock.ensure_splitter(self.window, divider.id).is_ok());
+        self.active = resolve(active).or(self.active);
+        if !ready {
+            self.dock.tree = PaneTree::new(0);
+            for doc in &mut self.documents {
+                doc.group = 0;
+            }
+            self.editor_panes[0].selected = self.active.map(|index| self.documents[index].editor);
+            return;
+        }
+        for (index, group) in loaded_groups {
+            self.documents[index].group = group;
+        }
+        for group in groups {
+            let selected = resolve(layout.selected.get(group).copied().flatten())
+                .filter(|&index| self.documents[index].group == group)
+                .or_else(|| fallback.get(&group).copied());
+            self.editor_panes[group].selected = selected.map(|index| self.documents[index].editor);
+        }
+        if let Some(index) = self.active {
+            self.editor_panes[self.documents[index].group].selected =
+                Some(self.documents[index].editor);
+        }
+        self.dock.tree = layout.tree;
     }
 
     pub(super) fn prepare_session_exit(&mut self) -> bool {
@@ -381,6 +659,18 @@ impl Session {
             for group in &self.groups {
                 writer.write_all(&[u8::from(*group == 1)])?;
             }
+            if let Some(panes) = &self.editor_panes {
+                writer.write_all(&[PANE_APPENDIX, PANE_APPENDIX_VERSION])?;
+                panes.write(writer)?;
+                write_u32(writer, self.terminal.panes.len())?;
+                for &index in &self.terminal.panes {
+                    write_u32(writer, index)?;
+                }
+                if let Some(layout) = &self.terminal.layout {
+                    writer.write_all(&[TERMINAL_LAYOUT_APPENDIX])?;
+                    write_pane_tree(writer, layout)?;
+                }
+            }
         }
         Ok(())
     }
@@ -421,7 +711,7 @@ impl Session {
                 y: read_i32(reader)?,
             };
             let draft = if read_bool(reader)? {
-                Some(read_string(reader, MAX_BUFFER)?)
+                Some(read_string(reader, MAX_IMAGE_DRAFT)?)
             } else {
                 None
             };
@@ -474,6 +764,7 @@ impl Session {
                         for _ in 0..count {
                             state.groups.push(usize::from(read_bool(reader)?));
                         }
+                        state.read_pane_appendix(reader)?;
                     }
                     Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
                     Err(error) => return Err(error),
@@ -483,6 +774,109 @@ impl Session {
             Err(error) => return Err(error),
         }
         Ok(state)
+    }
+
+    fn read_pane_appendix(&mut self, reader: &mut impl Read) -> io::Result<()> {
+        match read_byte(reader) {
+            Ok(PANE_APPENDIX) => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        if read_byte(reader)? != PANE_APPENDIX_VERSION {
+            return Ok(());
+        }
+        self.editor_panes = Some(EditorLayout::read(reader, self.open.len())?);
+        let count = read_count(reader, self.terminal.tabs.len())?;
+        let mut seen = HashSet::new();
+        for _ in 0..count {
+            let index = read_u32(reader)?;
+            if index >= self.terminal.tabs.len() || !seen.insert(index) {
+                return Err(invalid());
+            }
+            self.terminal.panes.push(index);
+        }
+        match read_byte(reader) {
+            Ok(TERMINAL_LAYOUT_APPENDIX) => {
+                if !(2..=terminal::MAX_SPLIT_PANES).contains(&count) {
+                    return Err(invalid());
+                }
+                let mut slots = HashSet::new();
+                let layout = read_pane_tree(
+                    reader,
+                    &mut (count * 2 - 1),
+                    &mut slots,
+                    &mut HashSet::new(),
+                )?;
+                if slots.len() != count || slots.iter().any(|&slot| slot >= count) {
+                    return Err(invalid());
+                }
+                self.terminal.layout = Some(layout);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
+fn write_pane_tree(writer: &mut impl Write, tree: &PaneTree) -> io::Result<()> {
+    match tree {
+        PaneTree::Pane(group) => {
+            writer.write_all(&[0])?;
+            write_u32(writer, *group)
+        }
+        PaneTree::Split {
+            divider,
+            stacked,
+            ratio,
+            first,
+            second,
+        } => {
+            writer.write_all(&[1])?;
+            write_u32(writer, *divider)?;
+            writer.write_all(&[u8::from(*stacked)])?;
+            writer.write_all(&ratio.to_le_bytes())?;
+            write_pane_tree(writer, first)?;
+            write_pane_tree(writer, second)
+        }
+    }
+}
+
+fn read_pane_tree(
+    reader: &mut impl Read,
+    remaining: &mut usize,
+    panes: &mut HashSet<usize>,
+    dividers: &mut HashSet<usize>,
+) -> io::Result<PaneTree> {
+    *remaining = remaining.checked_sub(1).ok_or_else(invalid)?;
+    match read_byte(reader)? {
+        0 => {
+            let group = read_count(reader, MAX_EDITOR_PANES - 1)?;
+            if !panes.insert(group) {
+                return Err(invalid());
+            }
+            Ok(PaneTree::Pane(group))
+        }
+        1 => {
+            let divider = read_count(reader, MAX_EDITOR_PANES - 1)?;
+            if !dividers.insert(divider) {
+                return Err(invalid());
+            }
+            let stacked = read_bool(reader)?;
+            let ratio = read_i32(reader)?.clamp(18, 82);
+            let first = read_pane_tree(reader, remaining, panes, dividers)?;
+            let second = read_pane_tree(reader, remaining, panes, dividers)?;
+            Ok(PaneTree::Split {
+                divider,
+                stacked,
+                ratio,
+                first: Box::new(first),
+                second: Box::new(second),
+            })
+        }
+        _ => Err(invalid()),
     }
 }
 
@@ -591,6 +985,19 @@ mod tests {
     #[test]
     fn preserves_editor_and_explorer_split_sizes() {
         let session = Session {
+            active: Some(1),
+            other: Some(2),
+            active_right: true,
+            open: (0..3)
+                .map(|index| Entry {
+                    path: None,
+                    label: index.to_string(),
+                    draft: Some(String::new()),
+                    encoding: Encoding::default(),
+                    position: Selection::default(),
+                    scroll: Point::default(),
+                })
+                .collect(),
             editor_layout: Some((true, 63, 37)),
             secondary: Some(PathBuf::from(r"C:\dev\second")),
             groups: vec![0, 1, 0],
@@ -604,6 +1011,80 @@ mod tests {
         assert_eq!(restored.secondary, session.secondary);
         assert_eq!(restored.groups, session.groups);
         assert!(restored.fullscreen);
+        assert!(restored.editor_panes.is_none());
+        let legacy = EditorLayout::legacy(&restored);
+        assert_eq!(legacy.tree.groups(), [0, 1]);
+        assert_eq!(legacy.groups, [0, 1, 0]);
+        assert_eq!(legacy.selected, [Some(2), Some(1)]);
+        let layout = legacy.tree.layout(Rect::from_size(0, 0, 120, 100), 0);
+        assert!(layout.dividers[0].stacked);
+        assert_eq!(layout.panes[0].1.height(), 63);
+    }
+
+    #[test]
+    fn preserves_nested_editor_panes_and_terminal_order() {
+        let mut tree = PaneTree::new(0);
+        assert!(tree.split(0, 3, 11, false, true));
+        assert!(tree.split(3, 7, 13, true, true));
+        assert!(tree.split(0, 1, 12, true, true));
+        assert!(tree.set_ratio(13, 68));
+        let editor = EditorLayout {
+            tree,
+            groups: vec![7, 1, 3, 0],
+            selected: vec![Some(3), Some(1), None, Some(2), None, None, None, Some(0)],
+        };
+        let area = Rect::from_size(12, 30, 1130, 640);
+        let expected = editor.tree.layout(area, 6);
+        let mut terminal_layout = PaneTree::new(0);
+        assert!(terminal_layout.split(0, 1, 0, true, false));
+        assert!(terminal_layout.split(1, 2, 1, false, true));
+        let expected_terminal = terminal_layout.layout(area, 3);
+        let session = Session {
+            active: Some(0),
+            open: (0..4)
+                .map(|index| Entry {
+                    path: None,
+                    label: index.to_string(),
+                    draft: Some("draft".to_owned()),
+                    encoding: Encoding::default(),
+                    position: Selection::default(),
+                    scroll: Point::default(),
+                })
+                .collect(),
+            terminal: terminal::SavedPanel {
+                visible: true,
+                active: 2,
+                tabs: (0..4).map(|_| (0, PathBuf::from(r"C:\dev"))).collect(),
+                panes: vec![3, 0, 2],
+                layout: Some(terminal_layout),
+            },
+            editor_layout: Some((false, 50, 35)),
+            editor_panes: Some(editor),
+            groups: vec![0; 4],
+            ..Session::default()
+        };
+        let mut bytes = Vec::new();
+        session.write(&mut bytes).unwrap();
+        let restored = Session::read(&mut bytes.as_slice()).unwrap();
+        assert_eq!(restored.active, Some(0));
+        assert_eq!(restored.terminal.active, 2);
+        assert_eq!(restored.terminal.panes, [3, 0, 2]);
+        assert!(restored.terminal.layout.unwrap().layout(area, 3).panes == expected_terminal.panes);
+        let mut editor = restored.editor_panes.unwrap();
+        assert_eq!(editor.groups, [7, 1, 3, 0]);
+        assert_eq!(editor.selected, session.editor_panes.unwrap().selected);
+        let layout = editor.tree.layout(area, 6);
+        assert!(layout.panes == expected.panes);
+        assert_eq!(
+            layout
+                .dividers
+                .iter()
+                .map(|divider| divider.id)
+                .collect::<Vec<_>>(),
+            [11, 12, 13]
+        );
+        editor.prune(&HashSet::from([1, 3, 7]));
+        assert_eq!(editor.tree.groups(), [1, 3, 7]);
     }
 
     #[test]

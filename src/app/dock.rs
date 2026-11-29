@@ -5,7 +5,8 @@ use std::{
 };
 
 pub(super) const GUIDE: usize = 379;
-pub(super) const SPLITTER: usize = 380;
+pub(super) const SPLITTER_FIRST: usize = 1900;
+pub(super) const SPLITTER_LAST: usize = SPLITTER_FIRST + MAX_EDITOR_PANES - 1;
 pub(super) const NEW_SECONDARY: usize = 381;
 pub(super) const CLOSE_SECONDARY: usize = 382;
 pub(super) const SIDEBAR_SPLITTER: usize = 383;
@@ -40,10 +41,52 @@ pub(super) enum Destination {
     Window,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TabInsertion {
+    pub edge: i32,
+    index: usize,
+    after: bool,
+}
+
+impl TabInsertion {
+    pub fn at(index: usize, cell: Rect, x: i32) -> Self {
+        let after = x >= cell.left + cell.width() / 2;
+        Self {
+            edge: if after { cell.right } else { cell.left },
+            index,
+            after,
+        }
+    }
+
+    pub fn index(self, source: usize) -> usize {
+        let slot = self.index + usize::from(self.after);
+        slot - usize::from(source < slot)
+    }
+}
+
+pub(super) fn moved_tab_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LocalGuide {
+    destination: Option<Destination>,
+    area: Rect,
+}
+
 pub(super) enum Transfer {
     Empty,
     Path(PathBuf),
     Browser(PathBuf, bool, String),
+    Raster(Option<PathBuf>, String, Option<image_view::Raster>),
     Editor(Box<TransferredEditor>),
     Terminal(Box<terminal::Tab>),
 }
@@ -113,19 +156,20 @@ impl DropTarget {
 
 pub(super) struct Dock {
     pub guide: Handle,
-    pub splitter: Handle,
+    splitters: Vec<Handle>,
     pub sidebar_splitter: Handle,
     pub sidebar_ratio: i32,
     pub sidebar_area: Rect,
     pub terminal_sidebar: Rect,
     pub area: Rect,
     pub sidebar: Rect,
-    pub stacked: bool,
-    pub ratio: i32,
-    preview: Option<Destination>,
+    pub tree: panes::PaneTree,
+    pub editor_layout: panes::PaneLayout,
+    preview: Option<LocalGuide>,
     incoming_preview: Option<(TabKind, Rect)>,
+    guide_clip: Option<Rect>,
     preview_window: Option<Handle>,
-    resizing: bool,
+    resizing: Option<Handle>,
     list_drag: Option<ListDrag>,
     incoming: Option<mpsc::Receiver<Incoming>>,
     pending: HashMap<Handle, u64>,
@@ -166,19 +210,20 @@ impl Dock {
     pub fn new(window: Handle) -> io::Result<Self> {
         Ok(Self {
             guide: child(window, GUIDE, chrome::SURFACE, "", 0)?,
-            splitter: child(window, SPLITTER, chrome::SURFACE, "", 0)?,
+            splitters: Vec::new(),
             sidebar_splitter: child(window, SIDEBAR_SPLITTER, chrome::SURFACE, "", 0)?,
             sidebar_ratio: 50,
             sidebar_area: Rect::default(),
             terminal_sidebar: Rect::default(),
             area: Rect::default(),
             sidebar: Rect::default(),
-            stacked: false,
-            ratio: 50,
+            tree: panes::PaneTree::new(0),
+            editor_layout: panes::PaneLayout::default(),
             preview: None,
             incoming_preview: None,
+            guide_clip: None,
             preview_window: None,
-            resizing: false,
+            resizing: None,
             list_drag: None,
             incoming: None,
             pending: HashMap::new(),
@@ -199,40 +244,39 @@ impl Dock {
         WindowRegistration(window)
     }
 
-    pub fn panes(&self, axis_gap: i32) -> (Rect, Rect, Rect) {
-        let area = self.area;
-        if self.stacked {
-            let middle = area.top + (area.height() - axis_gap).max(0) * self.ratio / 100;
-            let first = Rect {
-                bottom: middle,
-                ..area
-            };
-            let second = Rect {
-                top: middle + axis_gap,
-                ..area
-            };
-            let bar = Rect {
-                top: middle,
-                bottom: second.top,
-                ..area
-            };
-            (first, second, bar)
-        } else {
-            let middle = area.left + (area.width() - axis_gap).max(0) * self.ratio / 100;
-            let first = Rect {
-                right: middle,
-                ..area
-            };
-            let second = Rect {
-                left: middle + axis_gap,
-                ..area
-            };
-            let bar = Rect {
-                left: middle,
-                right: second.left,
-                ..area
-            };
-            (first, second, bar)
+    pub fn ensure_splitter(&mut self, window: Handle, id: usize) -> io::Result<()> {
+        if id >= MAX_EDITOR_PANES {
+            return Err(io::Error::other(i18n::text("ui.editor.pane.limit")));
+        }
+        while self.splitters.len() <= id {
+            let handle = child(
+                window,
+                SPLITTER_FIRST + self.splitters.len(),
+                chrome::SURFACE,
+                "",
+                0,
+            )?;
+            self.splitters.push(handle);
+        }
+        Ok(())
+    }
+
+    pub fn layout_editor(&mut self, gap: i32) {
+        self.editor_layout = self.tree.layout(self.area, gap);
+        for (id, &window) in self.splitters.iter().enumerate() {
+            let rect = self
+                .editor_layout
+                .dividers
+                .iter()
+                .find(|divider| divider.id == id)
+                .map(|divider| divider.rect);
+            if let Some(rect) = rect {
+                place(window, rect.left, rect.top, rect.width(), rect.height());
+            }
+            show(
+                window,
+                rect.is_some_and(|rect| rect.width() > 0 && rect.height() > 0),
+            );
         }
     }
 }
@@ -250,21 +294,25 @@ fn destination(
     if folder && sidebar.has(pt) {
         return Destination::Sidebar;
     }
+    pane_drop_direction(area, pt).unwrap_or(Destination::Window)
+}
+
+pub(super) fn pane_drop_direction(area: Rect, pt: Point) -> Option<Destination> {
     if !area.has(pt) {
-        return Destination::Window;
+        return None;
     }
     let x = (pt.x - area.left) * 100 / area.width().max(1);
     let y = (pt.y - area.top) * 100 / area.height().max(1);
     if x < 25 {
-        Destination::Left
+        Some(Destination::Left)
     } else if x >= 75 {
-        Destination::Right
+        Some(Destination::Right)
     } else if y < 26 {
-        Destination::Top
+        Some(Destination::Top)
     } else if y >= 74 {
-        Destination::Bottom
+        Some(Destination::Bottom)
     } else {
-        Destination::Window
+        None
     }
 }
 
@@ -317,8 +365,8 @@ impl App {
     }
 
     fn receiving_editor_group(&self, point: Point) -> usize {
-        let (_, second, _) = self.dock.panes(self.px(6));
-        usize::from(self.other.is_some() && second.has(point))
+        self.pane_group_at(point)
+            .unwrap_or_else(|| self.active_group())
     }
 
     pub(super) fn receive_tab_preview(&mut self, kind: usize, point: Point) {
@@ -358,12 +406,7 @@ impl App {
             return;
         }
         self.dock.incoming_preview = preview;
-        if let Some((_, area)) = preview {
-            show_overlay(self.dock.guide, area);
-            repaint(self.dock.guide);
-        } else if self.dock.preview.is_none() {
-            show(self.dock.guide, false);
-        }
+        self.update_dock_guide();
     }
 
     pub(super) fn receive_window_drops(&mut self) {
@@ -379,7 +422,7 @@ impl App {
         };
         self.receive_tab_preview(0, Point::default());
         for item in incoming {
-            if !matches!(item.transfer, Transfer::Terminal(_)) && self.other.is_some() {
+            if !matches!(item.transfer, Transfer::Terminal(_)) {
                 if let Some(index) = self.group_document(self.receiving_editor_group(item.point)) {
                     self.activate(index, false);
                 }
@@ -436,6 +479,7 @@ impl App {
         index: usize,
         target: DropTarget,
     ) -> io::Result<()> {
+        self.commit_tree_edit(index)?;
         let editor = self.documents[index].editor;
         if self.dock.pending.contains_key(&editor) {
             return Ok(());
@@ -523,6 +567,25 @@ impl App {
                 self.layout();
                 Ok(())
             }
+            Transfer::Raster(path, label, draft) => {
+                let conflict = path.as_deref().and_then(|path| self.find_open_path(path));
+                if let Some(draft) = draft {
+                    if conflict.is_some() {
+                        let label = i18n::message("ui.moved.draft", std::slice::from_ref(&label));
+                        self.add_raster_draft(None, label, draft)
+                    } else {
+                        self.add_raster_draft(path, label, draft)
+                    }
+                } else if let Some(index) = conflict {
+                    self.activate(index, true);
+                    Ok(())
+                } else {
+                    self.add_raster_document(
+                        path.ok_or_else(|| io::Error::other(i18n::text("image.error")))?,
+                        label,
+                    )
+                }
+            }
             Transfer::Editor(editor) => {
                 let TransferredEditor {
                     path,
@@ -604,19 +667,27 @@ impl App {
                 view.folder().is_some(),
                 caption(view.query),
             )
+        } else if document.is_raster() {
+            let draft = document
+                .image
+                .as_ref()
+                .and_then(|view| view.raster.as_ref())
+                .filter(|raster| raster.dirty())
+                .map(image_view::Raster::copy_draft);
+            Transfer::Raster(document.path.clone(), document.label.clone(), draft)
         } else {
             Transfer::Editor(Box::new(TransferredEditor {
                 path: document.path.clone(),
                 label: document.label.clone(),
-                text: editor_text(document.editor),
+                text: editor_text(document.content_editor()),
                 encoding: document.encoding,
                 language: document.language,
-                dirty: send(document.editor, EM_GETMODIFY, 0, 0) != 0,
+                dirty: document.modified(),
                 response: document.response,
                 response_url: document.response_url.clone(),
                 git_diff: document.git_diff.clone(),
                 archive_member: document.archive_member.clone(),
-                selection: selection(document.editor),
+                selection: selection(document.content_editor()),
                 data_mode: document.data_mode(),
             }))
         };
@@ -624,6 +695,7 @@ impl App {
     }
 
     pub(super) fn detach_document(&mut self, index: usize) -> io::Result<()> {
+        self.commit_tree_edit(index)?;
         if self
             .dock
             .pending
@@ -644,21 +716,9 @@ impl App {
         if from == to || from >= self.documents.len() || to >= self.documents.len() {
             return;
         }
-        let adjust = |index| {
-            if index == from {
-                to
-            } else if from < index && index <= to {
-                index - 1
-            } else if to <= index && index < from {
-                index + 1
-            } else {
-                index
-            }
-        };
         let document = self.documents.remove(from);
         self.documents.insert(to, document);
-        self.active = self.active.map(adjust);
-        self.other = self.other.map(adjust);
+        self.active = self.active.map(|index| moved_tab_index(index, from, to));
         self.clear_tab_motion();
         self.tab_reveal(to);
         self.queue_session_save();
@@ -669,56 +729,166 @@ impl App {
         index: usize,
         target: Destination,
         previous: Option<usize>,
+        target_group: Option<usize>,
     ) {
-        let neighbor = previous
-            .filter(|&old| old != index)
-            .or(self.other.filter(|&old| old != index))
-            .or_else(|| (0..self.documents.len()).find(|&old| old != index));
-        if neighbor.is_none() {
-            self.activate(index, true);
+        let source = self.documents[index].group;
+        let target_group = target_group.unwrap_or(source);
+        let stacked = matches!(target, Destination::Top | Destination::Bottom);
+        let after = matches!(target, Destination::Right | Destination::Bottom);
+        let Some(rect) = self.pane_rect(target_group) else {
+            return;
+        };
+        let enough_room = if stacked {
+            rect.height() >= self.px(170)
+        } else {
+            rect.width() >= self.px(240)
+        };
+        if !enough_room {
+            self.report(i18n::text("ui.editor.pane.space"));
             return;
         }
-        self.dock.stacked = matches!(target, Destination::Top | Destination::Bottom);
-        self.active = Some(index);
-        self.other = neighbor;
-        self.active_right = matches!(target, Destination::Right | Destination::Bottom);
-        self.documents[index].group = usize::from(self.active_right);
-        self.documents[neighbor.expect("split companion")].group = usize::from(!self.active_right);
+        let Some(new_group) = (0..MAX_EDITOR_PANES).find(|&id| !self.dock.tree.contains(id)) else {
+            self.report(i18n::text("ui.editor.pane.limit"));
+            return;
+        };
+        let Some(divider) = (0..MAX_EDITOR_PANES).find(|&id| {
+            !self
+                .dock
+                .editor_layout
+                .dividers
+                .iter()
+                .any(|divider| divider.id == id)
+        }) else {
+            return;
+        };
+        if let Err(error) = self
+            .ensure_editor_pane(new_group)
+            .and_then(|()| self.dock.ensure_splitter(self.window, divider))
+        {
+            self.show_error(error);
+            return;
+        }
+        let replacement = previous
+            .filter(|&i| i != index && self.documents.get(i).is_some_and(|doc| doc.group == source))
+            .or_else(|| {
+                self.documents
+                    .iter()
+                    .enumerate()
+                    .rfind(|(i, doc)| *i != index && doc.group == source)
+                    .map(|(i, _)| i)
+            });
+        if source == target_group && replacement.is_none() {
+            self.activate(index, false);
+            if let Err(error) = self.new_document() {
+                self.show_error(error);
+                return;
+            }
+        } else if let Some(replacement) = replacement {
+            if self.editor_panes[source].selected == Some(self.documents[index].editor) {
+                self.editor_panes[source].selected = Some(self.documents[replacement].editor);
+            }
+        }
+        if !self
+            .dock
+            .tree
+            .split(target_group, new_group, divider, stacked, after)
+        {
+            return;
+        }
+        self.documents[index].group = new_group;
+        self.remove_empty_editor_pane(source);
         self.clear_tab_motion();
         self.activate(index, true);
+        self.animate_editor_tab_open(index);
     }
 
-    pub(super) fn docking_at(
+    pub(super) fn move_to_group(
+        &mut self,
+        index: usize,
+        group: usize,
+        insertion: Option<TabInsertion>,
+    ) {
+        let source = self.documents[index].group;
+        if source == group || !self.dock.tree.contains(group) {
+            return;
+        }
+        self.documents[index].group = group;
+        self.remove_empty_editor_pane(source);
+        self.clear_tab_motion();
+        let to = insertion.map_or(index, |target| target.index(index));
+        self.move_document(index, to);
+        self.activate(to, true);
+        self.animate_editor_tab_open(to);
+    }
+
+    fn remove_empty_editor_pane(&mut self, group: usize) {
+        if !self.documents.iter().any(|doc| doc.group == group) {
+            self.editor_panes[group].selected = None;
+            self.dock.tree.remove(group);
+        }
+    }
+
+    pub(super) fn close_editor_pane(&mut self) {
+        let Some(active) = self.active else {
+            return;
+        };
+        let group = self.documents[active].group;
+        let groups = self.editor_groups();
+        let Some(slot) = groups.iter().position(|&id| id == group) else {
+            return;
+        };
+        let Some(&neighbor) = groups
+            .get(slot + 1)
+            .or_else(|| slot.checked_sub(1).and_then(|i| groups.get(i)))
+        else {
+            return;
+        };
+        for doc in &mut self.documents {
+            if doc.group == group {
+                doc.group = neighbor;
+            }
+        }
+        self.remove_empty_editor_pane(group);
+        self.clear_tab_motion();
+        self.activate(active, true);
+    }
+
+    pub(super) fn docking_for_tab(
         &self,
         from: Handle,
         point: Point,
-        folder: bool,
-        window_only: bool,
-    ) -> Destination {
-        destination(
-            self.dock.area,
-            self.dock.sidebar,
-            map_point(from, self.window, point),
-            folder,
-            window_only,
+    ) -> (Destination, Option<usize>) {
+        self.docking_at(from, point, false)
+    }
+
+    fn docking_at(&self, from: Handle, point: Point, folder: bool) -> (Destination, Option<usize>) {
+        let point = map_point(from, self.window, point);
+        let pane = self.pane_group_at(point);
+        let area = pane
+            .and_then(|group| self.pane_rect(group))
+            .unwrap_or(self.dock.area);
+        (
+            destination(area, self.dock.sidebar, point, folder, false),
+            pane,
         )
     }
 
     pub(super) fn show_dock(&mut self, target: Destination) {
-        if self.dock.preview == Some(target) {
-            return;
-        }
-        self.dock.preview = Some(target);
+        self.show_tab_dock(target, None);
+    }
+
+    pub(super) fn show_tab_dock(&mut self, target: Destination, pane: Option<usize>) {
         let area = if target == Destination::TerminalSidebar {
             self.terminal_sidebar_panel()
         } else if target == Destination::Sidebar {
             self.dock.sidebar
         } else {
-            self.dock.area
+            pane.and_then(|group| self.pane_rect(group))
+                .unwrap_or(self.dock.area)
         };
         let [gap, width, height] = [self.px(10), area.width(), area.height()];
         if width < gap * 3 || height < gap * 3 {
-            show(self.dock.guide, false);
+            self.hide_local_dock();
             return;
         }
         let x = area.left + gap;
@@ -748,18 +918,42 @@ impl App {
                 )
             }
         };
-        if target == Destination::TerminalSidebar {
-            self.report(i18n::text("terminal.sidebar_hint"));
-            motion::animate(
-                self.window,
-                motion::Key::control(self.dock.guide, motion::Effect::Reveal),
-                motion::Area::Control,
-                false,
-                true,
-            );
+        self.show_dock_zone(target, zone);
+    }
+
+    pub(super) fn show_dock_zone(&mut self, target: Destination, area: Rect) {
+        self.show_local_guide(LocalGuide {
+            destination: Some(target),
+            area,
+        });
+    }
+
+    pub(super) fn show_tab_insertion(&mut self, strip: Handle, edge: i32) {
+        self.clear_transfer_preview();
+        let rect = bounds(strip);
+        let inset = self.px(3).min(rect.height() / 4);
+        let width = self.px(3).min(rect.width());
+        let x = (edge - width / 2).clamp(0, rect.width() - width);
+        let point = map_point(strip, self.window, Point { x, y: inset });
+        let area = Rect::from_size(point.x, point.y, width, rect.height() - 2 * inset);
+        self.show_local_guide(LocalGuide {
+            destination: None,
+            area,
+        });
+    }
+
+    fn show_local_guide(&mut self, guide: LocalGuide) {
+        let preview = Some(guide);
+        if self.dock.preview == preview {
+            return;
         }
-        show_overlay(self.dock.guide, zone);
-        repaint(self.dock.guide);
+        self.dock.preview = preview;
+        if guide.destination == Some(Destination::TerminalSidebar) {
+            self.report(i18n::text("terminal.sidebar_hint"));
+        }
+        if self.dock.incoming_preview.is_none() {
+            self.update_dock_guide();
+        }
     }
 
     pub(super) fn clear_dock(&mut self) {
@@ -769,14 +963,71 @@ impl App {
 
     fn hide_local_dock(&mut self) {
         if self.dock.preview.take().is_some() && self.dock.incoming_preview.is_none() {
-            show(self.dock.guide, false);
+            self.update_dock_guide();
+        }
+    }
+
+    fn update_dock_guide(&mut self) {
+        let guide = self.dock.guide;
+        let area = self
+            .dock
+            .incoming_preview
+            .map(|(_, area)| area)
+            .or_else(|| self.dock.preview.map(|preview| preview.area));
+        motion::clear(guide);
+        if let Some(area) = area {
+            show_overlay(guide, area);
+            if self.dock.incoming_preview.is_some()
+                || self
+                    .dock
+                    .preview
+                    .is_some_and(|preview| preview.destination.is_some())
+            {
+                motion::animate(
+                    self.window,
+                    motion::Key::control(guide, motion::Effect::DropGuide),
+                    motion::Area::Control,
+                    false,
+                    true,
+                );
+            } else {
+                repaint(guide);
+            }
+        } else {
+            show(guide, false);
+        }
+        self.finish_dock_motion();
+    }
+
+    pub(super) fn finish_dock_motion(&mut self) {
+        let guide = self.dock.guide;
+        let key = motion::Key::control(guide, motion::Effect::DropGuide);
+        let clip = motion::active(key).then(|| {
+            let area = bounds(guide);
+            guide_clip(area, self.px(12), self.px(5), motion::value(key, true))
+        });
+        if self.dock.guide_clip != clip {
+            self.dock.guide_clip = clip;
+            if let Some(clip) = clip {
+                clip_client(guide, clip);
+            } else {
+                clear_clip(guide);
+            }
         }
     }
 
     pub(super) fn paint_dock(&self, id: usize, dc: Handle, area: Rect, palette: Paint) {
-        if matches!(id, SPLITTER | SIDEBAR_SPLITTER) {
+        if matches!(id, SPLITTER_FIRST..=SPLITTER_LAST | SIDEBAR_SPLITTER) {
             fill(dc, area, palette.chrome);
-            let edge = if self.dock.stacked || id == SIDEBAR_SPLITTER {
+            let stacked = id == SIDEBAR_SPLITTER
+                || self
+                    .dock
+                    .editor_layout
+                    .dividers
+                    .iter()
+                    .find(|divider| SPLITTER_FIRST + divider.id == id)
+                    .is_some_and(|divider| divider.stacked);
+            let edge = if stacked {
                 Rect {
                     top: area.bottom / 2,
                     bottom: area.bottom / 2 + 1,
@@ -792,7 +1043,11 @@ impl App {
             fill(dc, edge, palette.border);
         } else {
             let incoming = self.dock.incoming_preview;
-            let local = self.dock.preview;
+            let local = self.dock.preview.and_then(|preview| preview.destination);
+            if incoming.is_none() && self.dock.preview.is_some() && local.is_none() {
+                fill(dc, area, palette.accent_brush);
+                return;
+            }
             let Some(label) = incoming.map(|(kind, _)| kind.label()).or_else(|| {
                 local.map(|target| {
                     i18n::text(match target {
@@ -808,68 +1063,65 @@ impl App {
             }) else {
                 return;
             };
-            let border = if incoming.is_none() && local == Some(Destination::TerminalSidebar) {
-                let reveal = motion::value(
-                    motion::Key::control(self.dock.guide, motion::Effect::Reveal),
-                    true,
-                );
-                motion::mix(palette.border_rgb, palette.accent, reveal)
-            } else {
-                palette.accent
-            };
-            fill_color(dc, area, border);
+            let reveal = motion::value(
+                motion::Key::control(self.dock.guide, motion::Effect::DropGuide),
+                true,
+            );
+            let frame = self.dock.guide_clip.unwrap_or(area);
+            let border = motion::mix(palette.border_rgb, palette.accent, 0.55 + reveal * 0.45);
+            fill_color(dc, frame, border);
             fill(
                 dc,
                 Rect {
-                    left: 2,
-                    top: 2,
-                    right: area.right - 2,
-                    bottom: area.bottom - 2,
+                    left: frame.left + 2,
+                    top: frame.top + 2,
+                    right: frame.right - 2,
+                    bottom: frame.bottom - 2,
                 },
                 palette.control,
             );
-            draw_label(dc, area, label, palette.font, palette.foreground, true);
+            draw_label(
+                dc,
+                Rect {
+                    left: frame.left + 3,
+                    right: frame.right - 3,
+                    ..frame
+                },
+                label,
+                palette.font,
+                motion::mix(palette.muted, palette.foreground, reveal),
+                true,
+            );
         }
     }
 
     pub(super) fn splitter_mouse(&mut self, window: Handle, event: u32, point: Point) {
         let sidebar = window == self.dock.sidebar_splitter;
+        let divider = self.editor_splitter(window);
         match event {
             WM_LBUTTONDOWN => {
-                self.dock.resizing = true;
+                self.dock.resizing = Some(window);
                 unsafe {
                     SetCapture(window);
                 }
             }
-            WM_MOUSEMOVE if self.dock.resizing => {
+            WM_MOUSEMOVE if self.dock.resizing == Some(window) => {
                 let point = map_point(window, self.window, point);
-                let area = if sidebar {
-                    self.dock.sidebar_area
+                let changed = if sidebar {
+                    let area = self.dock.sidebar_area;
+                    let ratio = ((point.y - area.top) * 100 / area.height().max(1)).clamp(22, 78);
+                    let old = std::mem::replace(&mut self.dock.sidebar_ratio, ratio);
+                    ratio != old
                 } else {
-                    self.dock.area
+                    let gap = self.px(6);
+                    divider.is_some_and(|divider| self.dock.tree.resize(divider, point, gap))
                 };
-                let ratio = if sidebar || self.dock.stacked {
-                    (point.y - area.top) * 100 / area.height().max(1)
-                } else {
-                    (point.x - area.left) * 100 / area.width().max(1)
-                };
-                let ratio = if sidebar {
-                    ratio.clamp(22, 78)
-                } else {
-                    ratio.clamp(18, 82)
-                };
-                let current = if sidebar {
-                    &mut self.dock.sidebar_ratio
-                } else {
-                    &mut self.dock.ratio
-                };
-                if ratio != *current {
-                    *current = ratio;
+                if changed {
                     self.layout();
                 }
             }
-            WM_LBUTTONUP | WM_CAPTURECHANGED => {
-                self.dock.resizing = false;
+            WM_LBUTTONUP | WM_CAPTURECHANGED if self.dock.resizing == Some(window) => {
+                self.dock.resizing = None;
                 if event == WM_LBUTTONUP {
                     unsafe {
                         ReleaseCapture();
@@ -880,13 +1132,27 @@ impl App {
             WM_LBUTTONDBLCLK => {
                 if sidebar {
                     self.dock.sidebar_ratio = 50;
-                } else {
-                    self.dock.ratio = 50;
+                } else if let Some(divider) = divider {
+                    self.dock.tree.set_ratio(divider.id, 50);
                 }
                 self.layout();
+                self.queue_session_save();
             }
             _ => {}
         }
+    }
+
+    fn editor_splitter(&self, window: Handle) -> Option<panes::Divider> {
+        self.dock
+            .editor_layout
+            .dividers
+            .iter()
+            .copied()
+            .find(|divider| self.dock.splitters.get(divider.id) == Some(&window))
+    }
+
+    pub(super) fn editor_split_stacked(&self, window: Handle) -> Option<bool> {
+        self.editor_splitter(window).map(|divider| divider.stacked)
     }
 
     pub(super) fn list_drag(
@@ -947,7 +1213,7 @@ impl App {
             .abs()
             .max((point.y - drag.origin.y).abs())
             >= self.px(7);
-        let target = self.docking_at(control, point, drag.folder, false);
+        let (target, group) = self.docking_at(control, point, drag.folder);
         let outside = !bounds(control).has(point)
             || control == self.list
                 && target == Destination::Sidebar
@@ -956,7 +1222,7 @@ impl App {
             WM_MOUSEMOVE => {
                 if moved && outside {
                     if !self.preview_tab_transfer(control, point, TabKind::File) {
-                        self.show_dock(target);
+                        self.show_tab_dock(target, group);
                     }
                 } else {
                     self.clear_dock();
@@ -976,7 +1242,7 @@ impl App {
                             ))
                         })
                     } else {
-                        self.drop_path(drag.path, target)
+                        self.drop_path(drag.path, target, group)
                     };
                     if let Err(error) = result {
                         self.show_error(error);
@@ -996,7 +1262,12 @@ impl App {
         true
     }
 
-    fn drop_path(&mut self, path: PathBuf, target: Destination) -> io::Result<()> {
+    fn drop_path(
+        &mut self,
+        path: PathBuf,
+        target: Destination,
+        group: Option<usize>,
+    ) -> io::Result<()> {
         match target {
             Destination::Sidebar => self.open_secondary_browser(path),
             Destination::Window => self
@@ -1004,13 +1275,42 @@ impl App {
                 .send(Transfer::Path(path))
                 .map_err(|_| io::Error::other(crate::i18n::text("ui.the.new.window.closed"))),
             side => {
+                if let Some(index) = group.and_then(|id| self.group_document(id)) {
+                    self.activate(index, false);
+                }
                 let previous = self.active;
                 self.browse_path(&path)?;
                 if let Some(active) = self.active {
-                    self.split_document(active, side, previous);
+                    self.split_document(active, side, previous, group);
                 }
                 Ok(())
             }
         }
+    }
+}
+
+fn guide_clip(area: Rect, horizontal: i32, vertical: i32, reveal: f32) -> Rect {
+    let inset =
+        |maximum: i32, size: i32| (maximum.min(size / 6) as f32 * (1.0 - reveal)).round() as i32;
+    let x = inset(horizontal, area.width());
+    let y = inset(vertical, area.height());
+    Rect {
+        left: area.left + x,
+        top: area.top + y,
+        right: area.right - x,
+        bottom: area.bottom - y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_expands_toward_the_drop_zone_without_leaving_it() {
+        let area = Rect::from_size(0, 0, 150, 24);
+        assert!(guide_clip(area, 12, 5, 0.0) == Rect::from_size(12, 4, 126, 16));
+        assert!(guide_clip(area, 12, 5, 0.5) == Rect::from_size(6, 2, 138, 20));
+        assert!(guide_clip(area, 12, 5, 1.0) == area);
     }
 }

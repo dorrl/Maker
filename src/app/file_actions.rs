@@ -146,14 +146,14 @@ impl App {
             .map_or(self.list, |view| view.list)
     }
 
-    pub(super) fn run_file_row(&self, control: Handle, row: usize) -> bool {
+    pub(super) fn run_file_row(&mut self, control: Handle, row: usize) -> bool {
         let Some(path) = self
             .file_row_path(control, row)
             .filter(|path| executable(path))
         else {
             return false;
         };
-        if let Err(error) = run_application(self.window, &path) {
+        if let Err(error) = self.run_executable(&path) {
             self.show_error(error);
         }
         true

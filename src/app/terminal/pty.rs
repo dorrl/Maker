@@ -11,7 +11,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
@@ -27,7 +27,7 @@ mod tests {
     #[test]
     fn command_prompt_receives_input_in_its_own_working_directory() -> io::Result<()> {
         let dir = std::env::current_dir()?;
-        let session = Session::start(Shell::CommandPrompt, dir.clone(), Size::new(94, 22))?;
+        let session = Session::start(Shell::CommandPrompt, dir.clone(), Size::new(94, 22), None)?;
         assert!(session.send(b"echo FIRST%SystemRoot%SECOND\r".to_vec()));
         assert!(session.send(b"cd\r".to_vec()));
         assert!(session.send(b"exit 7\r".to_vec()));
@@ -58,6 +58,42 @@ mod tests {
                 .contains(&dir.to_string_lossy().to_lowercase()),
             "{output:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn powershell_task_signals_idle_and_accepts_a_second_command() -> io::Result<()> {
+        let session = Session::start(
+            Shell::PowerShell,
+            std::env::current_dir()?,
+            Size::new(100, 25),
+            Some("Write-Host MAKER_TASK_STARTED; Start-Sleep -Milliseconds 600".to_owned()),
+        )?;
+        let mut output = Vec::new();
+        let mut collect_until = |predicate: &dyn Fn(&str) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(7);
+            while !predicate(&String::from_utf8_lossy(&output))
+                && std::time::Instant::now() < deadline
+            {
+                match session.output.recv_timeout(Duration::from_millis(30)) {
+                    Ok(Event::Data(data)) => output.extend(data),
+                    Ok(Event::Error(error)) => panic!("PowerShell: {error}"),
+                    Ok(Event::Exit(code)) => panic!("PowerShell exited with {code}"),
+                    Err(_) => {}
+                }
+            }
+            assert!(
+                predicate(&String::from_utf8_lossy(&output)),
+                "{:?}",
+                String::from_utf8_lossy(&output)
+            );
+        };
+        collect_until(&|output| output.contains("MAKER_TASK_STARTED"));
+        assert!(!session.at_prompt());
+        collect_until(&|output| session.at_prompt() && output.contains("\x1b]9;9;"));
+        session.clear_prompt();
+        assert!(session.send(b"Write-Host ('MAKER_RE' + 'USED')\r".to_vec()));
+        collect_until(&|output| output.contains("MAKER_REUSED") && session.at_prompt());
         Ok(())
     }
 }
@@ -157,19 +193,35 @@ pub struct Session {
     pub output: Receiver<Event>,
     stop: Arc<AtomicBool>,
     size: Arc<AtomicU32>,
+    prompt: Option<Owned>,
 }
 
 impl Session {
-    pub fn start(shell: Shell, directory: PathBuf, size: Size) -> io::Result<Self> {
+    pub fn start(
+        shell: Shell,
+        directory: PathBuf,
+        size: Size,
+        script: Option<String>,
+    ) -> io::Result<Self> {
         let (input, incoming) = mpsc::sync_channel(128);
         let (outgoing, output) = mpsc::sync_channel(48);
         let stop = Arc::new(AtomicBool::new(false));
         let size = Arc::new(AtomicU32::new(size.packed()));
         let flags = (Arc::clone(&stop), Arc::clone(&size));
+        let (prompt, script) = if matches!(shell, Shell::PowerShell) {
+            let (prompt, setup) = prompt_signal();
+            let script = match (setup, script) {
+                (Some(setup), Some(task)) => Some(format!("{setup}; {task}")),
+                (setup, task) => setup.or(task),
+            };
+            (prompt, script)
+        } else {
+            (None, script)
+        };
         thread::Builder::new()
             .name("maker-terminal".into())
             .spawn(move || {
-                let result = run(shell, directory, incoming, &outgoing, flags);
+                let result = run(shell, directory, script, incoming, &outgoing, flags);
                 let event = match result {
                     Ok(code) => Event::Exit(code),
                     Err(error) => Event::Error(error.to_string()),
@@ -181,6 +233,7 @@ impl Session {
             output,
             stop,
             size,
+            prompt,
         })
     }
 
@@ -193,6 +246,20 @@ impl Session {
 
     pub fn resize(&self, size: Size) {
         self.size.store(size.packed(), Ordering::Relaxed);
+    }
+
+    pub fn at_prompt(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+            && self
+                .prompt
+                .as_ref()
+                .is_some_and(|prompt| unsafe { WaitForSingleObject(prompt.0, 0) == 0 })
+    }
+
+    pub fn clear_prompt(&self) {
+        if let Some(prompt) = &self.prompt {
+            unsafe { ResetEvent(prompt.0) };
+        }
     }
 }
 
@@ -324,17 +391,67 @@ fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
 }
 
+fn prompt_signal() -> (Option<Owned>, Option<String>) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!(r"Local\Maker-terminal-{}-{id}", std::process::id());
+    let event = unsafe { CreateEventW(null(), 1, 0, wide(OsStr::new(&name)).as_ptr()) };
+    if event == 0 {
+        return (None, None);
+    }
+    let setup = format!(
+        "try {{ $global:MakerPromptSignal = [Threading.EventWaitHandle]::OpenExisting('{name}'); \
+         $global:MakerPreviousPrompt = $function:prompt; function global:prompt {{ \
+         $makerPrompt = & $global:MakerPreviousPrompt; \
+         $makerDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath; \
+         [void]$global:MakerPromptSignal.Set(); \
+         if ($makerDirectory) {{ [string][char]27 + ']9;9;' + $makerDirectory + [char]7 + $makerPrompt }} else {{ $makerPrompt }} }} }} catch {{}}"
+    );
+    (Some(Owned(event)), Some(setup))
+}
+
+fn encode_script(script: &str) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let [a, b, c] = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        encoded.push(DIGITS[(a >> 2) as usize] as char);
+        encoded.push(DIGITS[((a << 4 | b >> 4) & 63) as usize] as char);
+        encoded.push(if chunk.len() > 1 {
+            DIGITS[((b << 2 | c >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            DIGITS[(c & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
 fn spawn(
     shell: Shell,
     directory: PathBuf,
+    script: Option<String>,
     console: &Console,
 ) -> io::Result<(Owned, Option<Owned>)> {
     let (path, args) = shell.command()?;
+    let arguments = script.map_or_else(
+        || args.to_owned(),
+        |script| format!("-NoLogo -NoExit -EncodedCommand {}", encode_script(&script)),
+    );
     let executable = wide(path.as_os_str());
     let mut command: Vec<_> = [b'"' as u16]
         .into_iter()
         .chain(path.as_os_str().encode_wide())
-        .chain(format!("\" {args}").encode_utf16())
+        .chain(format!("\" {arguments}").encode_utf16())
         .chain([0])
         .collect();
     let directory = wide(directory.as_os_str());
@@ -416,6 +533,7 @@ fn job_for(process: &Owned) -> Option<Owned> {
 fn run(
     shell: Shell,
     directory: PathBuf,
+    script: Option<String>,
     incoming: Receiver<Vec<u8>>,
     outgoing: &SyncSender<Event>,
     (stop, desired): (Arc<AtomicBool>, Arc<AtomicU32>),
@@ -480,7 +598,7 @@ fn run(
 
     let result = (|| {
         let writing = writing?;
-        let (process, job) = spawn(shell, directory, &console)?;
+        let (process, job) = spawn(shell, directory, script, &console)?;
         loop {
             if stop.load(Ordering::Acquire) {
                 if job.is_some() {
@@ -524,6 +642,13 @@ fn run(
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn CreateEventW(
+        attributes: *const c_void,
+        manual: i32,
+        initial: i32,
+        name: *const u16,
+    ) -> Handle;
+    fn ResetEvent(event: Handle) -> i32;
     fn CreatePipe(
         read: *mut Handle,
         write: *mut Handle,

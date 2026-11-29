@@ -8,15 +8,19 @@ pub enum Theme {
     Graphite,
     Midnight,
     Paper,
+    VscDark,
+    VscLight,
 }
 
 impl Theme {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Dark,
         Self::Light,
         Self::Graphite,
         Self::Midnight,
         Self::Paper,
+        Self::VscDark,
+        Self::VscLight,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -26,6 +30,8 @@ impl Theme {
             Self::Graphite => "graphite",
             Self::Midnight => "midnight",
             Self::Paper => "paper",
+            Self::VscDark => "vsc-dark",
+            Self::VscLight => "vsc-light",
         }
     }
 
@@ -36,6 +42,8 @@ impl Theme {
             Self::Graphite => "theme.graphite",
             Self::Midnight => "theme.midnight",
             Self::Paper => "theme.paper",
+            Self::VscDark => "theme.vsc_dark",
+            Self::VscLight => "theme.vsc_light",
         }
     }
 
@@ -48,7 +56,10 @@ impl Theme {
     }
 
     pub const fn dark(self) -> bool {
-        matches!(self, Self::Dark | Self::Graphite | Self::Midnight)
+        matches!(
+            self,
+            Self::Dark | Self::Graphite | Self::Midnight | Self::VscDark
+        )
     }
 
     fn bundled(self) -> &'static str {
@@ -58,6 +69,8 @@ impl Theme {
             Self::Graphite => include_str!("themes/graphite.json"),
             Self::Midnight => include_str!("themes/midnight.json"),
             Self::Paper => include_str!("themes/paper.json"),
+            Self::VscDark => include_str!("themes/vsc-dark.json"),
+            Self::VscLight => include_str!("themes/vsc-light.json"),
         }
     }
 
@@ -219,8 +232,14 @@ mod tests {
                 "foreground",
                 "muted",
             ] {
-                assert!(palette.get(name) != 0, "{} {name}", theme.name());
+                assert!(
+                    color(&palette.built_in[name]).is_some(),
+                    "{} {name}",
+                    theme.name()
+                );
             }
+            assert_eq!(Theme::from_name(theme.name()), Some(theme));
+            assert_ne!(palette.get("foreground"), palette.get("background"));
             assert_eq!(palette.icons().len(), 6);
             assert_eq!(palette.syntax().len(), 15);
             for background in palette.diff_backgrounds() {

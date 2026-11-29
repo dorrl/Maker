@@ -1,4 +1,8 @@
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Ink {
@@ -41,9 +45,26 @@ enum Parse {
     Escape,
     Charset,
     Csi(Vec<u8>),
+    Osc(Vec<u8>, bool),
     Ignore(bool),
 }
-type Line = Vec<Cell>;
+
+#[derive(Clone)]
+struct Line {
+    cells: Vec<Cell>,
+    wrapped: Option<usize>,
+    directory: Option<Arc<PathBuf>>,
+}
+
+impl Line {
+    fn new(cells: Vec<Cell>) -> Self {
+        Self {
+            cells,
+            wrapped: None,
+            directory: None,
+        }
+    }
+}
 
 struct Grid {
     lines: Vec<Line>,
@@ -58,7 +79,7 @@ struct Grid {
 impl Grid {
     fn new(cols: usize, rows: usize) -> Self {
         Self {
-            lines: vec![vec![Cell::default(); cols]; rows],
+            lines: vec![Line::new(vec![Cell::default(); cols]); rows],
             row: 0,
             col: 0,
             saved: (0, 0, Style::default()),
@@ -71,11 +92,13 @@ impl Grid {
         let remove = self.row.saturating_add(1).saturating_sub(rows);
         let lost = self.lines.drain(..remove).collect();
         self.row -= remove;
-        self.lines.resize_with(rows, || vec![Cell::default(); cols]);
+        self.lines
+            .resize_with(rows, || Line::new(vec![Cell::default(); cols]));
         for line in &mut self.lines {
-            line.resize(cols, Cell::default());
-            if line[cols - 1].width == 2 {
-                line[cols - 1] = Cell::default();
+            line.wrapped = line.wrapped.filter(|&end| end <= cols);
+            line.cells.resize(cols, Cell::default());
+            if line.cells[cols - 1].width == 2 {
+                line.cells[cols - 1] = Cell::default();
             }
         }
         self.col = self.col.min(cols - 1);
@@ -97,6 +120,7 @@ pub struct Screen {
     style: Style,
     wrap: bool,
     origin: bool,
+    directory: Option<Arc<PathBuf>>,
     pub cursor: bool,
     pub application_cursor: bool,
     pub bracketed_paste: bool,
@@ -115,6 +139,7 @@ impl Screen {
             style: Style::default(),
             wrap: true,
             origin: false,
+            directory: None,
             cursor: true,
             application_cursor: false,
             bracketed_paste: false,
@@ -148,12 +173,30 @@ impl Screen {
             0
         }
     }
-    pub fn line(&self, row: usize) -> Option<&[Cell]> {
+    fn row(&self, row: usize) -> Option<&Line> {
         let history = self.history();
         if row < history {
-            self.history.get(row).map(Vec::as_slice)
+            self.history.get(row)
         } else {
-            self.grid.lines.get(row - history).map(Vec::as_slice)
+            self.grid.lines.get(row - history)
+        }
+    }
+
+    pub fn line(&self, row: usize) -> Option<&[Cell]> {
+        self.row(row).map(|line| line.cells.as_slice())
+    }
+
+    pub fn wrap_end(&self, row: usize) -> Option<usize> {
+        self.row(row)?.wrapped
+    }
+
+    pub fn directory_at(&self, row: usize) -> Option<&Path> {
+        self.row(row)?.directory.as_ref().map(|dir| dir.as_path())
+    }
+
+    pub fn set_directory(&mut self, directory: PathBuf) {
+        if self.directory.as_deref() != Some(&directory) {
+            self.directory = Some(Arc::new(directory));
         }
     }
     pub fn position(&self) -> (usize, usize) {
@@ -190,7 +233,7 @@ impl Screen {
         }
     }
     fn blank_line(&self) -> Line {
-        vec![self.blank(); self.cols]
+        Line::new(vec![self.blank(); self.cols])
     }
     fn scroll(&mut self, first: usize, last: usize, count: usize, up: bool, remember: bool) {
         for _ in 0..count.min(last - first + 1) {
@@ -204,6 +247,11 @@ impl Screen {
         }
     }
     fn line_feed(&mut self) {
+        self.grid.lines[self.grid.row].wrapped = None;
+        self.advance_line();
+    }
+
+    fn advance_line(&mut self) {
         self.grid.wrap_pending = false;
         if self.grid.row == self.grid.bottom {
             self.scroll(self.grid.top, self.grid.bottom, 1, true, true);
@@ -220,7 +268,7 @@ impl Screen {
             } else {
                 self.grid.col.saturating_sub(1)
             };
-            let line = &mut self.grid.lines[self.grid.row];
+            let line = &mut self.grid.lines[self.grid.row].cells;
             let col = if line[col].width == 0 {
                 col.saturating_sub(1)
             } else {
@@ -233,14 +281,27 @@ impl Screen {
         }
         if self.grid.wrap_pending || self.grid.col + width > self.cols {
             if self.wrap {
+                let end = if self.grid.wrap_pending {
+                    self.cols
+                } else {
+                    self.grid.col
+                };
+                self.grid.lines[self.grid.row].wrapped = Some(end);
                 self.grid.col = 0;
-                self.line_feed();
+                self.advance_line();
             } else if width > 1 {
                 return;
             }
         }
         let col = self.grid.col;
-        let line = &mut self.grid.lines[self.grid.row];
+        let row = &mut self.grid.lines[self.grid.row];
+        if col == 0 {
+            row.wrapped = None;
+        }
+        if row.directory.is_none() || col == 0 {
+            row.directory = self.directory.clone();
+        }
+        let line = &mut row.cells;
         if line[col].width == 0 && col > 0 {
             line[col - 1] = Cell::default();
         }
@@ -264,8 +325,44 @@ impl Screen {
         };
         self.grid.col = (col + width).min(self.cols - 1);
         self.grid.wrap_pending = self.wrap && col + width == self.cols;
+        if ch == '>' && self.normal.is_none() {
+            self.prompt_directory(col);
+        }
     }
 
+    fn prompt_directory(&mut self, end: usize) {
+        let current = self.grid.row;
+        let start = (0..current)
+            .rev()
+            .take(32)
+            .take_while(|&row| self.grid.lines[row].wrapped.is_some())
+            .last()
+            .unwrap_or(current);
+        let first = self.grid.lines[start].cells.first().map(|cell| cell.ch);
+        if !first.is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '\\') {
+            return;
+        }
+        let mut prefix = String::new();
+        for row in start..=current {
+            let line = &self.grid.lines[row];
+            let length = if row == current {
+                end
+            } else {
+                line.wrapped.unwrap_or(line.cells.len())
+            };
+            for cell in line.cells[..length].iter().filter(|cell| cell.width > 0) {
+                prefix.push(cell.ch);
+                prefix.push_str(&cell.marks);
+            }
+        }
+        let path = prefix.strip_prefix("PS ").unwrap_or(&prefix);
+        if let Some(dir) = reported_directory(path) {
+            self.set_directory(dir);
+            for row in &mut self.grid.lines[start..=current] {
+                row.directory = self.directory.clone();
+            }
+        }
+    }
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut response = Vec::new();
         for &byte in bytes {
@@ -273,7 +370,8 @@ impl Screen {
                 Parse::Text => self.input(byte),
                 Parse::Escape => match byte {
                     b'[' => self.parser = Parse::Csi(Vec::new()),
-                    b']' | b'P' | b'_' | b'^' | b'X' => self.parser = Parse::Ignore(false),
+                    b']' => self.parser = Parse::Osc(Vec::new(), false),
+                    b'P' | b'_' | b'^' | b'X' => self.parser = Parse::Ignore(false),
                     b'(' | b')' | b'*' | b'+' | b'#' => self.parser = Parse::Charset,
                     b'7' => self.save(),
                     b'8' => self.restore(),
@@ -286,11 +384,35 @@ impl Screen {
                         self.scroll(self.grid.top, self.grid.bottom, 1, false, false)
                     }
                     b'M' => self.grid.row = self.grid.row.saturating_sub(1),
-                    b'c' => *self = Self::new(self.cols, self.rows),
+                    b'c' => {
+                        let directory = self.directory.take();
+                        *self = Self::new(self.cols, self.rows);
+                        self.directory = directory;
+                    }
                     0x1b => self.parser = Parse::Escape,
                     _ => {}
                 },
                 Parse::Charset => {}
+                Parse::Osc(mut seq, escaped) => {
+                    if byte == 7 || escaped && byte == b'\\' {
+                        if let Some(dir) = seq
+                            .strip_prefix(b"9;9;")
+                            .and_then(|path| std::str::from_utf8(path).ok())
+                            .and_then(reported_directory)
+                        {
+                            self.set_directory(dir);
+                        }
+                    } else if seq.len() >= 8192 {
+                        self.parser = Parse::Ignore(byte == 0x1b);
+                    } else if byte == 0x1b {
+                        self.parser = Parse::Osc(seq, true);
+                    } else if escaped {
+                        self.parser = Parse::Ignore(false);
+                    } else {
+                        seq.push(byte);
+                        self.parser = Parse::Osc(seq, false);
+                    }
+                }
                 Parse::Ignore(escaped) => {
                     if byte != 7 && !(escaped && byte == b'\\') {
                         self.parser = Parse::Ignore(byte == 0x1b);
@@ -416,7 +538,7 @@ impl Screen {
                 let blank = self.blank();
                 let col = self.grid.col;
                 let n = n.min(self.cols - col);
-                let line = &mut self.grid.lines[self.grid.row];
+                let line = &mut self.grid.lines[self.grid.row].cells;
                 if tag == b'@' {
                     line[col..].rotate_right(n);
                     line[col..col + n].fill(blank);
@@ -500,7 +622,8 @@ impl Screen {
             return;
         }
         let blank = self.blank();
-        let line = &mut self.grid.lines[row];
+        let row = &mut self.grid.lines[row];
+        let line = &mut row.cells;
         if line[start].width == 0 {
             start = start.saturating_sub(1);
         }
@@ -508,6 +631,12 @@ impl Screen {
             end += 1;
         }
         line[start..end].fill(blank);
+        if end == line.len() {
+            row.wrapped = None;
+            if start == 0 {
+                row.directory = None;
+            }
+        }
     }
     fn erase_line(&mut self, mode: usize) {
         let (start, end) = match mode {
@@ -577,6 +706,18 @@ impl Screen {
             }
         }
     }
+}
+
+fn reported_directory(path: &str) -> Option<PathBuf> {
+    let path = path
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(path);
+    (!path
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '|' | '"' | '*' | '?'))
+        && Path::new(path).is_absolute())
+    .then(|| PathBuf::from(path))
 }
 
 fn char_width(ch: char) -> usize {

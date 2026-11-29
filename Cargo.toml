@@ -4,10 +4,15 @@ version = "0.2.12"
 edition = "2024"
 
 [dependencies]
+base64 = "0.22"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 serde_json = { version = "1", features = ["raw_value"] }
 scraper = { version = "0.27", default-features = false }
+resvg = { version = "0.47", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 roxmltree = "0.21"
 yaml-rust2 = { version = "0.13", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
+ego-tree = "0.11"
 
 [profile.release]
 lto = true

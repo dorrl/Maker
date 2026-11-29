@@ -318,10 +318,16 @@ impl App {
                 if *folder {
                     fs::create_dir(&target)?;
                 } else {
-                    fs::OpenOptions::new()
+                    let data = image_view::blank_file(&target)?;
+                    let mut file = fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .open(&target)?;
+                    if let Err(error) = std::io::Write::write_all(&mut file, &data) {
+                        drop(file);
+                        let _ = fs::remove_file(&target);
+                        return Err(error);
+                    }
                 }
                 (target, !folder)
             }
@@ -363,6 +369,13 @@ impl App {
         }
         if new_file {
             self.open_path(&target)?;
+            if let Some(view) = self
+                .active
+                .and_then(|index| self.documents[index].image.as_mut())
+            {
+                view.open_tools();
+                self.layout();
+            }
         } else {
             unsafe {
                 SetFocus(self.list);
@@ -446,13 +459,7 @@ impl App {
                 &[(count).to_string()],
             )
         };
-        if message(
-            self.window,
-            &prompt,
-            "Maker",
-            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
-        ) != 1
-        {
+        if message(self.window, &prompt, "Maker", MB_OKCANCEL | MB_ICONWARNING) != 1 {
             return Ok(());
         }
         let result = recycle_paths(self.window, &paths);
@@ -464,8 +471,9 @@ impl App {
             for index in (0..self.documents.len()).rev() {
                 let doc = &mut self.documents[index];
                 if doc.path.as_deref().is_some_and(removed) {
-                    if send(doc.editor, EM_GETMODIFY, 0, 0) != 0 {
+                    if doc.modified() {
                         doc.path = None;
+                        doc.build_buttons = build::Buttons::default();
                         doc.label =
                             crate::i18n::message("ui.unsaved", std::slice::from_ref(&doc.label));
                     } else {
@@ -490,7 +498,7 @@ impl App {
                 self.files = files;
             }
             self.show_files("");
-            self.refresh_tab();
+            self.layout();
             self.update_status();
             self.request_git_refresh();
             self.queue_session_save();
@@ -512,6 +520,20 @@ impl App {
 
     fn rebase_explorer_paths(&mut self, before: &Path, after: &Path) {
         self.explorer.archive.reset();
+        for index in 0..self.documents.len() {
+            if self.documents[index]
+                .data_view
+                .as_ref()
+                .and_then(data_view::View::edited_pretty)
+                .is_some()
+                && self.documents[index]
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with(before))
+            {
+                self.sync_pretty_to_source(index);
+            }
+        }
         let mut changed_language = Vec::new();
         for (index, doc) in self.documents.iter_mut().enumerate() {
             let Some(path) = doc
@@ -528,8 +550,12 @@ impl App {
             } else if !data_view::supports(language, Some(&path)) {
                 doc.data_view = None;
             }
+            if !doc.is_raster() && !image_view::is_svg(&path) {
+                doc.image = None;
+            }
             doc.label = file_name(&path).into_owned();
             doc.language = language;
+            doc.build_buttons = self.build_tools.buttons(Some(&path));
             doc.path = Some(path);
         }
         for index in changed_language {

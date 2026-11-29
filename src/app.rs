@@ -1,5 +1,6 @@
 mod archive;
 mod browser;
+mod build;
 mod chrome;
 mod data_view;
 mod dock;
@@ -8,7 +9,9 @@ mod file_actions;
 mod git;
 mod gutter;
 mod highlight;
+mod image_view;
 mod motion;
+mod panes;
 mod preferences;
 mod session;
 mod terminal;
@@ -40,12 +43,12 @@ const COMPLETION_TIMER: usize = 5;
 const VIEWPORT_TIMER: usize = 9;
 const SEARCH_TIMER: usize = 2;
 const EDITOR: usize = 300;
-const TABS: usize = 301;
 const LIST: usize = 302;
 const QUERY: usize = 303;
 const REPLACEMENT: usize = 304;
-const GUTTER: usize = 305;
-const OTHER_GUTTER: usize = 387;
+const MAX_EDITOR_PANES: usize = 128;
+const GUTTER_FIRST: usize = 1400;
+const GUTTER_LAST: usize = GUTTER_FIRST + MAX_EDITOR_PANES - 1;
 const ACTION: usize = 306;
 const SECOND: usize = 307;
 const THIRD: usize = 308;
@@ -90,6 +93,8 @@ const INDENT_TWO: usize = 125;
 const INDENT_FOUR: usize = 126;
 const INDENT_TAB: usize = 127;
 const SPLIT: usize = 128;
+const SPLIT_BELOW: usize = 148;
+const CLOSE_EDITOR_PANE: usize = 149;
 const FILE_MENU: usize = 129;
 const EDIT_MENU: usize = 130;
 const DOCK_SIDEBAR: usize = 131;
@@ -104,6 +109,13 @@ const WELCOME_OPEN: usize = 371;
 const WELCOME_FOLDER: usize = 372;
 const WELCOME_NEW: usize = 373;
 const NEW_WINDOW: usize = 374;
+const OPEN_ANYTHING: usize = 355;
+const EXPLORER_OPEN_ROOT: usize = 356;
+const WELCOME_ACTIONS: [(usize, &str, &str); 3] = [
+    (WELCOME_FOLDER, "ui.open.folder.action", "Ctrl+K Ctrl+O"),
+    (WELCOME_OPEN, "ui.open.file", "Ctrl+O"),
+    (WELCOME_NEW, "ui.new.file", "Ctrl+N"),
+];
 
 #[derive(Clone, Copy)]
 struct Paint {
@@ -259,17 +271,46 @@ struct Document {
     response: bool,
     response_url: Option<String>,
     data_view: Option<data_view::View>,
+    image: Option<image_view::View>,
+    build_buttons: build::Buttons,
 }
 
 impl Document {
     fn data_mode(&self) -> data_view::ViewMode {
+        if self.image.as_ref().is_some_and(|view| view.svg) {
+            return data_view::ViewMode::Image;
+        }
         self.data_view
             .as_ref()
             .map_or(data_view::ViewMode::Raw, data_view::View::mode)
     }
 
     fn source_visible(&self) -> bool {
-        self.browser.is_none() && self.data_mode() == data_view::ViewMode::Raw
+        self.browser.is_none()
+            && self.image.is_none()
+            && self.data_mode() == data_view::ViewMode::Raw
+    }
+
+    fn is_raster(&self) -> bool {
+        self.image.as_ref().is_some_and(|view| !view.svg)
+    }
+
+    fn modified(&self) -> bool {
+        if self.is_raster() {
+            self.image
+                .as_ref()
+                .and_then(|view| view.raster.as_ref())
+                .is_some_and(image_view::Raster::dirty)
+        } else {
+            self.content_editor() != self.editor || send(self.editor, EM_GETMODIFY, 0, 0) != 0
+        }
+    }
+
+    fn content_editor(&self) -> Handle {
+        self.data_view
+            .as_ref()
+            .and_then(data_view::View::edited_pretty)
+            .unwrap_or(self.editor)
     }
 
     fn is_preview(&self) -> bool {
@@ -322,10 +363,36 @@ impl Drop for Search {
     }
 }
 
+struct EditorPane {
+    selected: Option<Handle>,
+    gutter: Handle,
+    gutter_scroll: (Handle, isize, i32),
+    data_buttons: [Handle; data_view::BUTTON_LABELS.len()],
+    build_buttons: [Handle; 2],
+}
+
+impl EditorPane {
+    fn new(window: Handle, group: usize) -> io::Result<Self> {
+        Ok(Self {
+            selected: None,
+            gutter: child(window, GUTTER_FIRST + group, chrome::SURFACE, "", 0)?,
+            gutter_scroll: (0, 0, 0),
+            data_buttons: data_view::pane_buttons(window, group)?,
+            build_buttons: build::pane_buttons(window, group)?,
+        })
+    }
+
+    fn buttons(&self) -> impl Iterator<Item = Handle> {
+        self.data_buttons.into_iter().chain(self.build_buttons)
+    }
+}
+
 struct App {
     window: Handle,
     toolbar: Vec<(Handle, i32)>,
-    data_buttons: [[Handle; 4]; 2],
+    open_anything: Handle,
+    editor_panes: Vec<EditorPane>,
+    build_tools: build::Tools,
     chrome: chrome::Chrome,
     dock: dock::Dock,
     secondary_browser: Option<browser::Browser>,
@@ -334,11 +401,9 @@ struct App {
     explorer: explorer::Explorer,
     git: git::Panel,
     sidebar_title: Handle,
+    open_workspace: Handle,
     list: Handle,
-    gutter: Handle,
-    other_gutter: Handle,
     gutter_caret: Cell<Option<(Handle, usize)>>,
-    gutter_scroll: [(Handle, isize, i32); 2],
     status: Handle,
     location: Handle,
     mode_label: Handle,
@@ -353,8 +418,6 @@ struct App {
     dismiss: Handle,
     documents: Vec<Document>,
     active: Option<usize>,
-    other: Option<usize>,
-    active_right: bool,
     window_title: RefCell<String>,
     untitled: usize,
     recently_closed: Vec<PathBuf>,
@@ -431,13 +494,20 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
             0 => break,
             _ => {}
         }
-        if message.message == WM_MOUSEWHEEL
-            && matches!(
+        if message.message == WM_MOUSEWHEEL {
+            let hovered = window_from_screen_point(Point::packed(message.lparam));
+            if unsafe {
+                GetDlgCtrlID(hovered) as usize == image_view::SURFACE
+                    && GetParent(hovered) == window
+            } {
+                message.window = hovered;
+            }
+            if matches!(
                 unsafe { GetDlgCtrlID(message.window) } as usize,
-                EDITOR | data_view::PRETTY_EDITOR | GUTTER | OTHER_GUTTER
-            )
-        {
-            merge_queued_wheel(&mut message);
+                EDITOR | data_view::PRETTY_EDITOR | GUTTER_FIRST..=GUTTER_LAST
+            ) {
+                merge_queued_wheel(&mut message);
+            }
         }
         if matches!(
             message.message,
@@ -466,15 +536,24 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
                 }
             });
         }
+        if matches!(
+            message.message,
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+        ) && message.wparam == 0x11
+        {
+            with_app(|app| app.refresh_terminal_cursor());
+        }
         let used = if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-            with_app(|app| {
-                if preferences::has_focus(app.preferences_window, message.window) {
-                    preferences::keyboard(app.preferences_window, message.wparam as i32)
-                } else {
-                    app.keyboard(message.window, message.wparam as i32)
-                }
+            image_view::picker_key(message.window, message.wparam as i32).unwrap_or_else(|| {
+                with_app(|app| {
+                    if preferences::has_focus(app.preferences_window, message.window) {
+                        preferences::keyboard(app.preferences_window, message.wparam as i32)
+                    } else {
+                        app.keyboard(message.window, message.wparam as i32)
+                    }
+                })
+                .unwrap_or(false)
             })
-            .unwrap_or(false)
         } else {
             false
         };
@@ -513,6 +592,10 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
     match message {
         data_view::READY => {
             with_app(|app| app.complete_data_view(wp as Handle));
+            return 0;
+        }
+        image_view::READY => {
+            with_app(|app| app.complete_image(wp as Handle));
             return 0;
         }
         data_view::TOGGLE => {
@@ -798,13 +881,17 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                                 item.rect.width(),
                                 px(24),
                             ),
-                            crate::i18n::text("ui.code.editor.for.windows"),
+                            i18n::text("ui.drop.files.or.folders"),
                             palette.font,
                             palette.muted,
                             false,
                         );
                     }
                     LIST => chrome::paint_file_row(item, palette, palette.dpi),
+                    OPEN_ANYTHING | EXPLORER_OPEN_ROOT | WELCOME_FOLDER | WELCOME_OPEN
+                    | WELCOME_NEW => {
+                        chrome::paint_workbench_action(item, palette);
+                    }
                     git::GRAPH_LIST => {
                         with_app(|app| app.paint_graph_row(item, palette))
                             .unwrap_or_else(|| fill(item.dc, item.rect, palette.panel));
@@ -813,7 +900,8 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                         let toolbar = BUTTONS.iter().any(|button| button.0 == id);
                         let mode = (data_view::FIRST_MODE..=data_view::LAST_MODE).contains(&id);
                         let data_button = mode
-                            || (data_view::OPEN_WEB_FIRST..=data_view::OPEN_WEB_LAST).contains(&id);
+                            || (data_view::OPEN_WEB_FIRST..=data_view::OPEN_WEB_LAST).contains(&id)
+                            || (build::FIRST..=build::LAST).contains(&id);
                         let active = with_app(|app| {
                             if mode {
                                 app.data_mode_selected(id)
@@ -828,10 +916,12 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                             palette.control_rgb
                         };
                         let tint = chrome::button_tint(item, palette, base, active);
-                        if matches!(
-                            id,
-                            browser::WORK_FOLDER | browser::OPEN_FILE | browser::RECENT_FILE
-                        ) {
+                        if toolbar
+                            || matches!(
+                                id,
+                                browser::WORK_FOLDER | browser::OPEN_FILE | browser::RECENT_FILE
+                            )
+                        {
                             fill(
                                 item.dc,
                                 item.rect,
@@ -908,10 +998,13 @@ impl App {
             .iter()
             .map(|&(id, label, size)| Ok((button(id, i18n::text(label))?, size)))
             .collect::<io::Result<Vec<_>>>()?;
+        let [folder, open, new] = WELCOME_ACTIONS;
         let mut app = Self {
             window,
             toolbar,
-            data_buttons: data_view::pane_buttons(window)?,
+            open_anything: button(OPEN_ANYTHING, i18n::text("ui.open.a.file.folder.or.url"))?,
+            editor_panes: vec![EditorPane::new(window, 0)?],
+            build_tools: build::Tools::new(),
             chrome: chrome::Chrome::new(window)?,
             dock: dock::Dock::new(window)?,
             secondary_browser: None,
@@ -920,6 +1013,7 @@ impl App {
             explorer: explorer::Explorer::new(window)?,
             git: git::Panel::new(window)?,
             sidebar_title: static_label(SIDEBAR_TITLE, crate::i18n::text("ui.explorer"))?,
+            open_workspace: button(EXPLORER_OPEN_ROOT, i18n::text("ui.open.folder.action"))?,
             list: child(
                 window,
                 LIST,
@@ -934,25 +1028,16 @@ impl App {
                     | WS_TABSTOP
                     | WS_VSCROLL,
             )?,
-            gutter: child(window, GUTTER, chrome::SURFACE, "", 0)?,
-            other_gutter: child(window, OTHER_GUTTER, chrome::SURFACE, "", 0)?,
             gutter_caret: Cell::new(None),
-            gutter_scroll: [(0, 0, 0); 2],
-            status: static_label(
-                STATUS,
-                crate::i18n::text("ui.open.a.file.or.choose.a.workspace"),
-            )?,
+            status: static_label(STATUS, "")?,
             location: static_label(LOCATION, "")?,
             mode_label: static_label(0, "")?,
             editor_tools: child(window, EDITOR_TOOLS, "STATIC", "", 0x000d)?,
             welcome: child(window, WELCOME, "STATIC", "Maker", 0x000d)?,
             welcome_actions: [
-                button(WELCOME_OPEN, crate::i18n::text("ui.open.file.ctrl.o"))?,
-                button(
-                    WELCOME_FOLDER,
-                    crate::i18n::text("ui.open.folder.ctrl.k.ctrl.o"),
-                )?,
-                button(WELCOME_NEW, crate::i18n::text("ui.new.file.ctrl.n"))?,
+                button(folder.0, i18n::text(folder.1))?,
+                button(open.0, i18n::text(open.1))?,
+                button(new.0, i18n::text(new.1))?,
             ],
             query: input(QUERY)?,
             replacement: input(REPLACEMENT)?,
@@ -962,8 +1047,6 @@ impl App {
             dismiss: button(DISMISS, crate::i18n::text("ui.close"))?,
             documents: Vec::new(),
             active: None,
-            other: None,
-            active_right: false,
             window_title: RefCell::new("Maker".into()),
             untitled: 0,
             recently_closed: Vec::new(),
@@ -1004,9 +1087,11 @@ impl App {
 
     fn layout(&mut self) {
         self.layout_geometry();
+        self.update_image_status();
         self.refresh_tab();
-        repaint(self.gutter);
-        repaint(self.other_gutter);
+        for group in self.editor_groups() {
+            repaint(self.editor_panes[group].gutter);
+        }
         repaint(self.window);
     }
 
@@ -1029,12 +1114,7 @@ impl App {
         let (width, height) = (rect.width(), rect.height());
         let bar = self.px(34);
         let step = self.px(6);
-        let mut x = self.px(8);
-        for &(button, size) in &self.toolbar {
-            place(button, x, self.px(4), self.px(size), self.px(25));
-            show(button, true);
-            x += self.px(size + 2);
-        }
+        self.layout_workbench_header(width);
         let mut top = bar;
         if self.mode.is_some_and(|mode| !mode.floats()) {
             top += self.px(30) + 2 * step;
@@ -1125,7 +1205,24 @@ impl App {
         );
         show(self.dock.sidebar_splitter, sidebar_split);
         show(self.sidebar_title, self.sidebar);
-        show(self.list, self.sidebar);
+        let empty_workspace = self.sidebar
+            && !self.git.open
+            && self.is_tree()
+            && self.root.is_none()
+            && !self.documents.is_empty()
+            && content_width >= self.px(100)
+            && bottom - list_top >= self.px(44);
+        if empty_workspace {
+            place(
+                self.open_workspace,
+                content_left + self.px(12),
+                list_top + self.px(10),
+                content_width - self.px(24),
+                self.px(29),
+            );
+        }
+        show(self.open_workspace, empty_workspace);
+        show(self.list, self.sidebar && !empty_workspace);
         self.layout_explorer_buttons(Rect::from_size(content_left, top, content_width, bar));
         if self.sidebar {
             show_overlay(
@@ -1143,41 +1240,62 @@ impl App {
             bottom - top,
         ));
         self.dock.area = editor_area;
-        let split = self.other.is_some();
-        let (first, second, splitter) = self.dock.panes(step);
-        place(
-            self.dock.splitter,
-            splitter.left,
-            splitter.top,
-            splitter.width(),
-            splitter.height(),
-        );
-        show(self.dock.splitter, split);
-        for (group, pane) in [if split { first } else { editor_area }, second]
-            .into_iter()
-            .enumerate()
-        {
-            let visible = pane.width() > 0 && pane.height() >= bar && (group == 0 || split);
+        self.dock.layout_editor(step);
+        for group in 0..self.editor_panes.len() {
             let tabs = self.chrome.tab_handle(group);
-            let breadcrumb = self.chrome.breadcrumbs[group];
-            place(tabs, pane.left, pane.top, pane.width(), bar);
+            let breadcrumb = self.chrome.breadcrumb_handle(group);
+            let controls = &self.editor_panes[group];
+            let Some(pane) = self.pane_rect(group) else {
+                for control in [tabs, breadcrumb, controls.gutter]
+                    .into_iter()
+                    .chain(controls.buttons())
+                {
+                    show(control, false);
+                }
+                continue;
+            };
+            let visible = pane.width() > 0 && pane.height() >= bar;
+            place(
+                tabs,
+                pane.left,
+                pane.top,
+                pane.width(),
+                pane.height().min(bar),
+            );
+            let breadcrumb_height = (pane.height() - bar).clamp(0, self.px(23));
+            let show_breadcrumb = visible && breadcrumb_height >= self.px(18);
             let breadcrumb_rect =
-                Rect::from_size(pane.left, pane.top + bar, pane.width(), self.px(23));
-            let breadcrumb_width = self.layout_data_buttons(group, breadcrumb_rect, visible);
+                Rect::from_size(pane.left, pane.top + bar, pane.width(), breadcrumb_height);
+            let breadcrumb_width =
+                self.layout_data_buttons(group, breadcrumb_rect, show_breadcrumb);
+            let breadcrumb_width = self.layout_build_buttons(
+                group,
+                Rect::from_size(
+                    breadcrumb_rect.left,
+                    breadcrumb_rect.top,
+                    breadcrumb_width,
+                    breadcrumb_rect.height(),
+                ),
+                show_breadcrumb,
+            );
             place(
                 breadcrumb,
                 pane.left,
                 pane.top + bar,
                 breadcrumb_width,
-                self.px(23),
+                breadcrumb_height,
             );
             show(tabs, visible);
-            show(breadcrumb, visible && self.group_document(group).is_some());
+            show(
+                breadcrumb,
+                show_breadcrumb && self.group_document(group).is_some(),
+            );
         }
-        self.layout_welcome(self.pane_content(0));
+        self.layout_welcome(self.pane_content(self.active_group()));
         let gutter_width = PAINT.get().map_or(self.px(52), |paint| paint.gutter_width);
         let inset = |pane: Rect| gutter_width.min(pane.width() / 2).max(0);
-        for (group, gutter) in [self.gutter, self.other_gutter].into_iter().enumerate() {
+        for &(group, _) in &self.dock.editor_layout.panes {
+            let gutter = self.editor_panes[group].gutter;
             let pane = self.pane_content(group);
             let has_editor = self
                 .group_document(group)
@@ -1186,10 +1304,12 @@ impl App {
             show(gutter, has_editor && inset(pane) > 0 && pane.height() > 0);
         }
         for (index, document) in self.documents.iter().enumerate() {
-            let visible =
-                Some(index) == self.group_document(document.group) && document.source_visible();
+            let pane = self.pane_content(document.group);
+            let visible = Some(index) == self.group_document(document.group)
+                && document.source_visible()
+                && pane.width() > 0
+                && pane.height() > 0;
             if visible {
-                let pane = self.pane_content(document.group);
                 let inset = inset(pane);
                 place(
                     document.editor,
@@ -1203,7 +1323,8 @@ impl App {
         }
         self.layout_browsers();
         self.layout_data_panels();
-        let location_width = self.px(244).min(width / 2);
+        self.layout_images();
+        let location_width = self.px(335).min(width / 2);
         let margin = self.px(10);
         place(
             self.status,
@@ -1224,21 +1345,76 @@ impl App {
     }
 
     fn group_document(&self, group: usize) -> Option<usize> {
-        if group == usize::from(self.active_right) {
-            self.active
-        } else {
-            self.other
+        let pane = self.editor_panes.get(group)?;
+        pane.selected
+            .and_then(|editor| {
+                self.documents
+                    .iter()
+                    .position(|doc| doc.group == group && doc.editor == editor)
+            })
+            .or_else(|| self.documents.iter().rposition(|doc| doc.group == group))
+    }
+
+    fn active_group(&self) -> usize {
+        self.active.map_or_else(
+            || self.editor_groups().first().copied().unwrap_or(0),
+            |index| self.documents[index].group,
+        )
+    }
+
+    fn editor_groups(&self) -> Vec<usize> {
+        self.dock.tree.groups()
+    }
+
+    fn visible_documents(&self) -> impl Iterator<Item = usize> + '_ {
+        self.editor_groups()
+            .into_iter()
+            .filter_map(|group| self.group_document(group))
+    }
+
+    fn pane_rect(&self, group: usize) -> Option<Rect> {
+        self.dock
+            .editor_layout
+            .panes
+            .iter()
+            .find_map(|&(id, rect)| (id == group).then_some(rect))
+    }
+
+    fn pane_group_at(&self, point: Point) -> Option<usize> {
+        self.dock
+            .editor_layout
+            .panes
+            .iter()
+            .find_map(|&(group, rect)| rect.has(point).then_some(group))
+    }
+
+    fn ensure_editor_pane(&mut self, group: usize) -> io::Result<()> {
+        if group >= MAX_EDITOR_PANES {
+            return Err(io::Error::other(i18n::text("ui.editor.pane.limit")));
         }
+        while self.editor_panes.len() <= group {
+            let id = self.editor_panes.len();
+            self.chrome.ensure_pane(self.window, id)?;
+            let pane = EditorPane::new(self.window, id)?;
+            for (control, key) in pane
+                .buttons()
+                .zip(data_view::BUTTON_LABELS.into_iter().chain(build::LABELS))
+            {
+                self.chrome.tips.control(control, i18n::text(key));
+            }
+            if let Some(paint) = PAINT.get() {
+                for control in pane.buttons() {
+                    set_font(control, paint.font);
+                }
+            }
+            self.editor_panes.push(pane);
+        }
+        Ok(())
     }
 
     fn pane_content(&self, group: usize) -> Rect {
-        let (first, second, _) = self.dock.panes(self.px(6));
-        let pane = if self.other.is_none() {
-            self.dock.area
-        } else if group == 0 {
-            first
-        } else {
-            second
+        let Some(pane) = self.pane_rect(group) else {
+            return Rect::default();
         };
         let header = self.px(if self.group_document(group).is_some() {
             57
@@ -1252,16 +1428,24 @@ impl App {
     }
 
     fn layout_welcome(&self, area: Rect) {
-        let width = self.px(260).min(area.width().saturating_sub(self.px(24)));
+        let width = self.px(336).min((area.width() - self.px(24)).max(0));
         let left = area.left + (area.width() - width) / 2;
-        let top = area.top + ((area.height() - self.px(186)) / 2).max(self.px(12));
-        let visible = self.documents.is_empty() && width > 0 && area.height() >= self.px(70);
-        place(self.welcome, left, top, width, self.px(66));
-        show(self.welcome, visible);
+        let row = self.px(33);
+        let gap = self.px(6);
+        let actions_height = 3 * row + 2 * gap;
+        let heading = if area.height() >= actions_height + self.px(85) {
+            self.px(76)
+        } else {
+            0
+        };
+        let top = area.top + ((area.height() - actions_height - heading) / 2).max(self.px(4));
+        let visible = self.documents.is_empty() && width >= self.px(70);
+        place(self.welcome, left, top, width, heading);
+        show(self.welcome, visible && heading > 0);
         for (index, action) in self.welcome_actions.into_iter().enumerate() {
-            let y = top + self.px(75 + index as i32 * 34);
-            place(action, left, y, width, self.px(29));
-            show(action, visible && y + self.px(29) <= area.bottom);
+            let y = top + heading + index as i32 * (row + gap);
+            place(action, left, y, width, row);
+            show(action, visible && y + row <= area.bottom);
         }
     }
 
@@ -1341,7 +1525,8 @@ impl App {
             .editor()
             .map(|editor| relative_rect(editor, self.window))
             .unwrap_or_else(|| {
-                let mut tabs = relative_rect(self.chrome.tabs, self.window);
+                let mut tabs =
+                    relative_rect(self.chrome.tab_handle(self.active_group()), self.window);
                 tabs.top = tabs.bottom;
                 tabs
             });
@@ -1415,11 +1600,7 @@ impl App {
                     .sum::<i32>(),
             );
         }
-        for (handle, key) in self.welcome_actions.into_iter().zip([
-            "ui.open.file.ctrl.o",
-            "ui.open.folder.ctrl.k.ctrl.o",
-            "ui.new.file.ctrl.n",
-        ]) {
+        for (handle, (_, key, _)) in self.welcome_actions.into_iter().zip(WELCOME_ACTIONS) {
             title(handle, i18n::text(key));
         }
         for (handle, key) in [
@@ -1428,18 +1609,29 @@ impl App {
             (self.explorer.folder, "ui.new.folder"),
             (self.git.explorer, "ui.explorer"),
             (self.git.changes, "ui.source.control"),
+            (self.open_anything, "ui.open.a.file.folder.or.url"),
+            (self.open_workspace, "ui.open.folder.action"),
         ] {
             title(handle, i18n::text(key));
         }
         self.refresh_git_locale();
-        for buttons in self.data_buttons {
-            for (button, key) in buttons.into_iter().zip([
-                "ui.source",
-                "data.pretty",
-                "ui.tree",
-                "ui.open.in.browser",
-            ]) {
+        for (handle, key) in [
+            (self.explorer.file, "ui.new.file"),
+            (self.explorer.folder, "ui.new.folder"),
+            (self.git.explorer, "ui.explorer"),
+            (self.git.changes, "ui.source.control"),
+            (self.open_anything, "ui.open.anything.hint"),
+        ] {
+            self.chrome.tips.control(handle, i18n::text(key));
+        }
+        for pane in &self.editor_panes {
+            for (button, key) in pane.data_buttons.into_iter().zip(data_view::BUTTON_LABELS) {
                 title(button, i18n::text(key));
+                self.chrome.tips.control(button, i18n::text(key));
+            }
+            for (button, key) in pane.build_buttons.into_iter().zip(build::LABELS) {
+                title(button, i18n::text(key));
+                self.chrome.tips.control(button, i18n::text(key));
             }
         }
         for doc in &mut self.documents {
@@ -1451,11 +1643,7 @@ impl App {
                 doc.label = i18n::text("ui.new.tab").to_owned();
             }
         }
-        if self.documents.is_empty() {
-            self.report(i18n::text("ui.open.a.file.or.choose.a.workspace"));
-        } else {
-            self.report("");
-        }
+        self.report("");
         if self.git.open {
             self.show_git_items();
         } else if self.mode.is_none() && !self.showing_issues {
@@ -1475,11 +1663,13 @@ impl App {
         );
         send(self.list, LB_SETITEMHEIGHT, 0, self.px(22) as isize);
         let previous = PAINT.replace(Some(paint));
+        self.chrome.tips.colors(paint.menu_rgb, paint.foreground);
+        image_view::refresh_picker();
         for control in self
             .git
             .controls()
             .into_iter()
-            .chain(self.data_buttons.into_iter().flatten())
+            .chain(self.editor_panes.iter().flat_map(EditorPane::buttons))
         {
             set_font(control, paint.font);
             repaint(control);
@@ -1492,6 +1682,8 @@ impl App {
             set_font(*control, paint.font);
         }
         for control in [
+            self.open_anything,
+            self.open_workspace,
             self.sidebar_title,
             self.explorer.input,
             self.list,
@@ -1552,6 +1744,9 @@ impl App {
             .or_else(|| {
                 self.active.and_then(|index| {
                     let doc = &self.documents[index];
+                    if let Some(view) = &doc.image {
+                        return Some(view.surface);
+                    }
                     let mode = doc.data_mode();
                     if mode == data_view::ViewMode::Raw {
                         return None;
@@ -1559,7 +1754,9 @@ impl App {
                     doc.data_view
                         .as_ref()
                         .and_then(data_view::View::focus)
-                        .or(Some(self.data_buttons[doc.group][mode as usize]))
+                        .or(Some(
+                            self.editor_panes[doc.group].data_buttons[mode as usize],
+                        ))
                 })
             })
             .or_else(|| self.editor())
@@ -1586,6 +1783,17 @@ impl App {
         code: &str,
         encoding: Encoding,
     ) -> io::Result<()> {
+        self.add_document_with_image(path, label, code, encoding, None)
+    }
+
+    fn add_document_with_image(
+        &mut self,
+        path: Option<PathBuf>,
+        label: String,
+        code: &str,
+        encoding: Encoding,
+        image: Option<image_view::View>,
+    ) -> io::Result<()> {
         let editor = child(
             self.window,
             EDITOR,
@@ -1607,6 +1815,9 @@ impl App {
         set_editor_text(editor, code);
         send(editor, EM_EMPTYUNDOBUFFER, 0, 0);
         send(editor, EM_SETMODIFY, 0, 0);
+        if image.as_ref().is_some_and(|view| !view.svg) {
+            send(editor, EM_SETREADONLY, 1, 0);
+        }
         send(
             editor,
             EM_SETEVENTMASK,
@@ -1618,15 +1829,20 @@ impl App {
             .map(Language::from_path)
             .unwrap_or(Language::Plain);
         let index = self.documents.len();
+        let build_buttons = self.build_tools.buttons(path.as_deref());
+        let dirty = image
+            .as_ref()
+            .and_then(|view| view.raster.as_ref())
+            .is_some_and(image_view::Raster::dirty);
         self.documents.push(Document {
             editor,
-            group: usize::from(self.active_right),
+            group: self.active_group(),
             revision: 0,
             path,
             label,
             encoding,
             language,
-            dirty: false,
+            dirty,
             highlighting: None,
             highlight_pending: false,
             colored_view: None,
@@ -1636,25 +1852,38 @@ impl App {
             response: false,
             response_url: None,
             data_view: None,
+            image,
+            build_buttons,
         });
         self.format(index, true);
         self.activate(index, true);
+        self.animate_editor_tab_open(index);
         Ok(())
     }
 
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
+        self.open_path_with_svg_preview(path, true)
+    }
+
+    fn open_path_with_svg_preview(&mut self, path: &Path, svg_preview: bool) -> io::Result<()> {
         let path = std::path::absolute(path)?;
         if archive::supported(&path) {
             return self.archive_extract(path);
         }
-        if let Some(index) = self.documents.iter().position(|document| {
-            document
-                .path
-                .as_ref()
-                .is_some_and(|open| same_path(open, &path))
-        }) {
+        if let Some(index) = self.find_open_path(&path) {
+            if !svg_preview && self.documents[index].data_mode() == data_view::ViewMode::Image {
+                return self.change_document_data_mode(index, data_view::ViewMode::Raw);
+            }
             self.activate(index, true);
             return Ok(());
+        }
+        let label = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        if image_view::is_raster(&path) {
+            return self.add_raster_document(path, label);
         }
         let (code, encoding) = text::read(&path)?;
         if code.len() > 64 * 1024 * 1024 {
@@ -1662,12 +1891,43 @@ impl App {
                 "ui.maker.opens.text.files.up.to.64",
             )));
         }
-        let label = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned();
-        self.add_document(Some(path), label, &code, encoding)
+        let image = if svg_preview {
+            image_view::View::for_svg_file(self.window, &path)?
+        } else {
+            None
+        };
+        self.add_document_with_image(Some(path), label, &code, encoding, image)
+    }
+
+    fn find_open_path(&self, path: &Path) -> Option<usize> {
+        self.documents.iter().position(|document| {
+            document
+                .path
+                .as_deref()
+                .is_some_and(|open| same_path(open, path))
+        })
+    }
+
+    fn add_raster_document(&mut self, path: PathBuf, label: String) -> io::Result<()> {
+        if !fs::metadata(&path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                i18n::text("image.error"),
+            ));
+        }
+        let image = image_view::View::raster(self.window)?;
+        self.add_document_with_image(Some(path), label, "", Encoding::default(), Some(image))
+    }
+
+    fn add_raster_draft(
+        &mut self,
+        path: Option<PathBuf>,
+        label: String,
+        raster: image_view::Raster,
+    ) -> io::Result<()> {
+        let mut image = image_view::View::raster(self.window)?;
+        image.raster = Some(raster);
+        self.add_document_with_image(path, label, "", Encoding::default(), Some(image))
     }
 
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
@@ -1694,10 +1954,8 @@ impl App {
         if self.showing_issues && self.active != Some(index) {
             self.show_files("");
         }
-        if self.other.is_some() && self.documents[index].group != usize::from(self.active_right) {
-            self.other = self.active;
-            self.active_right = !self.active_right;
-        }
+        let document = &self.documents[index];
+        self.editor_panes[document.group].selected = Some(document.editor);
         self.active = Some(index);
         self.layout();
         if self.documents[index].highlight_pending {
@@ -1713,9 +1971,9 @@ impl App {
     }
 
     fn refresh_tab(&self) {
-        for group in 0..2 {
+        for group in self.editor_groups() {
             repaint(self.chrome.tab_handle(group));
-            repaint(self.chrome.breadcrumbs[group]);
+            repaint(self.chrome.breadcrumb_handle(group));
         }
     }
 
@@ -1723,11 +1981,13 @@ impl App {
         let label = if let Some(document) = self.active.map(|index| &self.documents[index]) {
             if let Some(view) = &document.browser {
                 title(self.location, &view.base().display().to_string());
+            } else if let Some(view) = &document.image {
+                title(self.location, &view.status(self.dpi));
             } else if document.data_mode() != data_view::ViewMode::Raw {
-                let mode = if document.data_mode() == data_view::ViewMode::Pretty {
-                    i18n::text("data.pretty")
-                } else {
-                    crate::i18n::text("ui.tree")
+                let mode = match document.data_mode() {
+                    data_view::ViewMode::Markdown => i18n::text("image.preview"),
+                    data_view::ViewMode::Pretty => i18n::text("data.pretty"),
+                    _ => i18n::text("ui.tree"),
                 };
                 title(
                     self.location,
@@ -1760,17 +2020,24 @@ impl App {
         let (line, column) = caret_position(editor, self.settings.wrap);
         let current = Some((editor, line + 1));
         if self.gutter_caret.replace(current) != current {
-            repaint(self.gutter);
-            if self.other.is_some() {
-                repaint(self.other_gutter);
+            for group in self.editor_groups() {
+                repaint(self.editor_panes[group].gutter);
             }
         }
         let newline = if document.encoding.crlf { "CRLF" } else { "LF" };
+        let position = i18n::message(
+            "ui.status.position",
+            &[(line + 1).to_string(), column.to_string()],
+        );
+        let encoding = if document.encoding.bom {
+            "UTF-8 BOM"
+        } else {
+            "UTF-8"
+        };
         title(
             self.location,
             &format!(
-                "{}:{column}   ·   {}   ·   {newline}",
-                line + 1,
+                "{position}   ·   {}   ·   {encoding}   ·   {newline}",
                 document.language.label()
             ),
         );
@@ -1938,21 +2205,17 @@ impl App {
         unsafe {
             KillTimer(self.window, COLOR_TIMER);
         }
-        let indices = [self.active, self.other];
-        for index in indices.into_iter().flatten() {
+        let indices: Vec<_> = self.visible_documents().collect();
+        for index in indices {
             self.format(index, false);
         }
     }
 
     fn schedule_viewport_highlight(&self, editor: Handle) {
-        if [self.active, self.other]
-            .into_iter()
-            .flatten()
-            .any(|index| {
-                let document = &self.documents[index];
-                document.editor == editor && document.colored_view.is_some()
-            })
-        {
+        if self.visible_documents().any(|index| {
+            let document = &self.documents[index];
+            document.editor == editor && document.colored_view.is_some()
+        }) {
             unsafe {
                 SetTimer(self.window, VIEWPORT_TIMER, 75, 0);
             }
@@ -1963,7 +2226,8 @@ impl App {
         unsafe {
             KillTimer(self.window, VIEWPORT_TIMER);
         }
-        for index in [self.active, self.other].into_iter().flatten() {
+        let indices: Vec<_> = self.visible_documents().collect();
+        for index in indices {
             if self.documents[index].colored_view.is_some() {
                 self.format(index, false);
             }
@@ -1971,25 +2235,52 @@ impl App {
     }
 
     fn save_document(&mut self, index: usize, save_as: bool) -> io::Result<bool> {
+        self.commit_tree_edit(index)?;
+        self.sync_pretty_to_source(index);
         let document = &self.documents[index];
         if document.is_preview() || document.browser.is_some() {
             self.report(crate::i18n::text("ui.preview.tabs.are.read.only"));
             return Ok(false);
         }
-        let path = if let Some(path) = document.path.as_ref().filter(|_| !save_as) {
+        let raster = document.is_raster();
+        let dirty = document.modified();
+        if raster && !dirty && !save_as && document.path.is_some() {
+            return Ok(true);
+        }
+        let convert = raster
+            && document
+                .path
+                .as_deref()
+                .is_some_and(|path| image_view::writable_format(path).is_none());
+        let path = if let Some(path) = document.path.as_ref().filter(|_| !save_as && !convert) {
             path.clone()
         } else {
             let suggestion = document
                 .path
                 .as_ref()
                 .and_then(|path| path.file_name())
-                .unwrap_or(OsStr::new("untitled.txt"));
-            let Some(path) = file_dialog(self.window, true, suggestion)?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(if raster {
+                        "untitled.png"
+                    } else {
+                        "untitled.txt"
+                    })
+                });
+            let suggestion = if convert {
+                suggestion.with_extension("png")
+            } else {
+                suggestion
+            };
+            let Some(mut path) = file_dialog(self.window, true, suggestion.as_os_str())?
                 .into_iter()
                 .next()
             else {
                 return Ok(false);
             };
+            if raster && path.extension().is_none() {
+                path.set_extension("png");
+            }
             path
         };
         if self.documents.iter().enumerate().any(|(i, other)| {
@@ -2004,12 +2295,40 @@ impl App {
             )));
         }
         let editor = document.editor;
-        let dirty = send(editor, EM_GETMODIFY, 0, 0) != 0;
         let changed_path = document
             .path
             .as_ref()
             .is_none_or(|open| !same_path(open, &path));
-        if dirty || save_as || changed_path {
+        let blank_view = if document.path.is_none() && !raster && editor_size(editor) == 0 {
+            if image_view::is_svg(&path) {
+                Some(image_view::View::svg(self.window)?)
+            } else if image_view::is_raster(&path) {
+                Some(image_view::View::raster(self.window)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(view) = &blank_view {
+            let bytes = image_view::blank_file(&path)?;
+            text::write_atomically(&path, |file| std::io::Write::write_all(file, &bytes))?;
+            if view.svg {
+                let (source, _) = text::decode(&bytes)?;
+                set_editor_text(editor, &source);
+                send(editor, EM_EMPTYUNDOBUFFER, 0, 0);
+            } else {
+                send(editor, EM_SETREADONLY, 1, 0);
+            }
+        } else if raster {
+            document
+                .image
+                .as_ref()
+                .unwrap()
+                .save_raster(document.path.as_deref(), &path)?;
+        } else if image_view::is_raster(&path) {
+            return Err(io::Error::other(i18n::text("image.save.text")));
+        } else if dirty || save_as || changed_path {
             text::save(&path, &editor_text(editor), document.encoding)?;
         }
         let document = &mut self.documents[index];
@@ -2023,7 +2342,23 @@ impl App {
         {
             document.data_view = None;
         }
+        if let Some(mut view) = blank_view {
+            view.open_tools();
+            document.image = Some(view);
+        } else if !raster && !image_view::is_svg(&path) {
+            document.image = None;
+        }
+        if let Some(canvas) = document
+            .image
+            .as_mut()
+            .and_then(|view| view.raster.as_mut())
+        {
+            canvas.saved();
+        }
         document.language = Language::from_path(&path);
+        if changed_path {
+            document.build_buttons = self.build_tools.buttons(Some(&path));
+        }
         document.path = Some(path);
         document.dirty = false;
         send(editor, EM_SETMODIFY, 0, 0);
@@ -2034,13 +2369,18 @@ impl App {
         self.refresh_tab();
         self.update_status();
         self.report(crate::i18n::text("ui.saved"));
+        self.queue_session_save();
         self.request_git_refresh();
         Ok(true)
     }
 
     fn confirm_document(&mut self, index: usize) -> bool {
+        if let Err(error) = self.commit_tree_edit(index) {
+            self.show_error(error);
+            return false;
+        }
         let document = &self.documents[index];
-        if send(document.editor, EM_GETMODIFY, 0, 0) == 0 {
+        if !document.modified() {
             return true;
         }
         match message(
@@ -2079,6 +2419,8 @@ impl App {
     }
 
     fn remove_document(&mut self, index: usize, remember: bool) {
+        let strip = self.chrome.tab_handle(self.documents[index].group);
+        let closing_cell = self.tab_cell(index);
         self.clear_tab_motion();
         let document = self.documents.remove(index);
         self.dock.forget_window_move(document.editor);
@@ -2093,7 +2435,6 @@ impl App {
             .documents
             .iter()
             .rposition(|doc| doc.group == document.group);
-        let had_split = self.other.is_some();
         self.active = self.active.and_then(|old| {
             if old == index {
                 replacement
@@ -2101,16 +2442,12 @@ impl App {
                 Some(adjust(old))
             }
         });
-        self.other = self.other.and_then(|old| {
-            if old == index {
-                replacement
-            } else {
-                Some(adjust(old))
-            }
-        });
-        if had_split && (self.active.is_none() || self.other.is_none()) {
-            self.active = self.active.or(self.other);
-            self.collapse_editor_groups();
+        if self.editor_panes[document.group].selected == Some(document.editor) {
+            self.editor_panes[document.group].selected =
+                replacement.map(|i| self.documents[i].editor);
+        }
+        if replacement.is_none() {
+            self.dock.tree.remove(document.group);
         }
         if self.documents.is_empty() {
             self.layout();
@@ -2120,9 +2457,13 @@ impl App {
         } else {
             self.activate(
                 self.active
+                    .or_else(|| self.visible_documents().next())
                     .unwrap_or_else(|| index.min(self.documents.len() - 1)),
                 true,
             );
+        }
+        if let Some(cell) = closing_cell {
+            motion::close_tab(self.window, strip, cell);
         }
     }
 
@@ -2510,7 +2851,7 @@ impl App {
                 path, line, column, ..
             } => {
                 let (path, line, column) = (path.clone(), *line, *column);
-                self.open_path(&path)?;
+                self.open_path_with_svg_preview(&path, false)?;
                 self.jump_line(line, column);
             }
             ListItem::Issue { index, .. } => {
@@ -2552,7 +2893,11 @@ impl App {
             .documents
             .iter()
             .filter(|doc| doc.dirty)
-            .filter_map(|doc| doc.path.clone().map(|path| (path, editor_text(doc.editor))))
+            .filter_map(|doc| {
+                doc.path
+                    .clone()
+                    .map(|path| (path, editor_text(doc.content_editor())))
+            })
             .collect::<Vec<_>>();
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3032,24 +3377,31 @@ impl App {
         let Some(index) = self.documents.iter().position(|doc| doc.editor == editor) else {
             return;
         };
-        self.documents[index].revision = self.documents[index].revision.wrapping_add(1);
         self.documents[index].data_view = None;
-        let syntax = self.documents[index].language != Language::Plain;
-        self.documents[index].highlight_pending = syntax;
-        let dirty = send(editor, EM_GETMODIFY, 0, 0) != 0;
+        if !self.documents[index].is_raster() {
+            self.documents[index].image = None;
+        }
+        self.record_text_edit(index);
+    }
+
+    fn update_document_dirty(&mut self, index: usize) {
+        let dirty = self.documents[index].modified();
         if self.documents[index].dirty != dirty {
             self.documents[index].dirty = dirty;
             self.refresh_tab();
             self.update_status();
         }
+    }
+
+    fn record_text_edit(&mut self, index: usize) {
+        self.documents[index].revision = self.documents[index].revision.wrapping_add(1);
+        let syntax = self.documents[index].language != Language::Plain;
+        self.documents[index].highlight_pending = syntax;
+        self.update_document_dirty(index);
         if self.showing_issues {
             self.show_files("");
         }
-        repaint(if self.documents[index].group == 0 {
-            self.gutter
-        } else {
-            self.other_gutter
-        });
+        repaint(self.editor_panes[self.documents[index].group].gutter);
         self.queue_session_save();
         if syntax {
             self.queue_highlight();
@@ -3064,7 +3416,10 @@ impl App {
 
     fn on_command(&mut self, id: usize, event: u16, sender: Handle) {
         match (id, event) {
-            (data_view::TREE, 4) | (data_view::PRETTY_EDITOR, EN_SETFOCUS) => {
+            (data_view::PRETTY_EDITOR, EN_CHANGE) => self.pretty_changed(sender),
+            (data_view::EDIT_VALUE, 0) => self.edit_selected_tree_value(sender),
+            (data_view::TREE, 4)
+            | (data_view::PRETTY_EDITOR | data_view::TREE_INPUT, EN_SETFOCUS) => {
                 self.data_view_focus(sender)
             }
             (data_view::EXPAND_ALL | data_view::COLLAPSE_ALL, 0) => {
@@ -3152,6 +3507,7 @@ impl App {
 
     fn perform(&mut self, id: usize) -> io::Result<()> {
         match id {
+            build::FIRST..=build::LAST => self.run_build_action(id)?,
             data_view::FIRST_MODE..=data_view::LAST_MODE => self.change_data_mode(id)?,
             data_view::OPEN_WEB_FIRST..=data_view::OPEN_WEB_LAST => {
                 self.open_markup_in_browser(id - data_view::OPEN_WEB_FIRST)?
@@ -3159,7 +3515,7 @@ impl App {
             file_actions::COPY | file_actions::PASTE => {
                 self.file_clipboard(id, self.choose_clipboard_list())?;
             }
-            browser::NEW_TAB => self.new_browser()?,
+            browser::NEW_TAB | OPEN_ANYTHING => self.new_browser()?,
             dock::NEW_SECONDARY => {
                 let base = self.root.clone().map_or_else(std::env::current_dir, Ok)?;
                 if let Some(path) = folder_dialog(
@@ -3195,9 +3551,11 @@ impl App {
             | terminal::DOCK_LEFT
             | terminal::DOCK_RIGHT
             | terminal::DOCK_SIDEBAR
+            | terminal::SPLIT_TAB
+            | terminal::CLOSE_SPLIT
             | terminal::CLOSE_TAB => self.terminal_command(id)?,
             NEW => self.new_document()?,
-            WELCOME_NEW => self.new_browser()?,
+            WELCOME_NEW => self.new_document()?,
             NEW_WINDOW => {
                 self.new_window_sender()?
                     .send(dock::Transfer::Empty)
@@ -3209,7 +3567,7 @@ impl App {
                 let paths = file_dialog(self.window, false, OsStr::new(""))?;
                 self.open_paths(paths);
             }
-            FOLDER | WELCOME_FOLDER => {
+            FOLDER | WELCOME_FOLDER | EXPLORER_OPEN_ROOT => {
                 if let Some(path) = folder_dialog(
                     self.window,
                     self.root.as_deref(),
@@ -3269,7 +3627,9 @@ impl App {
             }
             PROBLEMS => self.show_problems(),
             FONT => self.open_font_preferences()?,
-            SPLIT => self.toggle_split(),
+            SPLIT => self.split_active(None),
+            SPLIT_BELOW => self.split_active(Some(dock::Destination::Bottom)),
+            CLOSE_EDITOR_PANE => self.close_editor_pane(),
             THEME | BIGGER | SMALLER | RESET_FONT | WRAP | INDENT_TWO | INDENT_FOUR
             | INDENT_TAB => {
                 match id {
@@ -3401,7 +3761,9 @@ impl App {
                 (0, ""),
                 (PROBLEMS, crate::i18n::text("ui.problems.bracket.check_2")),
                 (FULLSCREEN, crate::i18n::text("ui.toggle.full.screen")),
-                (SPLIT, crate::i18n::text("ui.split.editor.with.another.tab")),
+                (SPLIT, i18n::text("ui.split.editor")),
+                (SPLIT_BELOW, i18n::text("ui.split.editor.below")),
+                (CLOSE_EDITOR_PANE, i18n::text("ui.close.editor.pane")),
                 (terminal::TOGGLE, crate::i18n::text("ui.toggle.terminal")),
             ],
             terminal::MENU => &[
@@ -3410,6 +3772,8 @@ impl App {
                     terminal::NEW_CMD,
                     crate::i18n::text("ui.new.command.prompt.tab"),
                 ),
+                (terminal::SPLIT_TAB, i18n::text("terminal.split")),
+                (terminal::CLOSE_SPLIT, i18n::text("terminal.close_split")),
                 (
                     terminal::CLOSE_TAB,
                     crate::i18n::text("ui.close.current.terminal.tab"),
@@ -3457,24 +3821,18 @@ impl App {
         self.queue_session_save();
     }
 
-    fn collapse_editor_groups(&mut self) {
-        self.other = None;
-        self.active_right = false;
-        for doc in &mut self.documents {
-            doc.group = 0;
-        }
-        self.clear_tab_motion();
-    }
-
-    fn toggle_split(&mut self) {
-        if self.other.is_some() {
-            self.collapse_editor_groups();
-            self.layout();
-        } else if let Some(active) = self.active {
-            let neighboring = active
-                .checked_sub(1)
-                .or_else(|| (self.documents.len() > 1).then_some(1));
-            self.split_document(active, dock::Destination::Right, neighboring);
+    fn split_active(&mut self, direction: Option<dock::Destination>) {
+        if let Some(active) = self.active {
+            let group = self.documents[active].group;
+            let pane = self.pane_rect(group).unwrap_or(self.dock.area);
+            let destination = direction.unwrap_or_else(|| {
+                if pane.width() < pane.height() * 6 / 5 {
+                    dock::Destination::Bottom
+                } else {
+                    dock::Destination::Right
+                }
+            });
+            self.split_document(active, destination, None, Some(group));
         }
     }
 
@@ -3592,6 +3950,9 @@ impl App {
         let ctrl = down(0x11);
         let shift = down(0x10);
         let alt = down(0x12);
+        if self.keyboard_image(target, key, ctrl, shift, alt) {
+            return true;
+        }
         if self.pending_chord && !matches!(key, 0x10..=0x12) {
             self.pending_chord = false;
             let command = match key {
@@ -3628,6 +3989,7 @@ impl App {
                 0x42 => EXPLORER,
                 0x45 if shift => git::EXPLORER_VIEW,
                 0xbc => PREFERENCES,
+                0xdc if shift => SPLIT_BELOW,
                 0xdc => SPLIT,
                 0xbb | 0x6b => BIGGER,
                 0xbd | 0x6d => SMALLER,
@@ -3778,6 +4140,7 @@ impl App {
             .iter()
             .map(|&(handle, _)| handle)
             .collect::<Vec<_>>();
+        controls.insert(controls.len().saturating_sub(1), self.open_anything);
         if let Some(mode) = self.mode {
             controls.push(self.query);
             if mode == Mode::Replace {
@@ -3801,6 +4164,7 @@ impl App {
                 controls.extend([self.explorer.file, self.explorer.folder]);
             }
             controls.push(self.list);
+            controls.push(self.open_workspace);
             if self.graph_visible() {
                 controls.extend(self.git.graph.remote);
                 controls.extend([
@@ -3811,17 +4175,16 @@ impl App {
             }
         }
         if self.terminal.visible {
-            controls.push(self.terminal.body());
+            controls.extend(self.terminal.pane_bodies());
         }
-        for group in 0..2 {
-            if group == 1 && self.other.is_none() {
-                continue;
-            }
+        for group in self.editor_groups() {
             controls.push(self.chrome.tab_handle(group));
-            controls.extend(self.data_buttons[group]);
+            controls.extend(self.editor_panes[group].buttons());
             if let Some(doc) = self.group_document(group).map(|i| &self.documents[i]) {
                 if let Some(view) = &doc.browser {
                     controls.extend(view.keyboard_controls());
+                } else if let Some(view) = &doc.image {
+                    controls.push(view.surface);
                 } else if doc.data_mode() != data_view::ViewMode::Raw {
                     if let Some(view) = doc.data_view.as_ref() {
                         controls.extend(view.keyboard_controls());
@@ -3965,6 +4328,7 @@ mod tests {
         terminal::register()?;
         let window = main_window(WINDOW_CLASS)?;
         let mut app = App::new(window)?;
+        verify_workbench_navigation(&mut app)?;
         let original = "fn main() {\n    call([\"한글😀\"]);\n}\n";
         app.add_document(
             Some(PathBuf::from("sample.rs")),
@@ -4098,7 +4462,7 @@ mod tests {
         let editor = app.documents[index].editor;
         app.documents[index].language = Language::Diff;
         send(editor, EM_SETREADONLY, 1, 0);
-        for theme in [Theme::Dark, Theme::Light] {
+        for theme in [Theme::Dark, Theme::Light, Theme::VscDark, Theme::VscLight] {
             app.settings.theme = theme;
             app.apply_preferences();
             let paint = PAINT.get().unwrap();
@@ -4127,9 +4491,40 @@ mod tests {
         }
         assert_eq!(editor_text(editor), diff);
         web_preview_keeps_tabs_and_terminal(&mut app)?;
+        app.verify_editable_data_views()?;
+        markdown_preview_keeps_unsaved_source(&mut app)?;
+        image_tabs_keep_source_and_files(&mut app)?;
+        tab_and_drop_motion_preserve_layout(&mut app)?;
+        app.verify_editor_tab_drag()?;
+        app.verify_terminal_file_links()?;
+        app.verify_terminal_tab_drag()?;
+        python_run_prints_output(&mut app)?;
+        terminal_split_keeps_all_tabs(&mut app)?;
+        editor_split_keeps_all_tabs(&mut app);
 
         unsafe {
             DestroyWindow(window);
+        }
+        let restored_window = main_window(WINDOW_CLASS)?;
+        let mut restored = App::new(restored_window)?;
+        let svg = std::env::temp_dir().join(format!("maker-restored-{}.svg", std::process::id()));
+        fs::write(
+            &svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>"#,
+        )?;
+        restored.restore_split_test_session(svg.clone())?;
+        assert_eq!(restored.editor_groups(), [0, 2, 1, 3]);
+        assert_eq!(restored.active_group(), 2);
+        assert_eq!(restored.documents.len(), 4);
+        assert_eq!(
+            restored.documents[restored.active.unwrap()].data_mode(),
+            data_view::ViewMode::Image
+        );
+        assert_eq!(restored.terminal.saved().panes, [0, 3, 1, 2]);
+        assert_eq!(restored.terminal.pane_bodies().count(), 4);
+        fs::remove_file(svg)?;
+        unsafe {
+            DestroyWindow(restored_window);
         }
         PAINT.with(|paint| {
             if let Some(old) = paint.take() {
@@ -4137,6 +4532,267 @@ mod tests {
             }
         });
         Ok(())
+    }
+
+    fn verify_workbench_navigation(app: &mut App) -> io::Result<()> {
+        let settings = app.toolbar.last().unwrap().0;
+        let header_size = |app: &App, width| {
+            let search = relative_rect(app.open_anything, app.window);
+            let settings = relative_rect(settings, app.window);
+            let menu = relative_rect(app.toolbar[app.toolbar.len() - 2].0, app.window);
+            assert!(
+                search.left > menu.right && search.right < settings.left && settings.right <= width
+            );
+            search.width()
+        };
+        let regular = bounds(app.window).width();
+        let wide = header_size(app, regular);
+        let compact = app.px(420);
+        app.layout_workbench_header(compact);
+        assert!(is_shown(app.open_anything));
+        assert!(header_size(app, compact) < wide);
+        app.layout();
+        let [folder, open, new] = app.welcome_actions;
+        let row = |window| relative_rect(window, app.window).top;
+        assert!(row(folder) < row(open) && row(open) < row(new));
+        app.perform(WELCOME_NEW)?;
+        assert!(app.editor().is_some());
+        assert!(is_shown(app.open_workspace));
+        assert!(caption(app.location).contains("UTF-8"));
+        app.perform(OPEN_ANYTHING)?;
+        assert!(app.documents[app.active.unwrap()].browser.is_some());
+        app.remove_document(1, false);
+        app.remove_document(0, false);
+        Ok(())
+    }
+
+    fn image_tabs_keep_source_and_files(app: &mut App) -> io::Result<()> {
+        let wait_for_image = |app: &mut App, index: usize, size: &str| {
+            let surface = app.documents[index].image.as_ref().unwrap().surface;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !caption(app.location).starts_with(size) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "image preview did not load"
+                );
+                app.complete_image(surface);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(is_shown(surface));
+            assert!(
+                relative_rect(surface, app.window) == app.pane_content(app.documents[index].group)
+            );
+            surface
+        };
+
+        let png = std::env::temp_dir().join(format!("maker-image-{}-한글.PNG", std::process::id()));
+        image::RgbaImage::from_pixel(640, 400, image::Rgba([30, 90, 210, 125]))
+            .save(&png)
+            .map_err(io::Error::other)?;
+        let original = fs::read(&png)?;
+        app.open_path(&png)?;
+        let raster = app.active.unwrap();
+        let surface = wait_for_image(app, raster, "640 × 400");
+        assert!(app.editor().is_none());
+        let cached_side =
+            |app: &App, index: usize| app.documents[index].image.as_ref().unwrap().cached_side();
+        assert_eq!(cached_side(app, raster), Some(640));
+        assert!(app.save_document(raster, false)?);
+        assert_eq!(fs::read(&png)?, original);
+        assert!(app.keyboard_image(surface, 0x45, false, false, false));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while app.documents[raster]
+            .image
+            .as_ref()
+            .unwrap()
+            .raster
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "raster editing pixels did not load"
+            );
+            app.complete_image(surface);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let area = bounds(surface);
+        let from = Point {
+            x: area.width() / 2,
+            y: area.height() * 2 / 3,
+        };
+        let to = Point {
+            x: from.x + 20,
+            y: from.y + 10,
+        };
+        assert!(app.image_down(surface, from, false)?);
+        app.image_move(surface, to);
+        app.image_up(surface)?;
+        assert!(app.documents[raster].modified());
+        assert!(app.keyboard_image(surface, 0x5a, true, false, false));
+        assert!(!app.documents[raster].modified());
+        assert!(app.keyboard_image(surface, 0x59, true, false, false));
+        assert!(app.documents[raster].modified());
+        assert!(app.save_document(raster, false)?);
+        assert!(!app.documents[raster].modified());
+        assert_ne!(fs::read(&png)?, original);
+        assert!(app.keyboard_image(surface, 0x4d, false, false, false));
+        let start = Point {
+            x: from.x - 12,
+            y: from.y - 12,
+        };
+        let end = Point {
+            x: to.x + 15,
+            y: to.y + 15,
+        };
+        assert!(app.image_down(surface, start, false)?);
+        app.image_move(surface, end);
+        app.image_up(surface)?;
+        assert!(!app.documents[raster].modified());
+        assert!(app.image_down(surface, from, false)?);
+        app.image_move(
+            surface,
+            Point {
+                x: from.x + 27,
+                y: from.y - 15,
+            },
+        );
+        app.image_up(surface)?;
+        assert!(app.documents[raster].modified());
+        assert!(app.keyboard_image(surface, 0x5a, true, false, false));
+        assert!(!app.documents[raster].modified());
+
+        let source = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 40"><rect width="64" height="40"/></svg>"#;
+        let svg = png.with_extension("SVG");
+        fs::write(&svg, source)?;
+        app.open_path(&svg)?;
+        assert!(!is_shown(surface));
+        assert_eq!(cached_side(app, raster), None);
+        let index = app.active.unwrap();
+        let group = app.active_group();
+        let buttons = app.editor_panes[group].data_buttons;
+        let mode_id =
+            |mode: data_view::ViewMode| unsafe { GetDlgCtrlID(buttons[mode as usize]) } as usize;
+        let preview_id = mode_id(data_view::ViewMode::Image);
+        assert!(app.data_mode_selected(preview_id));
+        assert!(is_shown(buttons[data_view::ViewMode::Image as usize]));
+        assert!(app.editor().is_none());
+        let initial_svg = wait_for_image(app, index, "64 × 40");
+        assert!(app.keyboard_image(initial_svg, 0x45, false, false, false));
+        let area = bounds(initial_svg);
+        let start = Point {
+            x: area.width() / 2,
+            y: area.height() / 2 + 30,
+        };
+        assert!(app.image_down(initial_svg, start, false)?);
+        app.image_move(
+            initial_svg,
+            Point {
+                x: start.x + 15,
+                y: start.y,
+            },
+        );
+        app.image_up(initial_svg)?;
+        let svg_editor = app.documents[index].editor;
+        assert!(editor_text(svg_editor).contains("<path d="));
+        assert!(app.documents[index].modified());
+        assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
+        assert_eq!(editor_text(svg_editor), source);
+        assert!(app.save_document(index, false)?);
+
+        app.change_data_mode(mode_id(data_view::ViewMode::Raw))?;
+        let editor = app.editor().expect("SVG source is editable");
+        let draft = source.replace("64", "32");
+        select(editor, 0, -1);
+        app.insert(editor, &draft);
+        app.change_data_mode(preview_id)?;
+        let vector_surface = wait_for_image(app, index, "32 × 40");
+        assert!(!is_shown(editor));
+        assert!(app.data_mode_selected(preview_id));
+        assert!(cached_side(app, index).is_some_and(|side| side <= 320));
+
+        app.activate(raster, false);
+        wait_for_image(app, raster, "640 × 400");
+        assert_eq!(cached_side(app, raster), Some(640));
+        assert_eq!(cached_side(app, index), None);
+        app.activate(index, false);
+        assert_eq!(wait_for_image(app, index, "32 × 40"), vector_surface);
+        assert_eq!(cached_side(app, raster), None);
+
+        app.change_document_data_mode(index, data_view::ViewMode::Raw)?;
+        assert_eq!(app.editor(), Some(editor));
+        assert_eq!(editor_text(editor), draft);
+        assert!(app.documents[index].dirty);
+        assert!(!is_shown(vector_surface));
+        app.open_path(&svg)?;
+        assert_eq!(app.editor(), Some(editor));
+        app.change_data_mode(preview_id)?;
+        app.open_path_with_svg_preview(&svg, false)?;
+        assert_eq!(app.editor(), Some(editor));
+
+        app.activate(raster, false);
+        assert!(is_shown(surface));
+        app.close_document(raster);
+        app.remove_document(index - 1, false);
+        fs::remove_file(svg)?;
+        fs::remove_file(png)
+    }
+
+    fn markdown_preview_keeps_unsaved_source(app: &mut App) -> io::Result<()> {
+        use data_view::ViewMode;
+        let path =
+            std::env::temp_dir().join(format!("maker-markdown-{}.markdown", std::process::id()));
+        let original = "# 원문 😀\n\n- **굵게**\n- `code { x }`\n";
+        fs::write(&path, original)?;
+        app.open_path(&path)?;
+        let index = app.active.unwrap();
+        let editor = app.editor().expect("Markdown opens in source mode");
+        let buttons = app.editor_panes[app.active_group()].data_buttons;
+        let command = |mode: ViewMode| unsafe { GetDlgCtrlID(buttons[mode as usize]) as usize };
+        assert!(app.data_mode_selected(command(ViewMode::Raw)));
+        assert!(is_shown(buttons[ViewMode::Markdown as usize]));
+        assert!(!is_shown(buttons[ViewMode::Pretty as usize]));
+        assert!(!is_shown(buttons[ViewMode::Tree as usize]));
+
+        let draft = original.replace("원문", "미저장");
+        select(editor, 0, -1);
+        app.insert(editor, &draft);
+        select(editor, 2, 5);
+        let caret = selection(editor);
+        app.change_data_mode(command(ViewMode::Markdown))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let preview = loop {
+            app.complete_data_view(editor);
+            if let Some(preview) = app.documents[index]
+                .data_view
+                .as_ref()
+                .and_then(data_view::View::pretty_editor)
+            {
+                break preview;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Markdown preview did not load: {}",
+                caption(app.status)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(is_shown(preview));
+        assert!(!is_shown(editor));
+        let rendered = editor_text(preview);
+        assert!(rendered.contains("미저장 😀"), "{rendered:?}");
+        assert!(rendered.contains("굵게"));
+        assert!(rendered.contains("code { x }"));
+        assert!(!rendered.contains("**"));
+        select(preview, 0, 3);
+        assert_eq!(selection_foreground(preview), PAINT.get().unwrap().accent);
+        app.change_data_mode(command(ViewMode::Raw))?;
+        assert_eq!(app.editor(), Some(editor));
+        assert_eq!(selection(editor), caret);
+        assert_eq!(editor_text(editor), draft);
+        assert!(app.documents[index].dirty);
+        assert_eq!(fs::read_to_string(&path)?, original);
+        app.remove_document(index, false);
+        fs::remove_file(path)
     }
 
     fn web_preview_keeps_tabs_and_terminal(app: &mut App) -> io::Result<()> {
@@ -4205,5 +4861,146 @@ mod tests {
         assert!(!is_shown(app.dock.guide));
         assert_chrome(app);
         Ok(())
+    }
+
+    fn tab_and_drop_motion_preserve_layout(app: &mut App) -> io::Result<()> {
+        motion::set_enabled(app.window, true);
+        let count = app.documents.len();
+        app.new_document()?;
+        let strip = app.chrome.tab_handle(app.active_group());
+        let key = motion::Key::item(strip, count, motion::Effect::TabOpen);
+        assert!(motion::active(key));
+        let cell = app.tab_cell(count).expect("new tab is already laid out");
+        app.close_document(count);
+        assert_eq!(app.documents.len(), count);
+        assert!(!motion::active(key));
+        assert!(motion::closing_tab(strip).is_some_and(|(closing, _)| closing == cell));
+
+        let group = app.active_group();
+        let key = motion::Key::control(app.dock.guide, motion::Effect::DropGuide);
+        app.show_tab_dock(dock::Destination::Left, Some(group));
+        let left = relative_rect(app.dock.guide, app.window);
+        assert!(is_shown(app.dock.guide));
+        assert!(motion::active(key));
+        app.show_tab_dock(dock::Destination::Right, Some(group));
+        let right = relative_rect(app.dock.guide, app.window);
+        assert!(motion::active(key));
+        assert!(left.right < right.left);
+
+        motion::set_enabled(app.window, false);
+        app.finish_chrome_motion();
+        assert!(!motion::active(key));
+        assert!(motion::closing_tab(strip).is_none());
+        assert!(is_shown(app.dock.guide));
+        assert!(relative_rect(app.dock.guide, app.window) == right);
+        app.clear_dock();
+        assert!(!is_shown(app.dock.guide));
+        motion::refresh(app.window);
+        Ok(())
+    }
+
+    fn terminal_split_keeps_all_tabs(app: &mut App) -> io::Result<()> {
+        motion::set_enabled(app.window, true);
+        for expected in 2..=5 {
+            app.terminal_command(terminal::SPLIT_TAB)?;
+            assert_eq!(app.terminal.pane_bodies().count(), expected);
+        }
+        let header = unsafe { GetDlgItem(app.window, terminal::HEADER as i32) };
+        assert!(motion::active(motion::Key::item(
+            header,
+            4,
+            motion::Effect::TabOpen
+        )));
+        let bodies: Vec<_> = app.terminal.pane_bodies().collect();
+        assert_eq!(app.terminal.saved().tabs.len(), 5);
+        assert_eq!(app.terminal.body(), bodies[4]);
+        assert!(bodies.iter().copied().all(is_shown));
+        let rectangles: Vec<_> = bodies
+            .iter()
+            .map(|&body| relative_rect(body, app.window))
+            .collect();
+        assert_disjoint(&rectangles);
+        app.terminal_command(terminal::CLOSE_SPLIT)?;
+        assert_eq!(app.terminal.pane_bodies().count(), 4);
+        assert_eq!(app.terminal.saved().tabs.len(), 5);
+        assert!(!is_shown(bodies[4]));
+        app.terminal_command(terminal::CLOSE_TAB)?;
+        assert_eq!(app.terminal.saved().tabs.len(), 4);
+        assert!(motion::closing_tab(header).is_some());
+        motion::refresh(app.window);
+        Ok(())
+    }
+
+    fn editor_split_keeps_all_tabs(app: &mut App) {
+        app.sidebar = false;
+        app.terminal.visible = false;
+        app.layout();
+        for _ in 0..3 {
+            app.split_active(None);
+        }
+        assert_eq!(app.editor_groups().len(), 4);
+        let largest = app
+            .dock
+            .editor_layout
+            .panes
+            .iter()
+            .max_by_key(|(_, pane)| pane.width() * pane.height())
+            .unwrap()
+            .0;
+        app.activate(app.group_document(largest).unwrap(), false);
+        app.split_active(None);
+        let ids = app.editor_groups();
+        assert_eq!(ids.len(), 5);
+        let rectangles: Vec<_> = ids.iter().map(|&id| app.pane_rect(id).unwrap()).collect();
+        assert_disjoint(&rectangles);
+        for id in ids {
+            let doc = app.group_document(id).unwrap();
+            app.activate(doc, false);
+            assert_eq!(app.active_group(), id);
+            assert!(is_shown(app.chrome.tab_handle(id)));
+        }
+        let tabs = app.documents.len();
+        let editor = app.documents[app.active.unwrap()].editor;
+        app.close_editor_pane();
+        assert_eq!(app.editor_groups().len(), 4);
+        assert_eq!(app.documents.len(), tabs);
+        assert_eq!(app.documents[app.active.unwrap()].editor, editor);
+    }
+
+    fn assert_disjoint(rectangles: &[Rect]) {
+        for (index, &rect) in rectangles.iter().enumerate() {
+            assert!(rect.width() > 0 && rect.height() > 0);
+            for &other in &rectangles[..index] {
+                assert!(
+                    rect.right <= other.left
+                        || other.right <= rect.left
+                        || rect.bottom <= other.top
+                        || other.bottom <= rect.top
+                );
+            }
+        }
+    }
+
+    fn python_run_prints_output(app: &mut App) -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "maker-run-{} ‘name’ & file's.py",
+            std::process::id()
+        ));
+        if !app.build_tools.buttons(Some(&path)).can_run() {
+            return Ok(());
+        }
+        fs::write(&path, "print('MAKER_PYTHON_OUTPUT')\n")?;
+        app.open_path(&path)?;
+        app.run_build_action(build::FIRST + 1)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+        while !app.task_output_contains("MAKER_PYTHON_OUTPUT") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Python task did not print output"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(app.terminal.saved().tabs.len(), 1);
+        fs::remove_file(path)
     }
 }

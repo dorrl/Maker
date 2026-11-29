@@ -39,11 +39,14 @@ pub const WM_NCPAINT: u32 = 0x0085;
 pub const WM_NCMOUSEMOVE: u32 = 0x00a0;
 pub const WM_NCLBUTTONDOWN: u32 = 0x00a1;
 pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_KEYUP: u32 = 0x0101;
+pub const WM_SYSKEYUP: u32 = 0x0105;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
+pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_MOUSEWHEEL: u32 = 0x020a;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_MOUSELEAVE: u32 = 0x02a3;
@@ -122,7 +125,6 @@ pub const MB_ICONERROR: u32 = 0x10;
 pub const MB_YESNOCANCEL: u32 = 3;
 pub const MB_ICONWARNING: u32 = 0x30;
 pub const MB_OKCANCEL: u32 = 1;
-pub const MB_DEFBUTTON2: u32 = 0x100;
 pub const EM_SETREADONLY: u32 = 0x00cf;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_NOCOPYBITS: u32 = 0x0100;
@@ -690,6 +692,14 @@ unsafe extern "system" {
     fn CreateSolidBrush(color: u32) -> Handle;
     fn CreateCompatibleDC(dc: Handle) -> Handle;
     fn CreateCompatibleBitmap(dc: Handle, width: i32, height: i32) -> Handle;
+    fn CreateDIBSection(
+        dc: Handle,
+        info: *const BitmapInfoHeader,
+        usage: u32,
+        pixels: *mut *mut c_void,
+        section: Handle,
+        offset: u32,
+    ) -> Handle;
     fn SetViewportOrgEx(dc: Handle, x: i32, y: i32, previous: *mut Point) -> i32;
     fn DeleteDC(dc: Handle) -> i32;
     fn BitBlt(
@@ -735,6 +745,171 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[link(name = "msimg32")]
+unsafe extern "system" {
+    fn AlphaBlend(
+        dest: Handle,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        source: Handle,
+        sx: i32,
+        sy: i32,
+        sw: i32,
+        sh: i32,
+        blend: BlendFunction,
+    ) -> i32;
+}
+
+#[repr(C)]
+struct BlendFunction {
+    operation: u8,
+    flags: u8,
+    opacity: u8,
+    alpha: u8,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    image_size: u32,
+    x_pixels_per_meter: i32,
+    y_pixels_per_meter: i32,
+    colors_used: u32,
+    colors_important: u32,
+}
+
+pub struct AlphaBitmap {
+    bitmap: Handle,
+    width: i32,
+    height: i32,
+}
+
+impl AlphaBitmap {
+    pub fn new(width: i32, height: i32, bgra: &[u8]) -> io::Result<Self> {
+        if width <= 0
+            || height <= 0
+            || i64::from(width) * i64::from(height) != (bgra.len() / 4) as i64
+            || !bgra.len().is_multiple_of(4)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid bitmap size",
+            ));
+        }
+        let info = BitmapInfoHeader {
+            size: size_of::<BitmapInfoHeader>() as u32,
+            width,
+            height: -height,
+            planes: 1,
+            bit_count: 32,
+            ..Default::default()
+        };
+        let mut pixels = null_mut();
+        unsafe {
+            let bitmap = CreateDIBSection(0, &info, 0, &mut pixels, 0, 0);
+            if bitmap == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), pixels.cast(), bgra.len());
+            Ok(Self {
+                bitmap,
+                width,
+                height,
+            })
+        }
+    }
+
+    pub fn draw(&self, dc: Handle, rect: Rect) {
+        unsafe {
+            let source = CreateCompatibleDC(dc);
+            if source == 0 {
+                return;
+            }
+            let previous = SelectObject(source, self.bitmap);
+            AlphaBlend(
+                dc,
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+                source,
+                0,
+                0,
+                self.width,
+                self.height,
+                BlendFunction {
+                    operation: 0,
+                    flags: 0,
+                    opacity: 255,
+                    alpha: 1,
+                },
+            );
+            SelectObject(source, previous);
+            DeleteDC(source);
+        }
+    }
+}
+
+impl Drop for AlphaBitmap {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.bitmap) };
+    }
+}
+
+#[cfg(test)]
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn GetPixel(dc: Handle, x: i32, y: i32) -> u32;
+}
+
+#[cfg(test)]
+pub fn rendered_pixel(point: Point, draw: impl FnOnce(Handle)) -> io::Result<u32> {
+    let target = AlphaBitmap::new(1, 1, &[0; 4])?;
+    let dc = unsafe { CreateCompatibleDC(0) };
+    if dc == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let previous = unsafe { SelectObject(dc, target.bitmap) };
+    unsafe { SetViewportOrgEx(dc, -point.x, -point.y, null_mut()) };
+    draw(dc);
+    let color = unsafe { GetPixel(dc, point.x, point.y) };
+    unsafe {
+        SelectObject(dc, previous);
+        DeleteDC(dc);
+    }
+    Ok(color)
+}
+
+#[cfg(test)]
+#[test]
+fn draws_top_down_alpha_bitmaps() -> io::Result<()> {
+    let source = AlphaBitmap::new(1, 2, &[0, 0, 255, 255, 128, 0, 0, 128])?;
+    let target = AlphaBitmap::new(4, 4, &[0; 64])?;
+    let dc = unsafe { CreateCompatibleDC(0) };
+    if dc == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let colors = unsafe {
+        let previous = SelectObject(dc, target.bitmap);
+        fill_color(dc, Rect::from_size(0, 0, 4, 4), 0x0000ff00);
+        source.draw(dc, Rect::from_size(1, 0, 2, 4));
+        let colors = [GetPixel(dc, 1, 0), GetPixel(dc, 1, 3), GetPixel(dc, 0, 0)];
+        SelectObject(dc, previous);
+        DeleteDC(dc);
+        colors
+    };
+    assert_eq!(colors, [0x000000ff, 0x00807f00, 0x0000ff00]);
+    Ok(())
+}
+
 #[link(name = "comctl32")]
 unsafe extern "system" {
     fn InitCommonControlsEx(controls: *const InitControls) -> i32;
@@ -752,6 +927,49 @@ unsafe extern "system" {
     fn GetOpenFileNameW(info: *mut OpenFile) -> i32;
     fn GetSaveFileNameW(info: *mut OpenFile) -> i32;
     fn CommDlgExtendedError() -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn CreatePopupMenu() -> Handle;
+    fn AppendMenuW(menu: Handle, flags: u32, id: usize, label: *const u16) -> i32;
+    fn TrackPopupMenuEx(
+        menu: Handle,
+        flags: u32,
+        x: i32,
+        y: i32,
+        owner: Handle,
+        parameters: *const c_void,
+    ) -> i32;
+    fn DestroyMenu(menu: Handle) -> i32;
+}
+
+pub fn choose_popup_item(
+    owner: Handle,
+    point: Point,
+    rows: &[(&str, bool)],
+) -> io::Result<Option<usize>> {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| {
+            for (index, &(label, checked)) in rows.iter().enumerate() {
+                let flags = if checked { 0x0008 } else { 0 }; // MF_CHECKED
+                if AppendMenuW(menu, flags, index + 1, wide(label).as_ptr()) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            // TPM_RETURNCMD | TPM_NONOTIFY
+            let id = TrackPopupMenuEx(menu, 0x0180, point.x, point.y, owner, null());
+            Ok((id > 0)
+                .then(|| (id - 1) as usize)
+                .filter(|&index| index < rows.len()))
+        })();
+        DestroyMenu(menu);
+        result
+    }
 }
 
 #[link(name = "shell32")]
@@ -1032,10 +1250,99 @@ pub fn tooltip_colors(tooltip: Handle, background: u32, foreground: u32) {
     }
 }
 
+pub struct Tooltips {
+    window: Handle,
+    labels: RefCell<HashMap<(Handle, Option<usize>), TooltipEntry>>,
+}
+
+struct TooltipEntry {
+    text: Vec<u16>,
+    rect: Option<Rect>,
+}
+
+impl Tooltips {
+    pub fn new(window: Handle) -> Self {
+        Self {
+            window: tooltip_window(window),
+            labels: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn colors(&self, background: u32, foreground: u32) {
+        tooltip_colors(self.window, background, foreground);
+    }
+
+    pub fn control(&self, control: Handle, label: &str) {
+        self.set(control, None, label);
+    }
+
+    pub fn region(&self, control: Handle, id: usize, rect: Rect, label: &str) {
+        self.set(control, Some((id, rect)), label);
+    }
+
+    fn set(&self, control: Handle, region: Option<(usize, Rect)>, label: &str) {
+        if self.window == 0 {
+            return;
+        }
+        let key = (control, region.map(|(id, _)| id));
+        let rect = region.map(|(_, rect)| rect);
+        let mut labels = self.labels.borrow_mut();
+        let previous = labels.get(&key);
+        let text_changed = previous.is_none_or(|entry| {
+            !label
+                .encode_utf16()
+                .chain([0])
+                .eq(entry.text.iter().copied())
+        });
+        let moved = previous.is_some_and(|entry| entry.rect != rect);
+        if !text_changed && !moved {
+            return;
+        }
+        let replacement = text_changed.then(|| wide(label));
+        let text = replacement
+            .as_ref()
+            .or_else(|| previous.map(|entry| &entry.text))
+            .expect("tooltip label");
+        let info = ToolInfo {
+            size: size_of::<ToolInfo>() as u32,
+            flags: 0x10 | u32::from(region.is_none()), // TTF_SUBCLASS | TTF_IDISHWND (for whole controls)
+            owner: if region.is_some() {
+                control
+            } else {
+                unsafe { GetParent(control) }
+            },
+            tool: region.map_or(control as usize, |(id, _)| id),
+            rect: rect.unwrap_or_default(),
+            instance: 0,
+            text: text.as_ptr(),
+            data: 0,
+        };
+        if previous.is_none() {
+            send(self.window, 0x0432, 0, &info as *const _ as isize); // TTM_ADDTOOLW
+        } else {
+            if moved {
+                send(self.window, 0x0434, 0, &info as *const _ as isize); // TTM_NEWTOOLRECTW
+            }
+            if text_changed {
+                send(self.window, 0x0439, 0, &info as *const _ as isize); // TTM_UPDATETIPTEXTW
+            }
+        }
+        if let Some(text) = replacement {
+            labels.insert(key, TooltipEntry { text, rect });
+        } else if let Some(entry) = labels.get_mut(&key) {
+            entry.rect = rect;
+        }
+    }
+}
+
 pub fn window_at(from: Handle, point: Point) -> (Handle, Point) {
     let screen = map_point(from, 0, point);
-    let target = unsafe { GetAncestor(WindowFromPoint(screen), 2) };
+    let target = unsafe { GetAncestor(window_from_screen_point(screen), 2) };
     (target, map_point(0, target, screen))
+}
+
+pub fn window_from_screen_point(point: Point) -> Handle {
+    unsafe { WindowFromPoint(point) }
 }
 
 #[repr(C)]
@@ -1451,6 +1758,15 @@ pub fn cursor(id: usize) {
     }
 }
 
+pub fn cursor_position() -> Option<Point> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(point: *mut Point) -> i32;
+    }
+    let mut point = Point::default();
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
+}
+
 pub fn subclass(window: Handle, proc: SubclassProc, data: usize) {
     unsafe {
         SetWindowSubclass(window, proc, 1, data);
@@ -1722,31 +2038,6 @@ pub fn open_html_file(window: Handle, path: &std::path::Path) -> io::Result<()> 
         }
     }
     shell_open(window, path.as_os_str())
-}
-
-pub fn run_application(window: Handle, path: &std::path::Path) -> io::Result<()> {
-    let file = wide(path);
-    let directory = path.parent().map(wide);
-    let result = unsafe {
-        ShellExecuteW(
-            window,
-            wide("open").as_ptr(),
-            file.as_ptr(),
-            null(),
-            directory
-                .as_ref()
-                .map_or(null(), |directory| directory.as_ptr()),
-            1,
-        )
-    };
-    if result <= 32 {
-        Err(io::Error::other(crate::i18n::message(
-            "ui.could.not.open.the.executable",
-            &[(result).to_string()],
-        )))
-    } else {
-        Ok(())
-    }
 }
 
 pub fn recycle_paths(window: Handle, paths: &[PathBuf]) -> io::Result<bool> {
@@ -2025,6 +2316,19 @@ pub fn draw_label(dc: Handle, rect: Rect, text: &str, font: Handle, color: u32, 
     let text = wide(text);
     let flags = 0x0004 | 0x0020 | 0x0800 | 0x8000 | if center { 1 } else { 0 };
     draw_wide_label(dc, rect, &text[..text.len() - 1], font, color, flags);
+}
+
+pub fn text_width(dc: Handle, text: &str, font: Handle) -> i32 {
+    let text = wide(text);
+    let mut size = Point::default();
+    unsafe {
+        let previous = SelectObject(dc, font);
+        GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut size);
+        if previous != 0 {
+            SelectObject(dc, previous);
+        }
+    }
+    size.x
 }
 
 fn draw_wide_label(dc: Handle, mut rect: Rect, text: &[u16], font: Handle, color: u32, flags: u32) {
@@ -2373,6 +2677,43 @@ pub fn select(window: Handle, start: i32, end: i32) {
 
 pub fn set_editor_text(window: Handle, text: &str) {
     title(window, &text.replace('\n', "\r\n"));
+}
+
+pub fn set_editor_rtf(window: Handle, rtf: &str) -> io::Result<()> {
+    #[repr(C, packed(4))]
+    struct EditStream {
+        cookie: usize,
+        error: u32,
+        read: unsafe extern "system" fn(usize, *mut u8, i32, *mut i32) -> u32,
+    }
+    unsafe extern "system" fn read(
+        cookie: usize,
+        buffer: *mut u8,
+        size: i32,
+        written: *mut i32,
+    ) -> u32 {
+        let remaining = unsafe { &mut *(cookie as *mut &[u8]) };
+        let (chunk, rest) = remaining.split_at(remaining.len().min(size.max(0) as usize));
+        unsafe {
+            if !chunk.is_empty() {
+                std::ptr::copy_nonoverlapping(chunk.as_ptr(), buffer, chunk.len());
+            }
+            *written = chunk.len() as i32;
+        }
+        *remaining = rest;
+        0
+    }
+    let mut remaining = rtf.as_bytes();
+    let mut stream = EditStream {
+        cookie: &mut remaining as *mut &[u8] as usize,
+        error: 0,
+        read,
+    };
+    send(window, 0x0400 + 73, 2, &mut stream as *mut _ as isize); // EM_STREAMIN, SF_RTF
+    match stream.error {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
 }
 
 pub fn editor_size(window: Handle) -> usize {

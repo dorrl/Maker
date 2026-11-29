@@ -14,6 +14,9 @@ pub(super) enum Effect {
     Selected,
     Arrow,
     Reveal,
+    TabOpen,
+    TabClose,
+    DropGuide,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,7 +75,10 @@ pub(super) fn enabled() -> bool {
 }
 
 pub(super) fn refresh(parent: Handle) {
-    let enabled = client_animations();
+    set_enabled(parent, client_animations());
+}
+
+pub(super) fn set_enabled(parent: Handle, enabled: bool) {
     let changed = MOTION.with_borrow_mut(|motion| motion.enabled.replace(enabled) != Some(enabled));
     if changed && !enabled {
         let running = MOTION.with_borrow_mut(|motion| {
@@ -98,6 +104,8 @@ pub(super) fn animate(parent: Handle, key: Key, area: Area, from: bool, to: bool
             }
         }
         Effect::Arrow | Effect::Reveal => 135,
+        Effect::TabOpen | Effect::DropGuide => 160,
+        Effect::TabClose => 135,
         _ => 120,
     };
     let now = Instant::now();
@@ -153,6 +161,40 @@ pub(super) fn value(key: Key, steady: bool) -> f32 {
     })
 }
 
+pub(super) fn open_tab(parent: Handle, strip: Handle, index: usize) {
+    animate(
+        parent,
+        Key::item(strip, index, Effect::TabOpen),
+        Area::Control,
+        false,
+        true,
+    );
+}
+
+pub(super) fn close_tab(parent: Handle, strip: Handle, cell: Rect) {
+    if cell.width() > 0 && is_shown(strip) {
+        animate(
+            parent,
+            Key::control(strip, Effect::TabClose),
+            Area::Rect(cell),
+            true,
+            false,
+        );
+    }
+}
+
+pub(super) fn closing_tab(strip: Handle) -> Option<(Rect, f32)> {
+    MOTION.with_borrow(|motion| {
+        let transition = motion
+            .transitions
+            .get(&Key::control(strip, Effect::TabClose))?;
+        let Area::Rect(cell) = transition.area else {
+            return None;
+        };
+        Some((cell, transition.value(Instant::now())))
+    })
+}
+
 pub(super) fn clear(window: Handle) {
     MOTION.with_borrow_mut(|motion| motion.transitions.retain(|key, _| key.0 != window));
 }
@@ -196,6 +238,12 @@ fn invalidate(key: Key, area: Area) {
 }
 
 pub(super) fn mix(from: u32, to: u32, amount: f32) -> u32 {
+    if amount == 0.0 {
+        return from;
+    }
+    if amount == 1.0 {
+        return to;
+    }
     [0, 8, 16].into_iter().fold(0, |color, shift| {
         let lower = ((from >> shift) & 255) as f32;
         let upper = ((to >> shift) & 255) as f32;

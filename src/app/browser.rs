@@ -368,7 +368,7 @@ pub(super) fn is_url(text: &str) -> bool {
             .is_some_and(|start| start.eq_ignore_ascii_case("https://"))
 }
 
-fn inferred_https_url(text: &str) -> Option<String> {
+pub(super) fn inferred_https_url(text: &str) -> Option<String> {
     if text.contains('\\') || text.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return None;
     }
@@ -981,7 +981,7 @@ impl App {
         new_tab: bool,
     ) -> io::Result<()> {
         if file_actions::executable(&path) {
-            self.report("실행 파일을 두 번 클릭하면 실행됩니다.");
+            self.report(i18n::text("ui.double.click.the.executable.to.run.it"));
             return Ok(());
         }
         if !new_tab {

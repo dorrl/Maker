@@ -1,9 +1,11 @@
+mod links;
 mod pty;
 mod screen;
 
 use super::*;
 use crate::text::TerminalDock;
 use motion::{Area, Effect, Key};
+use panes::PaneTree;
 use pty::{Event, Session, Shell, Size};
 use screen::{Ink, Screen, Style};
 
@@ -15,17 +17,25 @@ pub(super) const DOCK_LEFT: usize = 144;
 pub(super) const DOCK_RIGHT: usize = 145;
 pub(super) const CLOSE_TAB: usize = 146;
 pub(super) const DOCK_SIDEBAR: usize = 410;
+pub(super) const SPLIT_TAB: usize = 434;
+pub(super) const CLOSE_SPLIT: usize = 436;
 pub(super) const MENU: usize = 147;
 pub(super) const TIMER: usize = 3;
 pub(super) const RESIZE_TIMER: usize = 13;
 pub(super) const HEADER: usize = 340;
 pub(super) const BODY: usize = 341;
+pub(super) const SECOND_BODY: usize = 435;
 const DIVIDER: usize = 342;
+const EXTRA_BODY: usize = 20_000;
+pub(super) const MAX_SPLIT_PANES: usize = 128;
+const HEADER_ACTIONS: i32 = 5;
 const CLASS: &str = "MakerTerminalPanel";
 const WM_CHAR: u32 = 0x0102;
 const WM_SETFOCUS: u32 = 7;
 const WM_KILLFOCUS: u32 = 8;
 const WM_RBUTTONUP: u32 = 0x0205;
+const IDC_IBEAM: usize = 32513;
+const IDC_HAND: usize = 32649;
 
 type CellPos = (usize, usize);
 
@@ -36,8 +46,11 @@ pub(super) struct Tab {
     pending: bool,
     screen: Screen,
     session: Option<Session>,
+    can_reuse: bool,
     scroll: usize,
     selection: Option<(CellPos, CellPos)>,
+    link_revision: u64,
+    links: RefCell<links::Cache>,
 }
 
 #[derive(Default)]
@@ -45,6 +58,8 @@ pub(super) struct SavedPanel {
     pub(super) visible: bool,
     pub(super) active: usize,
     pub(super) tabs: Vec<(u8, PathBuf)>,
+    pub(super) panes: Vec<usize>,
+    pub(super) layout: Option<PaneTree>,
 }
 
 impl Tab {
@@ -53,6 +68,7 @@ impl Tab {
             return;
         }
         self.screen.resize(size.cols as usize, size.rows as usize);
+        self.link_revision = self.link_revision.wrapping_add(1);
         self.scroll = self.scroll.min(self.screen.history());
         self.selection = None;
         if let Some(session) = &self.session {
@@ -62,6 +78,7 @@ impl Tab {
 
     fn send(&mut self, bytes: Vec<u8>) {
         if let Some(session) = &self.session {
+            session.clear_prompt();
             session.send(bytes);
             self.scroll = 0;
             self.selection = None;
@@ -113,7 +130,24 @@ impl Tab {
                 }
             }
         }
+        if updated {
+            self.link_revision = self.link_revision.wrapping_add(1);
+        }
         updated
+    }
+
+    fn links(&self) -> std::cell::RefMut<'_, [links::Link]> {
+        let first = self.screen.history().saturating_sub(self.scroll);
+        let rows = self.screen.shape().1;
+        std::cell::RefMut::map(self.links.borrow_mut(), |cache| {
+            cache.visible(
+                &self.screen,
+                self.link_revision,
+                first,
+                rows,
+                &self.directory,
+            )
+        })
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -165,22 +199,26 @@ enum BodyDrag {
 
 pub(super) struct Panel {
     header: Handle,
-    body: Handle,
+    bodies: Vec<Handle>,
     divider: Handle,
     pub(super) visible: bool,
     area: Rect,
+    body_area: Rect,
     font: Handle,
     cell: Point,
     tabs: Vec<Tab>,
     active: usize,
+    pane_tabs: Vec<usize>,
+    split_layout: Option<PaneTree>,
     next_number: u64,
     first_tab: usize,
     hover: Option<Point>,
-    tab_drag: Option<(usize, Point)>,
+    tab_drag: Option<(usize, Point, bool)>,
     divider_hover: bool,
     panel_drag: Option<PanelDrag>,
     pending_resize: Option<Point>,
     body_drag: Option<BodyDrag>,
+    body_hover: Option<(Handle, Point)>,
     high_surrogate: Option<u16>,
 }
 
@@ -199,6 +237,10 @@ impl Panel {
         self.tabs.is_empty()
     }
 
+    pub(super) fn is_split(&self) -> bool {
+        self.pane_tabs.len() > 1
+    }
+
     pub(super) fn saved(&self) -> SavedPanel {
         SavedPanel {
             visible: self.visible,
@@ -214,6 +256,16 @@ impl Panel {
                     )
                 })
                 .collect(),
+            panes: self
+                .pane_tabs
+                .iter()
+                .copied()
+                .filter(|&index| index < 500)
+                .collect(),
+            layout: self
+                .split_layout
+                .clone()
+                .filter(|_| self.pane_tabs.iter().all(|&index| index < 500)),
         }
     }
     pub(super) fn new(window: Handle) -> io::Result<Self> {
@@ -225,13 +277,7 @@ impl Panel {
                 crate::i18n::text("ui.terminal.tab"),
                 0,
             )?,
-            body: child(
-                window,
-                BODY,
-                CLASS,
-                crate::i18n::text("ui.terminal"),
-                WS_TABSTOP,
-            )?,
+            bodies: vec![Self::create_body(window, 0)?],
             divider: child(
                 window,
                 DIVIDER,
@@ -241,10 +287,13 @@ impl Panel {
             )?,
             visible: false,
             area: Rect::default(),
+            body_area: Rect::default(),
             font: 0,
             cell: Point { x: 8, y: 18 },
             tabs: Vec::new(),
             active: 0,
+            pane_tabs: Vec::new(),
+            split_layout: None,
             next_number: 0,
             first_tab: 0,
             hover: None,
@@ -253,6 +302,7 @@ impl Panel {
             panel_drag: None,
             pending_resize: None,
             body_drag: None,
+            body_hover: None,
             high_surrogate: None,
         })
     }
@@ -265,7 +315,7 @@ impl Panel {
             }
         }
         self.font = font;
-        let measured = cell_size(self.body, font);
+        let measured = cell_size(self.bodies[0], font);
         self.cell = Point {
             x: measured.x.max(1),
             y: (measured.y + dpi / 96).max(1),
@@ -273,7 +323,121 @@ impl Panel {
     }
 
     pub(super) fn body(&self) -> Handle {
-        self.body
+        self.bodies[self.active_pane()]
+    }
+
+    pub(super) fn pane_bodies(&self) -> impl Iterator<Item = Handle> + '_ {
+        self.bodies
+            .iter()
+            .copied()
+            .take(self.pane_tabs.len().max(1))
+    }
+
+    fn active_pane(&self) -> usize {
+        self.pane_tabs
+            .iter()
+            .position(|&index| index == self.active)
+            .unwrap_or(0)
+    }
+
+    fn tab_at_body(&self, body: Handle) -> Option<usize> {
+        self.bodies
+            .iter()
+            .zip(&self.pane_tabs)
+            .find_map(|(&handle, &tab)| (handle == body).then_some(tab))
+    }
+
+    fn create_body(window: Handle, slot: usize) -> io::Result<Handle> {
+        let id = match slot {
+            0 => BODY,
+            1 => SECOND_BODY,
+            _ => EXTRA_BODY + slot,
+        };
+        child(window, id, CLASS, i18n::text("ui.terminal"), WS_TABSTOP)
+    }
+
+    fn add_pane(&mut self, window: Handle, after: usize, tab: usize) -> io::Result<()> {
+        self.ensure_body(window)?;
+        self.pane_tabs.insert(after + 1, tab);
+        Ok(())
+    }
+
+    fn ensure_body(&mut self, window: Handle) -> io::Result<()> {
+        if self.pane_tabs.len() == self.bodies.len() {
+            self.bodies
+                .push(Self::create_body(window, self.bodies.len())?);
+        }
+        Ok(())
+    }
+
+    fn pane_width(&self, dpi: i32) -> i32 {
+        (if self.pane_tabs.len() > 2 { 220 } else { 180 }) * dpi / 96
+    }
+
+    fn pane_geometry(&self, dpi: i32) -> Vec<Rect> {
+        let gap = 3 * dpi / 96;
+        if let Some(layout) = &self.split_layout {
+            let mut slots = vec![Rect::default(); self.pane_tabs.len()];
+            for (slot, rect) in layout.layout(self.body_area, gap).panes {
+                slots[slot] = rect;
+            }
+            slots
+        } else {
+            pane_rectangles(
+                self.body_area,
+                self.pane_tabs.len().max(1),
+                self.pane_width(dpi),
+                gap,
+            )
+        }
+    }
+
+    fn split_pane(
+        &mut self,
+        window: Handle,
+        slot: usize,
+        tab: usize,
+        side: dock::Destination,
+        dpi: i32,
+    ) -> io::Result<()> {
+        if self.pane_tabs.len() >= MAX_SPLIT_PANES {
+            return Err(io::Error::other(i18n::text("terminal.pane_limit")));
+        }
+        self.ensure_body(window)?;
+        let preferred_width = self.pane_width(dpi);
+        let slots = self.pane_tabs.len();
+        let width = self.body_area.width();
+        let layout = self
+            .split_layout
+            .get_or_insert_with(|| grid_pane_tree(width, slots, preferred_width, 3 * dpi / 96));
+        let divider = (0..MAX_SPLIT_PANES)
+            .find(|&id| !layout.has_divider(id))
+            .expect("a divider is available for the new pane");
+        let stacked = matches!(side, dock::Destination::Top | dock::Destination::Bottom);
+        let after = matches!(side, dock::Destination::Right | dock::Destination::Bottom);
+        assert!(layout.split(slot, slots, divider, stacked, after));
+        self.pane_tabs.push(tab);
+        Ok(())
+    }
+
+    fn remove_pane(&mut self, slot: usize) {
+        self.pane_tabs.remove(slot);
+        if self.pane_tabs.len() < 2 {
+            self.split_layout = None;
+        } else if let Some(layout) = &mut self.split_layout {
+            layout.remove(slot);
+            layout.remap_panes(&|index| index - usize::from(index > slot));
+        }
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        if self.pane_tabs.is_empty() {
+            self.pane_tabs.push(index);
+        } else if !self.pane_tabs.contains(&index) {
+            let slot = self.active_pane();
+            self.pane_tabs[slot] = index;
+        }
+        self.active = index;
     }
 
     fn active(&self) -> Option<&Tab> {
@@ -284,21 +448,36 @@ impl Panel {
     }
 
     fn inner_size(&self, dpi: i32) -> Size {
-        let rect = bounds(self.body);
+        self.pane_size(self.body(), dpi)
+    }
+
+    fn pane_size(&self, body: Handle, dpi: i32) -> Size {
+        let rect = bounds(body);
         Size::new(
             (rect.width() - 26 * dpi / 96) / self.cell.x,
-            (rect.height() - 12 * dpi / 96) / self.cell.y,
+            (rect.height() - 12 * dpi / 96 - self.pane_title_height(rect, dpi)) / self.cell.y,
         )
     }
 
+    fn pane_title_height(&self, rect: Rect, dpi: i32) -> i32 {
+        if self.is_split() && rect.height() >= 78 * dpi / 96 {
+            17 * dpi / 96
+        } else {
+            0
+        }
+    }
+
     fn controls(&self, rect: Rect, dpi: i32) -> (i32, i32, i32) {
-        let action = 29 * dpi / 96;
-        let name = if rect.width() >= 330 * dpi / 96 {
+        let action = (29 * dpi / 96).min(rect.width() / HEADER_ACTIONS).max(1);
+        let name = if rect.width() >= 359 * dpi / 96 {
             68 * dpi / 96
         } else {
             0
         };
-        let tabs = rect.width().saturating_sub(3 * action + name).max(0);
+        let tabs = rect
+            .width()
+            .saturating_sub(HEADER_ACTIONS * action + name)
+            .max(0);
         (name, tabs, action)
     }
 
@@ -320,18 +499,86 @@ impl Panel {
     }
 }
 
+fn pane_rows(
+    width: i32,
+    count: usize,
+    preferred_width: i32,
+    gap: i32,
+) -> impl ExactSizeIterator<Item = usize> {
+    let columns = ((width + gap) / (preferred_width + gap)).max(1) as usize;
+    let rows = count.div_ceil(columns);
+    (0..rows).map(move |row| count / rows + usize::from(row < count % rows))
+}
+
+fn grid_pane_tree(width: i32, count: usize, preferred_width: i32, gap: i32) -> PaneTree {
+    fn even_tree(
+        nodes: &mut impl Iterator<Item = PaneTree>,
+        count: usize,
+        stacked: bool,
+        divider: &mut usize,
+    ) -> PaneTree {
+        if count == 1 {
+            return nodes.next().expect("one node per pane or row");
+        }
+        let first_count = count / 2;
+        let first = even_tree(nodes, first_count, stacked, divider);
+        let second = even_tree(nodes, count - first_count, stacked, divider);
+        let id = *divider;
+        *divider += 1;
+        PaneTree::Split {
+            divider: id,
+            stacked,
+            ratio: (100 * first_count / count) as i32,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    let mut panes = (0..count).map(PaneTree::new);
+    let mut divider = 0;
+    let rows: Vec<_> = pane_rows(width, count, preferred_width, gap)
+        .map(|columns| even_tree(&mut panes, columns, false, &mut divider))
+        .collect();
+    let count = rows.len();
+    even_tree(&mut rows.into_iter(), count, true, &mut divider)
+}
+
+fn pane_rectangles(area: Rect, count: usize, preferred_width: i32, gap: i32) -> Vec<Rect> {
+    let columns_in_row = pane_rows(area.width(), count, preferred_width, gap);
+    let rows = columns_in_row.len();
+    let segment = |start: i32, extent: i32, divisions: usize, index: usize| {
+        let divisions = divisions as i64;
+        let index = index as i64;
+        let gap = i64::from(gap).min(i64::from(extent) / divisions);
+        let content = i64::from(extent) - gap * (divisions - 1);
+        let offset = content * index / divisions;
+        let length = content * (index + 1) / divisions - offset;
+        (start + (offset + gap * index) as i32, length as i32)
+    };
+    let mut panes = Vec::with_capacity(count);
+    for (row, columns) in columns_in_row.enumerate() {
+        let (top, height) = segment(area.top, area.height(), rows, row);
+        for column in 0..columns {
+            let (left, width) = segment(area.left, area.width(), columns, column);
+            panes.push(Rect::from_size(left, top, width, height));
+        }
+    }
+    panes
+}
+
 pub(super) fn register() -> io::Result<()> {
     register_class(CLASS, proc)
 }
 
 extern "system" fn proc(window: Handle, msg: u32, wp: usize, lp: isize) -> isize {
     let id = unsafe { GetDlgCtrlID(window) } as usize;
+    let is_body = id != DIVIDER && id != HEADER;
     match msg {
         WM_PAINT | WM_PRINTCLIENT => {
             let draw = |dc, rect| {
                 if let Some(palette) = PAINT.get() {
                     fill(dc, rect, palette.background);
-                    with_app(|app| app.paint_terminal(id, dc, rect, palette));
+                    with_app(|app| app.paint_terminal(id, window, dc, rect, palette));
                 }
             };
             if msg == WM_PAINT {
@@ -343,8 +590,17 @@ extern "system" fn proc(window: Handle, msg: u32, wp: usize, lp: isize) -> isize
         }
         WM_ERASEBKGND => return 1,
         WM_SETCURSOR if id != HEADER => {
-            if id == BODY {
-                cursor(32513);
+            if is_body {
+                let ctrl = unsafe { GetKeyState(0x11) < 0 };
+                let id = if ctrl && let Some(point) = cursor_position() {
+                    with_app(|app| {
+                        app.terminal_text_cursor(window, map_point(0, window, point), ctrl)
+                    })
+                    .unwrap_or(IDC_IBEAM)
+                } else {
+                    IDC_IBEAM
+                };
+                cursor(id);
             } else {
                 let dock =
                     with_app(|app| app.settings.terminal_dock).unwrap_or(TerminalDock::Bottom);
@@ -356,11 +612,18 @@ extern "system" fn proc(window: Handle, msg: u32, wp: usize, lp: isize) -> isize
             }
             return 1;
         }
-        WM_CHAR if id == BODY => {
-            with_app(|app| app.terminal_char(wp as u16));
+        WM_CHAR if is_body => {
+            with_app(|app| {
+                if app.select_terminal_body(window) {
+                    app.terminal_char(wp as u16);
+                }
+            });
             return 0;
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
+            if msg == WM_SETFOCUS && is_body {
+                with_app(|app| app.select_terminal_body(window));
+            }
             repaint(window);
         }
         WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
@@ -374,6 +637,25 @@ extern "system" fn proc(window: Handle, msg: u32, wp: usize, lp: isize) -> isize
 }
 
 impl App {
+    fn terminal_text_cursor(&self, body: Handle, point: Point, ctrl: bool) -> usize {
+        if ctrl && self.terminal.body_drag.is_none() && self.terminal_link_at(body, point).is_some()
+        {
+            IDC_HAND
+        } else {
+            IDC_IBEAM
+        }
+    }
+
+    pub(super) fn refresh_terminal_cursor(&self) {
+        if let Some(point) = cursor_position() {
+            let body = window_from_screen_point(point);
+            if self.terminal.pane_bodies().any(|pane| pane == body) && is_shown(body) {
+                let ctrl = unsafe { GetKeyState(0x11) < 0 };
+                cursor(self.terminal_text_cursor(body, map_point(0, body, point), ctrl));
+            }
+        }
+    }
+
     pub(super) fn rebase_terminal_paths(&mut self, rebase: impl Fn(&Path) -> Option<PathBuf>) {
         for tab in &mut self.terminal.tabs {
             if let Some(path) = rebase(&tab.directory) {
@@ -382,6 +664,7 @@ impl App {
         }
     }
     pub(super) fn restore_terminal(&mut self, state: SavedPanel) {
+        let mut restored = Vec::with_capacity(state.tabs.len());
         for (shell, directory) in state.tabs {
             let shell = if shell == 1 {
                 Shell::CommandPrompt
@@ -389,15 +672,47 @@ impl App {
                 Shell::PowerShell
             };
             if directory.is_dir() {
+                restored.push(Some(self.terminal.tabs.len()));
                 self.push_terminal(shell, directory, true);
+            } else {
+                restored.push(None);
             }
         }
         if self.terminal.tabs.is_empty() {
             return;
         }
         self.terminal.visible = state.visible;
-        let active = state.active.min(self.terminal.tabs.len() - 1);
-        self.terminal.active = active;
+        let active = restored
+            .get(state.active)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| state.active.min(self.terminal.tabs.len() - 1));
+        let mut slots = vec![None; state.panes.len()];
+        for (slot, index) in state.panes.into_iter().enumerate() {
+            let Some(index) = restored.get(index).copied().flatten() else {
+                continue;
+            };
+            if self.terminal.pane_tabs.contains(&index) {
+                continue;
+            }
+            if self.terminal.ensure_body(self.window).is_err() {
+                break;
+            }
+            slots[slot] = Some(self.terminal.pane_tabs.len());
+            self.terminal.pane_tabs.push(index);
+        }
+        if let Some(mut tree) = state.layout
+            && self.terminal.is_split()
+        {
+            for (slot, current) in slots.iter().enumerate() {
+                if current.is_none() {
+                    tree.remove(slot);
+                }
+            }
+            tree.remap_panes(&|slot| slots[slot].expect("missing terminal panes were removed"));
+            self.terminal.split_layout = Some(tree);
+        }
+        self.terminal.select_tab(active);
         self.layout();
         self.activate_terminal(active);
     }
@@ -523,11 +838,10 @@ impl App {
     pub(super) fn terminal_layout(&mut self, area: Rect) -> Rect {
         self.terminal.area = area;
         if !self.terminal.visible {
-            for handle in [
-                self.terminal.header,
-                self.terminal.body,
-                self.terminal.divider,
-            ] {
+            for handle in [self.terminal.header, self.terminal.divider]
+                .into_iter()
+                .chain(self.terminal.bodies.iter().copied())
+            {
                 show(handle, false);
             }
             return area;
@@ -550,18 +864,22 @@ impl App {
             panel.width(),
             header,
         );
-        place(
-            self.terminal.body,
-            panel.left,
-            panel.top + header,
-            panel.width(),
-            panel.height() - header,
-        );
+        self.terminal.body_area = Rect {
+            top: panel.top + header,
+            ..panel
+        };
+        let panes = self.terminal.pane_geometry(self.dpi);
         show(self.terminal.header, panel.width() > 0 && header > 0);
-        show(
-            self.terminal.body,
-            panel.width() > 0 && panel.height() > header,
-        );
+        for (slot, &body) in self.terminal.bodies.iter().enumerate() {
+            let pane = panes
+                .get(slot)
+                .copied()
+                .filter(|pane| pane.width() > 0 && pane.height() > 0);
+            if let Some(pane) = pane {
+                place(body, pane.left, pane.top, pane.width(), pane.height());
+            }
+            show(body, pane.is_some());
+        }
         if edge.width() > 0 && edge.height() > 0 {
             show_overlay(self.terminal.divider, edge);
         } else {
@@ -574,14 +892,48 @@ impl App {
         if !self.terminal.visible {
             return;
         }
+        let rect = bounds(self.terminal.header);
+        let (_, _, width) = self.terminal.controls(rect, self.dpi);
+        for (slot, key) in [
+            "ui.new.powershell.tab",
+            "terminal.split",
+            "terminal.close_split",
+            match self.settings.terminal_dock {
+                TerminalDock::Bottom => "ui.dock.on.the.right",
+                TerminalDock::Right => "ui.dock.on.the.left",
+                TerminalDock::Left => "terminal.dock_sidebar",
+                TerminalDock::Sidebar => "ui.dock.at.bottom",
+            },
+            "ui.hide.terminal",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cell = Rect::from_size(
+                rect.right - (HEADER_ACTIONS - slot as i32) * width,
+                0,
+                width,
+                rect.height(),
+            );
+            self.chrome
+                .tips
+                .region(self.terminal.header, slot, cell, i18n::text(key));
+        }
         self.terminal.reveal_tab(self.dpi);
         if self.terminal.panel_drag.is_none() {
-            let size = self.terminal.inner_size(self.dpi);
-            if let Some(tab) = self.terminal.active_mut()
-                && tab.screen.shape() != (size.cols as usize, size.rows as usize)
-            {
-                tab.resize(size);
-                repaint(self.terminal.body);
+            for slot in 0..self.terminal.pane_tabs.len() {
+                let body = self.terminal.bodies[slot];
+                if !is_shown(body) {
+                    continue;
+                }
+                let index = self.terminal.pane_tabs[slot];
+                let size = self.terminal.pane_size(body, self.dpi);
+                if self.terminal.tabs[index].screen.shape()
+                    != (size.cols as usize, size.rows as usize)
+                {
+                    repaint(body);
+                }
+                self.resize_terminal_tab(index, size);
             }
         }
     }
@@ -616,6 +968,8 @@ impl App {
             TOGGLE | NEW => self.add_terminal(Shell::PowerShell)?,
             NEW_CMD => self.add_terminal(Shell::CommandPrompt)?,
             CLOSE_TAB => self.close_terminal_tab(self.terminal.active),
+            SPLIT_TAB => self.split_terminal()?,
+            CLOSE_SPLIT => self.close_terminal_pane(),
             DOCK_BOTTOM | DOCK_LEFT | DOCK_RIGHT => {
                 self.settings.terminal_dock = match id {
                     DOCK_LEFT => TerminalDock::Left,
@@ -628,6 +982,48 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    fn split_terminal(&mut self) -> io::Result<()> {
+        if self.terminal.tabs.is_empty() {
+            self.add_terminal(Shell::PowerShell)?;
+        }
+        let tab = self
+            .terminal
+            .active()
+            .expect("terminal split has a source tab");
+        let (shell, directory) = (tab.shell, tab.directory.clone());
+        let after = self.terminal.active_pane();
+        let index = self.terminal.tabs.len();
+        if self.terminal.split_layout.is_some() {
+            let rect = bounds(self.terminal.body());
+            let side = if rect.width() >= rect.height() {
+                dock::Destination::Right
+            } else {
+                dock::Destination::Bottom
+            };
+            self.terminal
+                .split_pane(self.window, after, index, side, self.dpi)?;
+        } else {
+            self.terminal.add_pane(self.window, after, index)?;
+        }
+        self.push_terminal(shell, directory, true);
+        self.terminal.select_tab(index);
+        self.terminal.visible = true;
+        self.layout();
+        self.activate_new_terminal();
+        Ok(())
+    }
+
+    fn close_terminal_pane(&mut self) {
+        if self.terminal.is_split() {
+            let slot = self.terminal.active_pane();
+            self.terminal.remove_pane(slot);
+            let index = self.terminal.pane_tabs[slot.min(self.terminal.pane_tabs.len() - 1)];
+            self.terminal.select_tab(index);
+            self.layout();
+            self.activate_terminal(index);
+        }
     }
 
     fn add_terminal(&mut self, shell: Shell) -> io::Result<()> {
@@ -647,28 +1043,87 @@ impl App {
         self.terminal.visible = true;
         self.layout();
         self.push_terminal(shell, directory, true);
-        self.activate_terminal(self.terminal.tabs.len() - 1);
+        self.activate_new_terminal();
+        Ok(())
+    }
+
+    pub(super) fn open_task_terminal(
+        &mut self,
+        directory: PathBuf,
+        label: &str,
+        script: String,
+    ) -> io::Result<()> {
+        let command = build::in_directory(&directory, &script)?;
+        let ready =
+            |tab: &Tab| tab.can_reuse && tab.session.as_ref().is_some_and(Session::at_prompt);
+        let existing = self
+            .terminal
+            .active()
+            .filter(|tab| ready(tab))
+            .map(|_| self.terminal.active)
+            .or_else(|| self.terminal.tabs.iter().position(ready));
+        if let Some(index) = existing {
+            let tab = &mut self.terminal.tabs[index];
+            let session = tab.session.as_ref().expect("ready PowerShell session");
+            session.clear_prompt();
+            if session.send(format!("{command}\r").into_bytes()) {
+                tab.scroll = 0;
+                tab.selection = None;
+                self.terminal.visible = true;
+                self.layout();
+                self.activate_terminal(index);
+                return Ok(());
+            }
+        }
+        if self.settings.terminal_dock == TerminalDock::Sidebar {
+            self.sidebar = true;
+        }
+        self.terminal.visible = true;
+        self.layout();
+        let shell = Shell::PowerShell;
+        let size = self.terminal.inner_size(self.dpi);
+        let session = Session::start(shell, directory.clone(), size, Some(command))?;
+        self.push_terminal(shell, directory, false);
+        let index = self.terminal.tabs.len() - 1;
+        let tab = &mut self.terminal.tabs[index];
+        tab.label = format!("{label} {}", self.terminal.next_number);
+        tab.session = Some(session);
+        unsafe {
+            SetTimer(self.window, TIMER, 42, 0);
+        }
+        self.activate_new_terminal();
         Ok(())
     }
 
     fn push_terminal(&mut self, shell: Shell, directory: PathBuf, pending: bool) {
         let size = self.terminal.inner_size(self.dpi);
         self.terminal.next_number += 1;
+        let mut screen = Screen::new(size.cols as usize, size.rows as usize);
+        screen.set_directory(directory.clone());
         self.terminal.tabs.push(Tab {
             label: format!("{} {}", shell.label(), self.terminal.next_number),
             shell,
             directory,
             pending,
-            screen: Screen::new(size.cols as usize, size.rows as usize),
+            screen,
             session: None,
+            can_reuse: true,
             selection: None,
             scroll: 0,
+            link_revision: 0,
+            links: RefCell::default(),
         });
+    }
+
+    fn activate_new_terminal(&mut self) {
+        let index = self.terminal.tabs.len() - 1;
+        self.activate_terminal(index);
+        motion::open_tab(self.window, self.terminal.header, index);
     }
 
     fn activate_terminal(&mut self, index: usize) {
         let previous = self.terminal.active;
-        self.terminal.active = index;
+        self.terminal.select_tab(index);
         self.terminal.high_surrogate = None;
         self.terminal.body_drag = None;
         self.terminal.reveal_tab(self.dpi);
@@ -686,12 +1141,19 @@ impl App {
             }
         }
         let size = self.terminal.inner_size(self.dpi);
+        self.resize_terminal_tab(index, size);
+        self.focus_terminal();
+        self.redraw_terminal();
+        self.queue_session_save();
+    }
+
+    fn resize_terminal_tab(&mut self, index: usize, size: Size) {
         let visible = self.terminal.visible;
-        if let Some(tab) = self.terminal.active_mut() {
+        if let Some(tab) = self.terminal.tabs.get_mut(index) {
             tab.resize(size);
             if visible && tab.pending {
                 tab.pending = false;
-                match Session::start(tab.shell, tab.directory.clone(), size) {
+                match Session::start(tab.shell, tab.directory.clone(), size, None) {
                     Ok(session) => {
                         tab.session = Some(session);
                         unsafe {
@@ -702,17 +1164,18 @@ impl App {
                 }
             }
         }
-        self.focus_terminal();
-        self.redraw_terminal();
-        self.queue_session_save();
     }
 
     fn close_terminal_tab(&mut self, index: usize) {
         if index >= self.terminal.tabs.len() {
             return;
         }
+        let closing_cell = self.terminal_tab_cell(index);
         self.terminal.tabs.remove(index);
         self.after_terminal_removed(index);
+        if let Some(cell) = closing_cell {
+            motion::close_tab(self.window, self.terminal.header, cell);
+        }
     }
 
     fn detach_terminal(
@@ -760,7 +1223,7 @@ impl App {
         self.terminal.next_number += 1;
         self.terminal.tabs.push(tab);
         self.layout();
-        self.activate_terminal(self.terminal.tabs.len() - 1);
+        self.activate_new_terminal();
         unsafe {
             SetTimer(self.window, TIMER, 30, 0);
         }
@@ -768,6 +1231,14 @@ impl App {
 
     fn after_terminal_removed(&mut self, index: usize) {
         motion::clear(self.terminal.header);
+        let active = self.terminal.active;
+        let slot = self.terminal.active_pane();
+        if let Some(closing) = self.terminal.pane_tabs.iter().position(|&tab| tab == index) {
+            self.terminal.remove_pane(closing);
+        }
+        for tab in &mut self.terminal.pane_tabs {
+            *tab -= usize::from(*tab > index);
+        }
         if self.terminal.tabs.is_empty() {
             self.terminal.active = 0;
             self.terminal.first_tab = 0;
@@ -776,9 +1247,14 @@ impl App {
                 KillTimer(self.window, TIMER);
             }
         } else {
-            let active = self.terminal.active;
-            let active = if active > index { active - 1 } else { active };
-            self.activate_terminal(active.min(self.terminal.tabs.len() - 1));
+            let active = if active == index && !self.terminal.pane_tabs.is_empty() {
+                self.terminal.pane_tabs[slot.min(self.terminal.pane_tabs.len() - 1)]
+            } else {
+                (active - usize::from(active > index)).min(self.terminal.tabs.len() - 1)
+            };
+            self.terminal.select_tab(active);
+            self.layout();
+            self.activate_terminal(active);
         }
         self.queue_session_save();
     }
@@ -794,7 +1270,7 @@ impl App {
     pub(super) fn focus_terminal(&self) {
         if self.terminal.visible {
             unsafe {
-                SetFocus(self.terminal.body);
+                SetFocus(self.terminal.body());
             }
         }
     }
@@ -802,26 +1278,250 @@ impl App {
     pub(super) fn redraw_terminal(&self) {
         if self.terminal.visible {
             repaint(self.terminal.header);
-            repaint(self.terminal.body);
+            for body in self.terminal.pane_bodies() {
+                repaint(body);
+            }
             repaint(self.terminal.divider);
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn task_output_contains(&mut self, text: &str) -> bool {
+        self.terminal_tick();
+        let Some(tab) = self.terminal.active() else {
+            return false;
+        };
+        let (_, rows) = tab.screen.shape();
+        (0..tab.screen.history() + rows).any(|row| {
+            tab.screen.line(row).is_some_and(|line| {
+                line.iter()
+                    .map(|cell| cell.ch)
+                    .collect::<String>()
+                    .contains(text)
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_terminal_file_links(&mut self) -> io::Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("maker-terminal-link-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        let path = directory.join("한글.txt");
+        fs::write(&path, "first\n한글 abc\n")?;
+        self.terminal.visible = true;
+        self.layout();
+        self.push_terminal(Shell::PowerShell, directory.clone(), false);
+        self.activate_new_terminal();
+        self.terminal
+            .active_mut()
+            .unwrap()
+            .screen
+            .feed("한글.txt:2:4".as_bytes());
+        let body = self.terminal.body();
+        let point = self.terminal_text_origin(bounds(body));
+        assert!(matches!(
+            self.terminal_link_at(body, point),
+            Some(links::Target::File {
+                position: Some((2, 4)),
+                ..
+            })
+        ));
+        assert_eq!(self.terminal_text_cursor(body, point, true), IDC_HAND);
+        assert_eq!(self.terminal_text_cursor(body, point, false), IDC_IBEAM);
+        let non_link = Point {
+            y: point.y + self.terminal.cell.y,
+            ..point
+        };
+        assert_eq!(self.terminal_text_cursor(body, non_link, true), IDC_IBEAM);
+        let palette = PAINT.get().unwrap();
+        let underline_pixel = |app: &App| {
+            let rect = bounds(body);
+            let probe = Point {
+                x: point.x,
+                y: point.y + app.terminal.cell.y - 2,
+            };
+            rendered_pixel(probe, |dc| {
+                app.paint_terminal_body(body, app.terminal.tab_at_body(body), dc, rect, palette);
+            })
+        };
+        assert_ne!(underline_pixel(self)?, palette.accent);
+        self.terminal_body_mouse(body, WM_MOUSEMOVE, 0, point);
+        assert!(self.terminal.body_hover.is_some());
+        assert_eq!(underline_pixel(self)?, palette.accent);
+        self.terminal_body_mouse(body, WM_LBUTTONDOWN, 0x0008, point);
+        assert!(!self.terminal.body_drag.is_some());
+        let opened = self.active.unwrap();
+        assert_eq!(self.find_open_path(&path), Some(opened));
+        assert_eq!(selection(self.editor().unwrap()).start, 9);
+        self.terminal_body_mouse(body, WM_MOUSELEAVE, 0, point);
+        assert!(self.terminal.body_hover.is_none());
+        assert_ne!(underline_pixel(self)?, palette.accent);
+        self.close_terminal_tab(self.terminal.active);
+        self.remove_document(opened, false);
+        fs::remove_file(path)?;
+
+        let system = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"));
+        let hostname = system.join("System32").join("hostname.exe");
+        let output = std::process::Command::new(&hostname).output()?;
+        assert!(output.status.success());
+        let expected = String::from_utf8_lossy(&output.stdout);
+        let expected = expected.trim();
+        assert!(!expected.is_empty());
+        let program = directory.join("process 'name'.exe");
+        fs::copy(hostname, &program)?;
+        self.set_list(vec![ListItem::File(program.clone(), Some(0))]);
+        assert!(self.run_file_row(self.list, 0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !self.task_output_contains(expected)
+            || !self
+                .terminal
+                .active()
+                .and_then(|tab| tab.session.as_ref())
+                .is_some_and(Session::at_prompt)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "EXE did not print in the task terminal"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(self.terminal.tabs.len(), 1);
+        assert!(
+            self.terminal
+                .active()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .send(b"exit\r".to_vec())
+        );
+        while self.terminal.active().unwrap().session.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test PowerShell did not exit"
+            );
+            self.terminal_tick();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        self.close_terminal_tab(self.terminal.active);
+        self.show_files("");
+        fs::remove_file(program)?;
+        fs::remove_dir(directory)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_terminal_tab_drag(&mut self) -> io::Result<()> {
+        assert!(self.terminal.is_empty());
+        let (dock, height) = (self.settings.terminal_dock, self.settings.terminal_height);
+        self.settings.terminal_dock = TerminalDock::Bottom;
+        self.settings.terminal_height = 242;
+        self.terminal.visible = true;
+        for shell in [Shell::PowerShell, Shell::CommandPrompt, Shell::PowerShell] {
+            self.push_terminal(shell, std::env::current_dir()?, false);
+        }
+        self.terminal.tabs[2]
+            .screen
+            .feed(b"original session output");
+        let moved_label = self.terminal.tabs[2].label.clone();
+        self.terminal.select_tab(0);
+        self.layout();
+        let header = self.terminal.header;
+        let drag = |app: &mut App, index: usize, to: Point| {
+            let cell = app.terminal_tab_cell(index).expect("visible terminal tab");
+            let from = Point {
+                x: cell.left + 10,
+                y: cell.top + cell.height() / 2,
+            };
+            app.terminal_header_mouse(WM_LBUTTONDOWN, 0, from);
+            app.terminal_header_mouse(WM_MOUSEMOVE, 0, to);
+            assert!(is_shown(app.dock.guide));
+            app.terminal_header_mouse(WM_LBUTTONUP, 0, to);
+            assert!(!is_shown(app.dock.guide));
+        };
+        let first = self.terminal_tab_cell(0).unwrap();
+        drag(
+            self,
+            2,
+            Point {
+                x: first.left + 2,
+                y: 12,
+            },
+        );
+        assert_eq!(self.terminal.tabs[0].label, moved_label);
+        assert_eq!(self.terminal.active, 1);
+        assert_eq!(self.terminal.pane_tabs, [1]);
+
+        let pane = relative_rect(self.terminal.body(), header);
+        drag(
+            self,
+            0,
+            Point {
+                x: pane.right - 4,
+                y: pane.top + pane.height() / 2,
+            },
+        );
+        assert_eq!(self.terminal.pane_tabs, [1, 0]);
+        assert_eq!(self.terminal.active, 0);
+        assert_eq!(self.terminal.tabs.len(), 3);
+        let left = relative_rect(self.terminal.bodies[0], header);
+        let right = relative_rect(self.terminal.bodies[1], header);
+        assert!(left.right <= right.left && left.top == right.top);
+
+        drag(
+            self,
+            2,
+            Point {
+                x: right.left + right.width() / 2,
+                y: right.bottom - 4,
+            },
+        );
+        assert_eq!(self.terminal.pane_tabs, [1, 0, 2]);
+        let upper = relative_rect(self.terminal.bodies[1], header);
+        let lower = relative_rect(self.terminal.bodies[2], header);
+        assert!(upper.bottom <= lower.top && upper.left == lower.left);
+        assert!(
+            self.terminal.tabs[0]
+                .screen
+                .line(0)
+                .unwrap()
+                .iter()
+                .map(|cell| cell.ch)
+                .collect::<String>()
+                .starts_with("original session output")
+        );
+        self.close_terminal_pane();
+        assert_eq!(self.terminal.pane_tabs, [1, 0]);
+        assert_eq!(self.terminal.tabs.len(), 3);
+        for index in (0..3).rev() {
+            self.close_terminal_tab(index);
+        }
+        self.settings.terminal_dock = dock;
+        self.settings.terminal_height = height;
+        Ok(())
+    }
+
     pub(super) fn terminal_tick(&mut self) {
-        let mut body_changed = false;
         let mut header_changed = false;
         let mut running = false;
         for (index, tab) in self.terminal.tabs.iter_mut().enumerate() {
             let was_running = tab.session.is_some();
             let changed = tab.drain();
-            body_changed |= changed && index == self.terminal.active;
+            if changed && self.terminal.visible {
+                if let Some(pane) = self
+                    .terminal
+                    .pane_tabs
+                    .iter()
+                    .position(|&visible| visible == index)
+                {
+                    repaint(self.terminal.bodies[pane]);
+                }
+            }
             header_changed |= was_running != tab.session.is_some();
             running |= tab.session.is_some();
         }
         if self.terminal.visible {
-            if body_changed {
-                repaint(self.terminal.body);
-            }
             if header_changed {
                 repaint(self.terminal.header);
             }
@@ -842,7 +1542,7 @@ impl App {
             self.command(if shift { NEW } else { TOGGLE });
             return true;
         }
-        if target != self.terminal.body {
+        if !self.select_terminal_body(target) {
             return false;
         }
         if ctrl && !alt {
@@ -913,10 +1613,20 @@ impl App {
         };
         if let Some(bytes) = sequence {
             tab.send(bytes.to_vec());
-            repaint(self.terminal.body);
+            repaint(self.terminal.body());
             return true;
         }
         false
+    }
+
+    fn select_terminal_body(&mut self, body: Handle) -> bool {
+        let Some(index) = self.terminal.tab_at_body(body) else {
+            return false;
+        };
+        if index != self.terminal.active {
+            self.activate_terminal(index);
+        }
+        true
     }
 
     fn terminal_char(&mut self, unit: u16) {
@@ -937,7 +1647,7 @@ impl App {
         {
             let ch = if ch == '\x08' { '\x7f' } else { ch };
             tab.send(ch.encode_utf8(&mut [0; 4]).as_bytes().to_vec());
-            repaint(self.terminal.body);
+            repaint(self.terminal.body());
         }
     }
 
@@ -960,6 +1670,9 @@ impl App {
             .replace("\r\n", "\r")
             .replace('\n', "\r")
             .replace(['\x00', '\x1b'], "");
+        if normalized.trim_end_matches('\r').contains('\r') {
+            tab.can_reuse = false;
+        }
         let paste = if tab.screen.bracketed_paste {
             let normalized = normalized.replace('\r', "\n");
             format!("\x1b[200~{normalized}\x1b[201~")
@@ -967,13 +1680,13 @@ impl App {
             normalized
         };
         tab.send(paste.into_bytes());
-        repaint(self.terminal.body);
+        repaint(self.terminal.body());
     }
 
     fn terminal_scroll(&mut self, delta: i32) {
         if let Some(tab) = self.terminal.active_mut() {
             tab.scroll = (tab.scroll as i32 + delta).clamp(0, tab.screen.history() as i32) as usize;
-            repaint(self.terminal.body);
+            repaint(self.terminal.body());
         }
     }
 
@@ -984,8 +1697,7 @@ impl App {
         match id {
             DIVIDER => self.terminal_divider_mouse(window, msg, point),
             HEADER => self.terminal_header_mouse(msg, wp, point),
-            BODY => self.terminal_body_mouse(msg, wp, point),
-            _ => {}
+            _ => self.terminal_body_mouse(window, msg, wp, point),
         }
     }
 
@@ -1111,6 +1823,123 @@ impl App {
         ))
     }
 
+    fn terminal_tab_insertion(&self, rect: Rect, point: Point) -> Option<dock::TabInsertion> {
+        let panel = &self.terminal;
+        let (left, room, _) = panel.controls(rect, self.dpi);
+        if !rect.has(point) || !(left..left + room).contains(&point.x) {
+            return None;
+        }
+        let (width, visible) = panel.tab_width(rect, self.dpi);
+        let last = panel
+            .tabs
+            .len()
+            .min(panel.first_tab + visible)
+            .checked_sub(1)?;
+        let index = (panel.first_tab + ((point.x - left) / width) as usize).min(last);
+        Some(dock::TabInsertion::at(
+            index,
+            self.terminal_tab_cell(index)?,
+            point.x,
+        ))
+    }
+
+    fn move_terminal_tab(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let panel = &mut self.terminal;
+        let tab = panel.tabs.remove(from);
+        panel.tabs.insert(to, tab);
+        let index = |index| dock::moved_tab_index(index, from, to);
+        panel.active = index(panel.active);
+        for tab in &mut panel.pane_tabs {
+            *tab = index(*tab);
+        }
+        motion::clear(panel.header);
+        repaint(panel.header);
+        self.queue_session_save();
+    }
+
+    fn terminal_pane_drop(
+        &self,
+        header: Handle,
+        point: Point,
+    ) -> Option<(usize, dock::Destination, Rect)> {
+        if self.terminal.pane_tabs.len() >= MAX_SPLIT_PANES {
+            return None;
+        }
+        let point = map_point(header, self.window, point);
+        self.terminal
+            .pane_bodies()
+            .enumerate()
+            .find_map(|(slot, body)| {
+                let area = relative_rect(body, self.window);
+                let side = dock::pane_drop_direction(area, point)?;
+                use dock::Destination::*;
+                let zone = match side {
+                    Left if area.width() >= self.px(180) => Rect {
+                        right: area.left + area.width() / 2,
+                        ..area
+                    },
+                    Right if area.width() >= self.px(180) => Rect {
+                        left: area.left + area.width() / 2,
+                        ..area
+                    },
+                    Top if area.height() >= self.px(96) => Rect {
+                        bottom: area.top + area.height() / 2,
+                        ..area
+                    },
+                    Bottom if area.height() >= self.px(96) => Rect {
+                        top: area.top + area.height() / 2,
+                        ..area
+                    },
+                    _ => return None,
+                };
+                let inset = self.px(4);
+                Some((
+                    slot,
+                    side,
+                    Rect::from_size(
+                        zone.left + inset,
+                        zone.top + inset,
+                        zone.width() - 2 * inset,
+                        zone.height() - 2 * inset,
+                    ),
+                ))
+            })
+    }
+
+    fn move_terminal_to_split(
+        &mut self,
+        index: usize,
+        target: usize,
+        side: dock::Destination,
+    ) -> io::Result<()> {
+        let source = self.terminal.pane_tabs.iter().position(|&tab| tab == index);
+        let replacement = (source == Some(target)).then(|| {
+            (0..self.terminal.tabs.len()).find(|tab| !self.terminal.pane_tabs.contains(tab))
+        });
+        self.terminal
+            .split_pane(self.window, target, index, side, self.dpi)?;
+        if let Some(slot) = source {
+            if let Some(replacement) = replacement {
+                let next = replacement.unwrap_or_else(|| {
+                    let tab = &self.terminal.tabs[index];
+                    let next = self.terminal.tabs.len();
+                    self.push_terminal(tab.shell, tab.directory.clone(), true);
+                    next
+                });
+                self.terminal.pane_tabs[slot] = next;
+            } else {
+                self.terminal.remove_pane(slot);
+            }
+        }
+        self.terminal.select_tab(index);
+        self.layout();
+        self.activate_terminal(index);
+        Ok(())
+    }
+
     fn sidebar_drop_from(&self, header: Handle, point: Point) -> bool {
         self.sidebar
             && self
@@ -1122,20 +1951,34 @@ impl App {
     fn terminal_header_mouse(&mut self, msg: u32, wp: usize, point: Point) {
         let header = self.terminal.header;
         let rect = bounds(header);
-        if let Some((index, origin)) = self.terminal.tab_drag {
-            let moved = (point.x - origin.x).abs().max((point.y - origin.y).abs()) >= self.px(7);
+        if let Some((index, origin, dragging)) = self.terminal.tab_drag {
+            let moved = dragging
+                || (point.x - origin.x).abs().max((point.y - origin.y).abs()) >= self.px(7);
             match msg {
                 WM_MOUSEMOVE if moved => {
+                    self.terminal.tab_drag = Some((index, origin, true));
                     if rect.has(point) {
-                        self.clear_dock();
-                    } else if !self.preview_tab_transfer(header, point, dock::TabKind::Terminal) {
-                        let target = if self.sidebar_drop_from(header, point) {
-                            dock::Destination::TerminalSidebar
+                        if let Some(insertion) = self.terminal_tab_insertion(rect, point) {
+                            self.show_tab_insertion(header, insertion.edge);
                         } else {
-                            dock::Destination::Window
-                        };
-                        self.show_dock(target);
+                            self.clear_dock();
+                        }
+                    } else if !self.preview_tab_transfer(header, point, dock::TabKind::Terminal) {
+                        if let Some((_, side, zone)) = self.terminal_pane_drop(header, point) {
+                            self.show_dock_zone(side, zone);
+                        } else if self
+                            .terminal
+                            .body_area
+                            .has(map_point(header, self.window, point))
+                        {
+                            self.clear_dock();
+                        } else if self.sidebar_drop_from(header, point) {
+                            self.show_dock(dock::Destination::TerminalSidebar);
+                        } else {
+                            self.show_dock(dock::Destination::Window);
+                        }
                     }
+                    return;
                 }
                 WM_LBUTTONUP => {
                     self.terminal.tab_drag = None;
@@ -1143,14 +1986,8 @@ impl App {
                     unsafe {
                         ReleaseCapture();
                     }
-                    if moved && !rect.has(point) && index < self.terminal.tabs.len() {
-                        let destination = self.transfer_target(header, point);
-                        let result =
-                            if destination.is_none() && self.sidebar_drop_from(header, point) {
-                                self.dock_terminal_beside_sidebar()
-                            } else {
-                                self.detach_terminal(index, destination)
-                            };
+                    if index < self.terminal.tabs.len() {
+                        let result = self.drop_terminal_tab(index, rect, point, moved);
                         if let Err(error) = result {
                             self.show_error(error);
                         }
@@ -1161,6 +1998,7 @@ impl App {
                     self.terminal.tab_drag = None;
                     self.clear_dock();
                 }
+                WM_MOUSEWHEEL => self.clear_dock(),
                 _ => {}
             }
         }
@@ -1172,10 +2010,10 @@ impl App {
                     if !rect.has(point) {
                         return None;
                     }
-                    if point.x >= rect.width() - 3 * action {
-                        let slot = (point.x - (rect.width() - 3 * action)) / action;
+                    if point.x >= rect.width() - HEADER_ACTIONS * action {
+                        let slot = (point.x - (rect.width() - HEADER_ACTIONS * action)) / action;
                         let area = Rect::from_size(
-                            rect.right - (3 - slot) * action,
+                            rect.right - (HEADER_ACTIONS - slot) * action,
                             0,
                             action,
                             rect.height(),
@@ -1217,11 +2055,13 @@ impl App {
                     .min(max);
             }
             WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
-                if point.x >= rect.width() - 3 * action && msg == WM_LBUTTONDOWN {
-                    let hit = (point.x - (rect.width() - 3 * action)) / action;
+                if point.x >= rect.width() - HEADER_ACTIONS * action && msg == WM_LBUTTONDOWN {
+                    let hit = (point.x - (rect.width() - HEADER_ACTIONS * action)) / action;
                     let id = match hit {
                         0 => NEW,
-                        1 => match self.settings.terminal_dock {
+                        1 => SPLIT_TAB,
+                        2 => CLOSE_SPLIT,
+                        3 => match self.settings.terminal_dock {
                             TerminalDock::Bottom => DOCK_RIGHT,
                             TerminalDock::Right => DOCK_LEFT,
                             TerminalDock::Left => DOCK_SIDEBAR,
@@ -1237,8 +2077,7 @@ impl App {
                         if msg == WM_MBUTTONDOWN || relative % width >= width - self.px(25) {
                             self.close_terminal_tab(index);
                         } else {
-                            self.activate_terminal(index);
-                            self.terminal.tab_drag = Some((index, point));
+                            self.terminal.tab_drag = Some((index, point, false));
                             unsafe {
                                 SetCapture(header);
                             }
@@ -1251,8 +2090,71 @@ impl App {
         repaint(self.terminal.header);
     }
 
-    fn terminal_body_mouse(&mut self, msg: u32, wp: usize, point: Point) {
-        let body = self.terminal.body;
+    fn drop_terminal_tab(
+        &mut self,
+        index: usize,
+        rect: Rect,
+        point: Point,
+        moved: bool,
+    ) -> io::Result<()> {
+        let header = self.terminal.header;
+        if !moved {
+            if rect.has(point) {
+                self.activate_terminal(index);
+            }
+        } else if rect.has(point) {
+            if let Some(insertion) = self.terminal_tab_insertion(rect, point) {
+                self.move_terminal_tab(index, insertion.index(index));
+            }
+        } else if let Some(target) = self.transfer_target(header, point) {
+            self.detach_terminal(index, Some(target))?;
+        } else if let Some((slot, side, _)) = self.terminal_pane_drop(header, point) {
+            self.move_terminal_to_split(index, slot, side)?;
+        } else if !self
+            .terminal
+            .body_area
+            .has(map_point(header, self.window, point))
+        {
+            if self.sidebar_drop_from(header, point) {
+                self.dock_terminal_beside_sidebar()?;
+                self.activate_terminal(index);
+            } else {
+                self.detach_terminal(index, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn terminal_body_mouse(&mut self, body: Handle, msg: u32, wp: usize, point: Point) {
+        if msg == WM_MOUSELEAVE {
+            if self
+                .terminal
+                .body_hover
+                .is_some_and(|(window, _)| window == body)
+            {
+                self.terminal.body_hover = None;
+                repaint(body);
+            }
+            return;
+        }
+        if msg == WM_MOUSEMOVE {
+            if let Some((previous, _)) = self.terminal.body_hover.replace((body, point))
+                && previous != body
+            {
+                repaint(previous);
+            }
+            if self.terminal.body_drag.is_none() {
+                repaint(body);
+                return;
+            }
+        }
+        if body != self.terminal.body() {
+            if !matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEWHEEL)
+                || !self.select_terminal_body(body)
+            {
+                return;
+            }
+        }
         match msg {
             WM_MOUSEWHEEL => {
                 self.terminal_scroll(((wp >> 16) as i16 as i32) * 3 / 120);
@@ -1267,6 +2169,14 @@ impl App {
                 }
             }
             WM_LBUTTONDOWN => {
+                if wp & 0x0008 != 0
+                    && let Some(target) = self.terminal_link_at(body, point)
+                {
+                    if let Err(error) = self.open_terminal_link(target) {
+                        self.show_error(error);
+                    }
+                    return;
+                }
                 self.focus_terminal();
                 let scroll = point.x >= bounds(body).width() - self.px(13);
                 if let Some(tab) = self.terminal.active_mut() {
@@ -1293,11 +2203,85 @@ impl App {
         repaint(body);
     }
 
+    fn terminal_link_cell(&self, rect: Rect, tab: &Tab, point: Point) -> Option<CellPos> {
+        let origin = self.terminal_text_origin(rect);
+        let cell = self.terminal.cell;
+        let (cols, rows) = tab.screen.shape();
+        let cols = cols.min(((rect.width() - self.px(26)) / cell.x).max(0) as usize);
+        let rows = rows.min(((rect.bottom - origin.y) / cell.y).max(0) as usize);
+        let area = Rect::from_size(
+            origin.x,
+            origin.y,
+            cols as i32 * cell.x,
+            rows as i32 * cell.y,
+        );
+        if !area.has(point) {
+            return None;
+        }
+        let first = tab.screen.history().saturating_sub(tab.scroll);
+        Some((
+            first + ((point.y - origin.y) / cell.y) as usize,
+            ((point.x - origin.x) / cell.x) as usize,
+        ))
+    }
+
+    fn terminal_link_at(&self, body: Handle, point: Point) -> Option<links::Target> {
+        let tab = self.terminal.tabs.get(self.terminal.tab_at_body(body)?)?;
+        let cell = self.terminal_link_cell(bounds(body), tab, point)?;
+        tab.links()
+            .iter()
+            .find(|link| link.has(cell))
+            .map(|link| link.target.clone())
+    }
+
+    fn open_terminal_link(&mut self, target: links::Target) -> io::Result<()> {
+        match target {
+            links::Target::Web(url) => shell_open(self.window, OsStr::new(&url)),
+            links::Target::File { path, position } => {
+                let metadata = fs::metadata(&path)?;
+                if metadata.is_file() && file_actions::executable(&path) {
+                    self.run_executable(&path)?;
+                } else if let Some((line, column)) = position.filter(|_| metadata.is_file()) {
+                    self.open_path_with_svg_preview(&path, false)?;
+                    if let Some(index) = self.active
+                        && self.documents[index].data_mode() != data_view::ViewMode::Raw
+                    {
+                        self.change_document_data_mode(index, data_view::ViewMode::Raw)?;
+                    }
+                    if let Some(editor) = self.editor()
+                        && self.find_open_path(&path) == self.active
+                    {
+                        let line = line - 1;
+                        let column = editor_text(editor).lines().nth(line).map_or(0, |text| {
+                            text.char_indices()
+                                .nth(column - 1)
+                                .map_or(text.len(), |(byte, _)| byte)
+                        });
+                        self.jump_line(line, column);
+                    }
+                } else {
+                    self.browse_path(&path)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn terminal_text_origin(&self, rect: Rect) -> Point {
+        Point {
+            x: rect.left + self.px(10),
+            y: rect.top + self.px(6) + self.terminal.pane_title_height(rect, self.dpi),
+        }
+    }
+
     fn terminal_cell(&self, point: Point) -> Option<CellPos> {
         let tab = self.terminal.active()?;
         let (cols, rows) = tab.screen.shape();
-        let row =
-            ((point.y - self.px(6)) / self.terminal.cell.y).clamp(0, rows as i32 - 1) as usize;
+        let title = self
+            .terminal
+            .pane_title_height(bounds(self.terminal.body()), self.dpi);
+        let row = ((point.y - self.px(6) - title) / self.terminal.cell.y).clamp(0, rows as i32 - 1)
+            as usize;
         let col =
             ((point.x - self.px(10)) / self.terminal.cell.x).clamp(0, cols as i32 - 1) as usize;
         Some((tab.screen.history().saturating_sub(tab.scroll) + row, col))
@@ -1313,7 +2297,7 @@ impl App {
                 }
             }
             Some(BodyDrag::History) => {
-                let height = bounds(self.terminal.body).height().max(1);
+                let height = bounds(self.terminal.body()).height().max(1);
                 if let Some(tab) = self.terminal.active_mut() {
                     let history = tab.screen.history();
                     tab.scroll =
@@ -1324,7 +2308,7 @@ impl App {
         }
     }
 
-    fn paint_terminal(&self, id: usize, dc: Handle, rect: Rect, palette: Paint) {
+    fn paint_terminal(&self, id: usize, body: Handle, dc: Handle, rect: Rect, palette: Paint) {
         match id {
             HEADER => self.paint_terminal_header(dc, rect, palette),
             DIVIDER => {
@@ -1344,8 +2328,7 @@ impl App {
                     motion::mix(palette.border_rgb, palette.accent, tone),
                 );
             }
-            BODY => self.paint_terminal_body(dc, rect, palette),
-            _ => {}
+            _ => self.paint_terminal_body(body, self.terminal.tab_at_body(body), dc, rect, palette),
         }
     }
 
@@ -1386,33 +2369,46 @@ impl App {
                 Key::item(self.terminal.header, index, Effect::Selected),
                 active,
             );
+            let opened = motion::value(
+                Key::item(self.terminal.header, index, Effect::TabOpen),
+                true,
+            );
+            let slide = ((1.0 - opened) * self.px(6) as f32).round() as i32;
             let base = motion::mix(palette.chrome_rgb, palette.control_rgb, hover);
-            let background = motion::mix(base, palette.editor_rgb, selection);
+            let background = motion::mix(base, palette.editor_rgb, selection * opened);
+            let tint = |color| motion::mix(background, color, opened);
             fill_color(dc, cell, background);
-            if selection > 0.0 {
+            let indicator = selection.max(if self.terminal.pane_tabs.contains(&index) && !active {
+                0.46
+            } else {
+                0.0
+            });
+            if indicator > 0.0 {
                 fill_color(
                     dc,
                     Rect {
                         bottom: self.px(2),
+                        right: cell.left + (cell.width() as f32 * opened).round() as i32,
                         ..cell
                     },
-                    motion::mix(background, palette.accent, selection),
+                    motion::mix(background, palette.accent, indicator * opened),
                 );
             }
             draw_label(
                 dc,
                 Rect {
                     left: x + self.px(8),
+                    top: cell.top + slide,
                     right: cell.right - self.px(23),
                     ..cell
                 },
                 &tab.label,
                 palette.font,
-                if tab.session.is_some() {
+                tint(if tab.session.is_some() {
                     palette.foreground
                 } else {
                     palette.muted
-                },
+                }),
                 false,
             );
             draw_label(
@@ -1423,13 +2419,24 @@ impl App {
                 },
                 "×",
                 palette.font,
-                palette.muted,
+                tint(palette.muted),
                 true,
             );
         }
-        for (index, label) in ["+", "⇄", "−"].iter().enumerate() {
+        chrome::paint_closed_tab(
+            dc,
+            self.terminal.header,
+            Rect {
+                left,
+                right: left + room,
+                ..rect
+            },
+            palette,
+            self.px(4),
+        );
+        for (index, label) in ["+", "◫", "⊟", "⇄", "−"].iter().enumerate() {
             let cell = Rect::from_size(
-                rect.right - (3 - index as i32) * action,
+                rect.right - (HEADER_ACTIONS - index as i32) * action,
                 0,
                 action,
                 rect.height(),
@@ -1450,7 +2457,11 @@ impl App {
                 cell,
                 label,
                 palette.large_font,
-                palette.foreground,
+                if index == 2 && !self.terminal.is_split() {
+                    palette.muted
+                } else {
+                    palette.foreground
+                },
                 true,
             );
         }
@@ -1464,16 +2475,54 @@ impl App {
         );
     }
 
-    fn paint_terminal_body(&self, dc: Handle, rect: Rect, palette: Paint) {
+    fn paint_terminal_body(
+        &self,
+        body: Handle,
+        index: Option<usize>,
+        dc: Handle,
+        rect: Rect,
+        palette: Paint,
+    ) {
         fill(dc, rect, palette.background);
-        let Some(tab) = self.terminal.active() else {
+        if self.terminal.is_split() {
+            fill(
+                dc,
+                Rect {
+                    bottom: rect.top + 1,
+                    ..rect
+                },
+                if body == self.terminal.body() {
+                    palette.accent_brush
+                } else {
+                    palette.border
+                },
+            );
+        }
+        let Some(tab) = index.and_then(|index| self.terminal.tabs.get(index)) else {
             return;
         };
+        let title_height = self.terminal.pane_title_height(rect, self.dpi);
+        if title_height > 0 {
+            draw_label(
+                dc,
+                Rect::from_size(
+                    self.px(10),
+                    rect.top + 1,
+                    (rect.width() - self.px(20)).max(0),
+                    title_height,
+                ),
+                &tab.label,
+                palette.font,
+                if body == self.terminal.body() {
+                    palette.foreground
+                } else {
+                    palette.muted
+                },
+                false,
+            );
+        }
         let cell = self.terminal.cell;
-        let origin = Point {
-            x: self.px(10),
-            y: self.px(6),
-        };
+        let origin = self.terminal_text_origin(rect);
         let (cols, rows) = tab.screen.shape();
         let cols = cols.min(((rect.width() - self.px(26)) / cell.x).max(0) as usize);
         let history = tab.screen.history();
@@ -1482,6 +2531,11 @@ impl App {
             .selection
             .filter(|(a, b)| a != b)
             .map(|(a, b)| (a.min(b), a.max(b)));
+        let hover = self
+            .terminal
+            .body_hover
+            .filter(|(window, _)| *window == body)
+            .and_then(|(_, point)| self.terminal_link_cell(rect, tab, point));
         let mut text = String::with_capacity(cols);
         for row in 0..rows {
             let y = origin.y + row as i32 * cell.y;
@@ -1540,15 +2594,38 @@ impl App {
                 if current.style.underline {
                     fill_color(
                         dc,
-                        Rect {
-                            top: cell_rect.bottom - 2,
-                            bottom: cell_rect.bottom - 1,
-                            ..cell_rect
-                        },
+                        Rect::from_size(cell_rect.left, cell_rect.bottom - 2, cell_rect.width(), 1),
                         fg,
                     );
                 }
                 col = end;
+            }
+        }
+        if let Some(point) = hover {
+            let links = tab.links();
+            for (row, columns) in links
+                .iter()
+                .find(|link| link.has(point))
+                .into_iter()
+                .flat_map(|link| &link.spans)
+            {
+                if !(first..first + rows).contains(row) || columns.start >= cols {
+                    continue;
+                }
+                let y = origin.y + (row - first + 1) as i32 * cell.y;
+                if y <= rect.bottom {
+                    let end = columns.end.min(cols);
+                    fill_color(
+                        dc,
+                        Rect::from_size(
+                            origin.x + columns.start as i32 * cell.x,
+                            y - 2,
+                            (end - columns.start) as i32 * cell.x,
+                            1,
+                        ),
+                        palette.accent,
+                    );
+                }
             }
         }
         if history > 0 {
@@ -1566,7 +2643,7 @@ impl App {
         if tab.screen.cursor
             && tab.session.is_some()
             && tab.scroll == 0
-            && unsafe { GetFocus() } == self.terminal.body
+            && unsafe { GetFocus() } == body
         {
             let (row, col) = tab.screen.position();
             let point = Point {
@@ -1659,4 +2736,46 @@ fn ansi(index: u8, dark: bool) -> u32 {
         }
     };
     rgb(r, g, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_panes_fit_the_panel_without_overlapping() {
+        for area in [
+            Rect::from_size(45, 75, 870, 300),
+            Rect::from_size(45, 75, 300, 870),
+        ] {
+            for count in 1..=12 {
+                let panes = pane_rectangles(area, count, 220, 3);
+                assert_eq!(panes.len(), count);
+                for (index, pane) in panes.iter().enumerate() {
+                    assert!(pane.width() > 0 && pane.height() > 0);
+                    assert!(area.left <= pane.left && pane.right <= area.right);
+                    assert!(area.top <= pane.top && pane.bottom <= area.bottom);
+                    for previous in &panes[..index] {
+                        assert!(
+                            previous.right <= pane.left
+                                || pane.right <= previous.left
+                                || previous.bottom <= pane.top
+                                || pane.bottom <= previous.top
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_terminal_panes_balance_two_rows_in_a_standard_window() {
+        let area = Rect::from_size(0, 0, 870, 300);
+        let panes = pane_rectangles(area, 4, 220, 3);
+        assert_eq!(panes[0].top, panes[1].top);
+        assert_eq!(panes[2].top, panes[3].top);
+        assert_eq!(panes[0].left, panes[2].left);
+        assert_eq!(panes[1].left, panes[3].left);
+        assert!(panes[0].bottom < panes[2].top);
+    }
 }

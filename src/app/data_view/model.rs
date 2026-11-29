@@ -1,18 +1,19 @@
 use std::{
     fmt::{self, Write},
     io,
+    ops::Range,
 };
 
 use serde_json::value::RawValue;
 use yaml_rust2::{
     parser::{Event, Parser, Tag},
-    scanner::TScalarStyle,
+    scanner::{Marker, TScalarStyle},
 };
 
 use crate::text::{Color, Language};
 
 pub(super) const MAX_INPUT: usize = 8 * 1024 * 1024;
-const MAX_OUTPUT: usize = 24 * 1024 * 1024;
+pub(super) const MAX_OUTPUT: usize = 24 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 pub(super) const MAX_NODES: usize = 200_000;
 
@@ -29,6 +30,83 @@ pub(super) struct Entry {
     pub depth: usize,
     pub parent: Option<usize>,
     pub end: usize,
+    pub edit: Option<Edit>,
+}
+
+pub(super) enum Edit {
+    Json(Range<usize>),
+    Yaml(Range<usize>),
+    Xml {
+        range: Range<usize>,
+        value: String,
+        attribute: bool,
+    },
+    Html {
+        node: ego_tree::NodeId,
+        attribute: Option<usize>,
+        value: String,
+    },
+}
+
+impl Edit {
+    pub fn input<'a>(&'a self, source: &'a str) -> &'a str {
+        match self {
+            Self::Json(range) | Self::Yaml(range) => &source[range.clone()],
+            Self::Xml { value, .. } | Self::Html { value, .. } => value,
+        }
+    }
+
+    pub fn apply(&self, source: &str, input: &str) -> io::Result<String> {
+        let (range, replacement) = match self {
+            Self::Json(range) => {
+                let value = serde_json::from_str::<&RawValue>(input).map_err(io::Error::other)?;
+                (range, value.get().to_owned())
+            }
+            Self::Yaml(range) => {
+                let input = input.trim();
+                let docs = read_yaml(input)?;
+                let [doc] = docs.as_slice() else {
+                    return Err(invalid(crate::i18n::text("data.edit.scalar")));
+                };
+                if !matches!(&doc.root.value, Value::Scalar(_, _))
+                    || !doc.root.decoration.is_empty()
+                    || input.contains(['\r', '\n'])
+                    || (quoted_end(input) != Some(input.len())
+                        && (input.contains([',', '[', ']', '{', '}', '#'])
+                            || input.starts_with(['*', '|', '>'])))
+                {
+                    return Err(invalid(crate::i18n::text("data.edit.scalar")));
+                }
+                (range, input.to_owned())
+            }
+            Self::Xml {
+                range, attribute, ..
+            } => {
+                let mut escaped = String::with_capacity(input.len());
+                for ch in input.chars() {
+                    match ch {
+                        '&' => escaped.push_str("&amp;"),
+                        '<' => escaped.push_str("&lt;"),
+                        '>' => escaped.push_str("&gt;"),
+                        '"' if *attribute => escaped.push_str("&quot;"),
+                        '\'' if *attribute => escaped.push_str("&apos;"),
+                        '\n' if *attribute => escaped.push_str("&#10;"),
+                        '\t' if *attribute => escaped.push_str("&#9;"),
+                        _ => escaped.push(ch),
+                    }
+                }
+                (range, escaped)
+            }
+            Self::Html {
+                node, attribute, ..
+            } => {
+                return super::markup::edit_html(source, *node, *attribute, input);
+            }
+        };
+        let mut result = source.to_owned();
+        result.replace_range(range.clone(), &replacement);
+        Ok(result)
+    }
 }
 
 impl Entry {
@@ -45,6 +123,7 @@ struct ParsedDocument<'a> {
 struct Node {
     value: Value,
     decoration: String,
+    edit: Option<Edit>,
 }
 
 enum Value {
@@ -58,6 +137,7 @@ impl Node {
         Self {
             value: Value::Scalar(value.to_owned(), color),
             decoration: String::new(),
+            edit: None,
         }
     }
 
@@ -65,6 +145,7 @@ impl Node {
         Self {
             value,
             decoration: String::new(),
+            edit: None,
         }
     }
 
@@ -89,6 +170,7 @@ pub(super) fn parse(code: &str, language: Language) -> io::Result<Model> {
         let mut reader = Json {
             rest: code,
             count: 0,
+            len: code.len(),
         };
         vec![ParsedDocument {
             root: reader.node(0)?,
@@ -103,14 +185,15 @@ pub(super) fn parse(code: &str, language: Language) -> io::Result<Model> {
         .then_some(output.0);
     let mut entries = Vec::new();
     let mut roots = Vec::new();
-    for (index, doc) in docs.iter().enumerate() {
+    let documents = docs.len();
+    for (index, doc) in docs.into_iter().enumerate() {
         roots.push(entries.len());
-        let key = if docs.len() > 1 {
+        let key = if documents > 1 {
             crate::i18n::message("ui.document", &[(index + 1).to_string()])
         } else {
             String::new()
         };
-        flatten(&mut entries, &doc.root, key, 0, None);
+        flatten(&mut entries, doc.root, key, 0, None);
     }
     Ok(Model {
         pretty,
@@ -144,6 +227,7 @@ fn scalar_color(text: &str) -> Color {
 struct Json<'a> {
     rest: &'a str,
     count: usize,
+    len: usize,
 }
 
 impl<'a> Json<'a> {
@@ -174,7 +258,8 @@ impl<'a> Json<'a> {
 
     fn node(&mut self, depth: usize) -> io::Result<Node> {
         check_budget(&mut self.count, depth)?;
-        if self.take('{') {
+        let start = self.len - self.rest.trim_start().len();
+        let mut node = if self.take('{') {
             let mut entries = Vec::new();
             if !self.take('}') {
                 loop {
@@ -191,7 +276,7 @@ impl<'a> Json<'a> {
                     }
                 }
             }
-            Ok(Node::container(Value::Map(entries)))
+            Node::container(Value::Map(entries))
         } else if self.take('[') {
             let mut entries = Vec::new();
             if !self.take(']') {
@@ -205,7 +290,7 @@ impl<'a> Json<'a> {
                     }
                 }
             }
-            Ok(Node::container(Value::Seq(entries)))
+            Node::container(Value::Seq(entries))
         } else {
             let text = self.rest.trim_start();
             let token = if text.starts_with('"') {
@@ -220,12 +305,19 @@ impl<'a> Json<'a> {
             if token.is_empty() {
                 return Err(invalid(crate::i18n::text("data.json.expected_value")));
             }
-            Ok(Node::plain(token, scalar_color(token)))
-        }
+            Node::plain(token, scalar_color(token))
+        };
+        node.edit = Some(Edit::Json(start..self.len - self.rest.len()));
+        Ok(node)
     }
 }
 
 fn read_yaml(code: &str) -> io::Result<Vec<ParsedDocument<'_>>> {
+    let offsets = (!code.is_ascii()).then(|| {
+        code.char_indices()
+            .map(|(byte, _)| byte)
+            .collect::<Vec<_>>()
+    });
     let mut reader = Parser::new_from_str(code);
     let mut count = 0;
     yaml_event(&mut reader, Event::StreamStart)?;
@@ -248,7 +340,7 @@ fn read_yaml(code: &str) -> io::Result<Vec<ParsedDocument<'_>>> {
                     }
                 }
                 let event = next_yaml(&mut reader)?;
-                let root = yaml_node(&mut reader, event, 0, &mut count)?;
+                let root = yaml_node(&mut reader, event, 0, &mut count, code, offsets.as_deref())?;
                 docs.push(ParsedDocument { root, version });
                 yaml_event(&mut reader, Event::DocumentEnd)?;
             }
@@ -257,15 +349,12 @@ fn read_yaml(code: &str) -> io::Result<Vec<ParsedDocument<'_>>> {
     }
 }
 
-fn next_yaml<T: Iterator<Item = char>>(parser: &mut Parser<T>) -> io::Result<Event> {
-    parser
-        .next_token()
-        .map(|(event, _)| event)
-        .map_err(io::Error::other)
+fn next_yaml<T: Iterator<Item = char>>(parser: &mut Parser<T>) -> io::Result<(Event, Marker)> {
+    parser.next_token().map_err(io::Error::other)
 }
 
 fn yaml_event<T: Iterator<Item = char>>(parser: &mut Parser<T>, expected: Event) -> io::Result<()> {
-    if next_yaml(parser)? == expected {
+    if next_yaml(parser)?.0 == expected {
         Ok(())
     } else {
         Err(invalid(crate::i18n::text("data.yaml.unexpected_event")))
@@ -293,14 +382,32 @@ fn decorated(anchor: usize, tag: Option<Tag>) -> String {
 
 fn yaml_node<T: Iterator<Item = char>>(
     parser: &mut Parser<T>,
-    event: Event,
+    (event, marker): (Event, Marker),
     depth: usize,
     count: &mut usize,
+    code: &str,
+    offsets: Option<&[usize]>,
 ) -> io::Result<Node> {
     check_budget(count, depth)?;
+    let mut edit = None;
     let (value, anchor, tag) = match event {
         Event::Alias(anchor) => return Ok(Node::plain(&format!("*a{anchor}"), Color::Property)),
         Event::Scalar(text, style, anchor, tag) => {
+            let start = offsets.map_or(Some(marker.index()), |bytes| {
+                bytes.get(marker.index()).copied()
+            });
+            if let Some(start) = start
+                && let Some(rest) = code.get(start..)
+            {
+                let len = match style {
+                    TScalarStyle::Plain if !text.is_empty() && rest.starts_with(&text) => {
+                        Some(text.len())
+                    }
+                    TScalarStyle::SingleQuoted | TScalarStyle::DoubleQuoted => quoted_end(rest),
+                    _ => None,
+                };
+                edit = len.map(|len| Edit::Yaml(start..start + len));
+            }
             let plain = style == TScalarStyle::Plain;
             let value = if !plain {
                 serde_json::to_string(&text).map_err(io::Error::other)?
@@ -320,10 +427,10 @@ fn yaml_node<T: Iterator<Item = char>>(
             let mut nodes = Vec::new();
             loop {
                 let event = next_yaml(parser)?;
-                if event == Event::SequenceEnd {
+                if event.0 == Event::SequenceEnd {
                     break;
                 }
-                nodes.push(yaml_node(parser, event, depth + 1, count)?);
+                nodes.push(yaml_node(parser, event, depth + 1, count, code, offsets)?);
             }
             (Value::Seq(nodes), anchor, tag)
         }
@@ -331,12 +438,12 @@ fn yaml_node<T: Iterator<Item = char>>(
             let mut nodes = Vec::new();
             loop {
                 let event = next_yaml(parser)?;
-                if event == Event::MappingEnd {
+                if event.0 == Event::MappingEnd {
                     break;
                 }
-                let key = yaml_node(parser, event, depth + 1, count)?;
+                let key = yaml_node(parser, event, depth + 1, count, code, offsets)?;
                 let event = next_yaml(parser)?;
-                let value = yaml_node(parser, event, depth + 1, count)?;
+                let value = yaml_node(parser, event, depth + 1, count, code, offsets)?;
                 nodes.push((key, value));
             }
             (Value::Map(nodes), anchor, tag)
@@ -346,7 +453,27 @@ fn yaml_node<T: Iterator<Item = char>>(
     Ok(Node {
         value,
         decoration: decorated(anchor, tag),
+        edit,
     })
+}
+
+fn quoted_end(text: &str) -> Option<usize> {
+    let mut bytes = text.bytes().enumerate().peekable();
+    let (_, quote @ (b'\'' | b'"')) = bytes.next()? else {
+        return None;
+    };
+    while let Some((index, byte)) = bytes.next() {
+        if quote == b'"' && byte == b'\\' {
+            bytes.next();
+        } else if byte == quote {
+            if quote == b'\'' && bytes.peek().is_some_and(|(_, next)| *next == quote) {
+                bytes.next();
+            } else {
+                return Some(index + 1);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -538,13 +665,7 @@ fn key_label(key: &Node) -> String {
     }
 }
 
-fn flatten(
-    entries: &mut Vec<Entry>,
-    node: &Node,
-    key: String,
-    depth: usize,
-    parent: Option<usize>,
-) {
+fn flatten(entries: &mut Vec<Entry>, node: Node, key: String, depth: usize, parent: Option<usize>) {
     let id = entries.len();
     let (value, color) = match &node.value {
         Value::Scalar(value, color) => (preview(value, 512), *color),
@@ -558,16 +679,17 @@ fn flatten(
         depth,
         parent,
         end: 0,
+        edit: node.edit,
     });
-    match &node.value {
+    match node.value {
         Value::Seq(children) => {
-            for (index, value) in children.iter().enumerate() {
+            for (index, value) in children.into_iter().enumerate() {
                 flatten(entries, value, index.to_string(), depth + 1, Some(id));
             }
         }
         Value::Map(children) => {
             for (key, value) in children {
-                flatten(entries, value, key_label(key), depth + 1, Some(id));
+                flatten(entries, value, key_label(&key), depth + 1, Some(id));
             }
         }
         Value::Scalar(..) => {}
@@ -578,6 +700,30 @@ fn flatten(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_edits_patch_the_selected_json_and_yaml_values() {
+        let json = "{ \"같음\": 1e2, \"같음\": [false, null] }";
+        let data = parse(json, Language::Json).unwrap();
+        let edit = data.entries[2].edit.as_ref().unwrap();
+        assert_eq!(edit.input(json), "[false, null]");
+        assert!(edit.apply(json, "]").is_err());
+        assert_eq!(
+            edit.apply(json, r#"{"nest": 3}"#).unwrap(),
+            "{ \"같음\": 1e2, \"같음\": {\"nest\": 3} }",
+        );
+        let yaml = "# 설명\r\n이름: 'it''s' # keep me\r\nage: &ref 21\r\ncopy: *ref\r\n";
+        let data = parse(yaml, Language::Yaml).unwrap();
+        let name = data.entries[1].edit.as_ref().unwrap();
+        assert_eq!(name.input(yaml), "'it''s'");
+        assert!(name.apply(yaml, "word, another").is_err());
+        assert_eq!(
+            name.apply(yaml, "\"값\"").unwrap(),
+            yaml.replace("'it''s'", "\"값\"")
+        );
+        let age = data.entries[2].edit.as_ref().unwrap();
+        assert_eq!(age.apply(yaml, "42").unwrap(), yaml.replace("21", "42"));
+    }
 
     #[test]
     fn json_pretty_preserves_order_duplicates_and_number_spelling() {
