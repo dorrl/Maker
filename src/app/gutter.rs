@@ -122,7 +122,7 @@ impl App {
                     if active {
                         paint.foreground
                     } else {
-                        paint.muted
+                        paint.line_number
                     },
                 );
             },

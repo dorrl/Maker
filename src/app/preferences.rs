@@ -349,24 +349,15 @@ extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize)
                     paint.control_rgb
                 };
                 if button {
-                    fill(item.dc, item.rect, paint.background);
-                    fill_rounded(item.dc, item.rect, (4 * paint.dpi / 96).max(1), base);
-                } else {
-                    fill_color(item.dc, item.rect, base);
+                    ui::dialog_button(item, paint, id == APPLY, paint.background);
+                    return 1;
                 }
-                let rect = if button {
-                    item.rect
-                } else {
-                    Rect {
-                        left: item.rect.left + 7,
-                        ..item.rect
-                    }
+                fill_color(item.dc, item.rect, base);
+                let rect = Rect {
+                    left: item.rect.left + 7 * paint.dpi / 96,
+                    ..item.rect
                 };
-                let value = if button {
-                    caption(item.window)
-                } else {
-                    combo_label(item.window, item.item as usize)
-                };
+                let value = combo_label(item.window, item.item as usize);
                 draw_label(
                     item.dc,
                     rect,
@@ -377,7 +368,7 @@ extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize)
                     } else {
                         paint.foreground
                     },
-                    button,
+                    false,
                 );
             }
             return 1;
@@ -533,7 +524,11 @@ impl App {
 
     fn build_preferences(&self, window: Handle) -> io::Result<()> {
         let add = |id, class: &str, style, rect: Rect| {
-            let control = child(window, id as usize, class, "", style | WS_TABSTOP)?;
+            let control = if class == "EDIT" {
+                ui::input(window, id as usize, "", style | WS_TABSTOP)?
+            } else {
+                child(window, id as usize, class, "", style | WS_TABSTOP)?
+            };
             place(
                 control,
                 self.px(rect.left),
@@ -553,7 +548,6 @@ impl App {
                     Rect::from_size(284, y + 2, 238, 23),
                 )?;
                 send(control, 0x00c5, 2, 0);
-                send(control, 0x00d3, 3, 6 | (6 << 16));
             } else {
                 let editable = id == FONT_ROW;
                 const WS_CLIPCHILDREN: u32 = 0x02000000;
@@ -582,7 +576,7 @@ impl App {
                 }
                 if editable {
                     send(control, 0x0141, 31, 0); // CB_LIMITTEXT
-                    send(info.edit, 0x00d3, 3, 5 | (5 << 16));
+                    ui::center_input(info.edit, false);
                 }
             }
         }

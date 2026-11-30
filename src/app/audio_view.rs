@@ -1,0 +1,1472 @@
+use super::*;
+use icons::Icon;
+use std::{
+    collections::VecDeque,
+    io::{Seek, SeekFrom},
+    ops::Range,
+    sync::{LazyLock, Mutex},
+};
+
+mod device;
+mod drag;
+mod effects;
+mod media;
+mod wave;
+mod waveform;
+
+pub(super) use drag::DropLocation;
+use waveform::{surface_proc, waveform_rect};
+
+use media::FileFormat;
+use wave::{Precision, SampleSlice, Samples};
+pub(super) use wave::{Wave, is_draft, read_draft};
+pub(super) const NEW_AUDIO: usize = 710;
+pub(super) const SURFACE: usize = 711;
+pub(super) const FIRST_BUTTON: usize = 712;
+const PLAY: usize = FIRST_BUTTON;
+const RECORD: usize = 713;
+const CUT: usize = 714;
+const COPY: usize = 715;
+const PASTE: usize = 716;
+const INSERT: usize = 717;
+const UNDO: usize = 718;
+const REDO: usize = 719;
+const APPLY: usize = 720;
+pub(super) const LAST_BUTTON: usize = APPLY;
+pub(super) const PITCH: usize = 721;
+pub(super) const SPEED: usize = 722;
+pub(super) const PITCH_LABEL: usize = 723;
+pub(super) const SPEED_LABEL: usize = 724;
+pub(super) const TIMER: usize = 14;
+pub(super) const OUTPUT_TIMER: usize = 15;
+pub(super) const READY: u32 = 0x8053;
+const OUTPUT_IDLE_MS: u32 = 15_000;
+const PEAK_BLOCK: usize = 128;
+const HISTORY_SAMPLES: usize = 64 * 1024 * 1024 / size_of::<f64>();
+
+const BUTTONS: [(&str, Icon); 9] = [
+    ("audio.play", Icon::Play),
+    ("audio.record", Icon::Record),
+    ("audio.cut", Icon::Cut),
+    ("audio.copy", Icon::Copy),
+    ("audio.paste", Icon::Paste),
+    ("audio.insert", Icon::AudioInsert),
+    ("audio.undo", Icon::Undo),
+    ("audio.redo", Icon::Redo),
+    ("audio.apply", Icon::Done),
+];
+const APPLY_INDEX: usize = APPLY - FIRST_BUTTON;
+
+const PARAMETERS: [(usize, usize, &str, &str, i32); 2] = [
+    (PITCH_LABEL, PITCH, "audio.pitch", "0", 142),
+    (SPEED_LABEL, SPEED, "audio.speed", "1.0", 92),
+];
+
+#[derive(Clone)]
+pub(super) struct Clip {
+    format: wave::Format,
+    samples: Arc<Vec<f64>>,
+}
+
+static CLIPBOARD: Mutex<Option<Clip>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cursor {
+    pub anchor: usize,
+    pub frame: usize,
+}
+
+impl Cursor {
+    fn range(self) -> Range<usize> {
+        self.anchor.min(self.frame)..self.anchor.max(self.frame)
+    }
+
+    fn clamp(self, frames: usize) -> Self {
+        Self {
+            anchor: self.anchor.min(frames),
+            frame: self.frame.min(frames),
+        }
+    }
+}
+
+struct Edit {
+    start: usize,
+    removed: Arc<Vec<f64>>,
+    inserted: usize,
+    revision: u64,
+    selection: Cursor,
+    format: wave::Format,
+}
+
+#[derive(Default)]
+struct History {
+    edits: VecDeque<Edit>,
+    samples: usize,
+}
+
+impl History {
+    fn push(&mut self, edit: Edit) {
+        self.samples += edit.removed.capacity();
+        self.edits.push_back(edit);
+        while self.edits.len() > 1 && (self.samples > HISTORY_SAMPLES || self.edits.len() > 32) {
+            self.samples -= self.edits.pop_front().unwrap().removed.capacity();
+        }
+    }
+
+    fn pop(&mut self) -> Option<Edit> {
+        let edit = self.edits.pop_back()?;
+        self.samples -= edit.removed.capacity();
+        Some(edit)
+    }
+
+    fn available(&self) -> bool {
+        !self.edits.is_empty()
+    }
+}
+
+struct Recording {
+    capture: device::Capture,
+    at: usize,
+}
+
+struct CachedAudio {
+    file: fs::File,
+    samples: usize,
+    precision: Precision,
+    undo: Vec<usize>,
+    redo: Vec<usize>,
+}
+
+pub(super) struct View {
+    pub surface: Handle,
+    pub wave: Wave,
+    pub cursor: Cursor,
+    buttons: [Handle; BUTTONS.len()],
+    settings: [(Handle, Handle); 2],
+    tips: Tooltips,
+    peaks: Vec<[(f32, f32); 2]>,
+    first: usize,
+    zoom: f64,
+    gesture: Option<drag::Gesture>,
+    playback: Option<device::Playback>,
+    recording: Option<Recording>,
+    effect: Option<(Range<usize>, mpsc::Receiver<io::Result<Vec<f64>>>)>,
+    revision: u64,
+    next_revision: u64,
+    saved: u64,
+    undo: History,
+    redo: History,
+    cache: Option<CachedAudio>,
+}
+
+pub(super) fn supported(path: &Path) -> bool {
+    FileFormat::of(path).is_some()
+}
+
+pub(super) fn open(path: &Path) -> io::Result<Wave> {
+    FileFormat::of(path)
+        .ok_or_else(|| io::Error::other(i18n::text("audio.invalid")))?
+        .decode(path)
+}
+
+pub(super) fn blank_file(path: &Path) -> io::Result<Vec<u8>> {
+    if FileFormat::of(path) == Some(FileFormat::Wav) {
+        wave::blank_file()
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+impl View {
+    fn new(parent: Handle, wave: Wave, dirty: bool, cursor: Cursor) -> io::Result<Self> {
+        const CLASS: &str = "MakerAudioWaveform";
+        static REGISTERED: LazyLock<io::Result<()>> =
+            LazyLock::new(|| register_class(CLASS, surface_proc));
+        REGISTERED
+            .as_ref()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let mut view = Self {
+            surface: child(
+                parent,
+                SURFACE,
+                CLASS,
+                i18n::text("audio.waveform"),
+                WS_TABSTOP,
+            )?,
+            cursor: cursor.clamp(wave.frames()),
+            wave,
+            buttons: [0; BUTTONS.len()],
+            settings: [(0, 0); 2],
+            tips: Tooltips::new(parent),
+            peaks: Vec::new(),
+            first: 0,
+            zoom: 1.0,
+            gesture: None,
+            playback: None,
+            recording: None,
+            effect: None,
+            revision: u64::from(dirty),
+            next_revision: u64::from(dirty),
+            saved: 0,
+            undo: History::default(),
+            redo: History::default(),
+            cache: None,
+        };
+        for (index, (slot, (key, _))) in view.buttons.iter_mut().zip(BUTTONS).enumerate() {
+            *slot = child(
+                parent,
+                FIRST_BUTTON + index,
+                "BUTTON",
+                i18n::text(key),
+                BS_OWNERDRAW | WS_TABSTOP | 0x4000,
+            )?;
+            chrome::watch_control(*slot, true);
+        }
+        for ((label, edit), (label_id, id, key, value, _)) in
+            view.settings.iter_mut().zip(PARAMETERS)
+        {
+            *label = child(
+                parent,
+                label_id,
+                "STATIC",
+                i18n::text(key),
+                SS_OWNERDRAW | SS_NOTIFY,
+            )?;
+            *edit = ui::input(
+                parent,
+                id,
+                value,
+                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | 1, // ES_CENTER
+            )?;
+            send(*edit, 0x00c5, 12, 0); // EM_SETLIMITTEXT for a standard edit control.
+        }
+        view.rebuild_peaks();
+        Ok(view)
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.revision != self.saved
+    }
+
+    pub fn busy(&self) -> bool {
+        self.effect.is_some() || self.recording.is_some()
+    }
+
+    pub(super) fn suspend(&mut self) -> io::Result<()> {
+        let bytes = self.wave.samples.byte_capacity()
+            + (self.undo.samples + self.redo.samples) * size_of::<f64>();
+        if self.cache.is_some()
+            || self.busy()
+            || self.playback.is_some()
+            || bytes < tab_cache::MIN_BYTES
+        {
+            return Ok(());
+        }
+        let mut file = tab_cache::file()?;
+        self.wave.samples.write_cache(&mut file)?;
+        let mut store_history = |history: &History| -> io::Result<Vec<usize>> {
+            history
+                .edits
+                .iter()
+                .map(|edit| {
+                    wave::write_double_samples(&mut file, &edit.removed)?;
+                    Ok(edit.removed.len())
+                })
+                .collect()
+        };
+        let undo = store_history(&self.undo)?;
+        let redo = store_history(&self.redo)?;
+        self.cache = Some(CachedAudio {
+            file,
+            samples: self.wave.samples.len(),
+            precision: self.wave.samples.precision(),
+            undo,
+            redo,
+        });
+        self.wave.samples = Samples::Single(Vec::new());
+        for history in [&mut self.undo, &mut self.redo] {
+            for edit in &mut history.edits {
+                edit.removed = Arc::new(Vec::new());
+            }
+            history.samples = 0;
+        }
+        // The compact waveform peaks remain available without retaining PCM or history.
+        Ok(())
+    }
+
+    pub(super) fn wake(&mut self) -> io::Result<()> {
+        let Some(cache) = &self.cache else {
+            return Ok(());
+        };
+        let mut file = &cache.file;
+        file.seek(SeekFrom::Start(0))?;
+        let samples = Samples::read_cache(file, cache.samples, cache.precision)?;
+        let load = |lengths: &[usize]| -> io::Result<Vec<Vec<f64>>> {
+            lengths
+                .iter()
+                .map(|&len| wave::read_double_samples(file, len))
+                .collect()
+        };
+        let undo = load(&cache.undo)?;
+        let redo = load(&cache.redo)?;
+        for (history, samples) in [(&mut self.undo, undo), (&mut self.redo, redo)] {
+            for (edit, samples) in history.edits.iter_mut().zip(samples) {
+                history.samples += samples.capacity();
+                edit.removed = Arc::new(samples);
+            }
+        }
+        self.wave.samples = samples;
+        self.cache = None;
+        Ok(())
+    }
+
+    pub(super) fn session_draft(&self) -> io::Result<String> {
+        if let Some(cache) = &self.cache {
+            let mut file = &cache.file;
+            file.seek(SeekFrom::Start(0))?;
+            Wave {
+                format: self.wave.format,
+                samples: Samples::read_cache(file, cache.samples, cache.precision)?,
+            }
+            .draft()
+        } else {
+            self.wave.draft()
+        }
+    }
+
+    pub fn keyboard_controls(&self) -> impl Iterator<Item = Handle> + '_ {
+        self.buttons[..APPLY_INDEX]
+            .iter()
+            .copied()
+            .chain(self.settings.iter().map(|&(_, edit)| edit))
+            .chain([self.buttons[APPLY_INDEX], self.surface])
+    }
+
+    fn contains(&self, window: Handle) -> bool {
+        self.keyboard_controls().any(|child| child == window)
+    }
+
+    fn layout(&mut self, area: Option<Rect>, palette: Paint) {
+        let Some(area) = area.filter(|area| area.width() > 0 && area.height() > 0) else {
+            for window in self
+                .keyboard_controls()
+                .chain(self.settings.iter().map(|&(label, _)| label))
+            {
+                show(window, false);
+            }
+            self.playback = None;
+            return;
+        };
+        let px = |unit| unit * palette.dpi / 96;
+        let padding = px(8).min(area.width() / 10);
+        let left = area.left + padding;
+        let right = area.right - padding;
+        let mut x = left;
+        let mut y = area.top + padding;
+        let height = px(30);
+        let mut slot = |width: i32, group_width: i32, group_gap: bool| {
+            let width = width.min(right - left).max(1);
+            let needed = group_width.min(right - left).max(width);
+            if x + needed > right && x > left {
+                x = left;
+                y += height + px(4);
+            }
+            let slot = Rect::from_size(x, y, width, height);
+            x += width + px(if group_gap { 11 } else { 4 });
+            slot
+        };
+        let place_control = |window, rect: Rect| {
+            set_font(window, palette.font);
+            place(window, rect.left, rect.top, rect.width(), rect.height());
+            show(
+                window,
+                rect.width() > 0 && rect.bottom + px(34) <= area.bottom,
+            );
+        };
+        for (index, &button) in self.buttons[..APPLY_INDEX].iter().enumerate() {
+            let id = FIRST_BUTTON + index;
+            let group_width = match id {
+                PLAY | UNDO => height * 2 + px(4),
+                CUT => height * 3 + px(8),
+                _ => height,
+            };
+            place_control(
+                button,
+                slot(
+                    height,
+                    group_width,
+                    matches!(id, RECORD | PASTE | INSERT | REDO),
+                ),
+            );
+        }
+        let effects_width = px(PARAMETERS[0].4) + px(PARAMETERS[1].4) + height + 2 * px(4);
+        for (index, (&(label, edit), (_, _, _, _, width))) in
+            self.settings.iter().zip(PARAMETERS).enumerate()
+        {
+            let group_width = if index == 0 {
+                effects_width
+            } else {
+                px(width) + px(4) + height
+            };
+            let rect = slot(px(width), group_width, false);
+            let edit_width = px(49).min(rect.width() / 2);
+            place_control(
+                label,
+                Rect {
+                    right: rect.right - edit_width,
+                    ..rect
+                },
+            );
+            place_control(
+                edit,
+                Rect {
+                    left: rect.right - edit_width,
+                    ..rect
+                },
+            );
+        }
+        place_control(self.buttons[APPLY_INDEX], slot(height, height, false));
+        let top = (y + height + padding).min((area.bottom - px(30)).max(area.top));
+        place(
+            self.surface,
+            area.left,
+            top,
+            area.width(),
+            area.bottom - top,
+        );
+        show(self.surface, true);
+        self.tips.colors(palette.menu_rgb, palette.foreground);
+        self.refresh();
+    }
+
+    fn refresh(&self) {
+        let locked = self.busy();
+        let has_selection = !self.cursor.range().is_empty();
+        let has_play_range = has_selection || self.cursor.frame < self.wave.frames();
+        for (window, enabled) in self.buttons.into_iter().zip([
+            !locked && (has_play_range || self.playback.is_some()),
+            self.recording.is_some()
+                || !locked && self.wave.samples.len() < self.wave.max_samples(),
+            !locked && has_selection,
+            !locked && has_selection,
+            !locked,
+            !locked,
+            !locked && self.undo.available(),
+            !locked && self.redo.available(),
+            !locked && has_selection,
+        ]) {
+            if (unsafe { IsWindowEnabled(window) } != 0) != enabled {
+                enable_control(window, enabled);
+            }
+        }
+        for (index, (&window, (key, _))) in self.buttons.iter().zip(BUTTONS).enumerate() {
+            let key = match FIRST_BUTTON + index {
+                PLAY if self.playback.is_some() => "audio.stop",
+                RECORD if self.recording.is_some() => "audio.finish.recording",
+                _ => key,
+            };
+            let label = i18n::text(key);
+            if caption(window) != label {
+                title(window, label);
+                repaint(window);
+            }
+            self.tips.control(window, label);
+        }
+        for (&(label, edit), (_, _, key, _, _)) in self.settings.iter().zip(PARAMETERS) {
+            let text = i18n::text(key);
+            if caption(label) != text {
+                title(label, text);
+                repaint(label);
+            }
+            self.tips.control(label, text);
+            self.tips.control(edit, text);
+        }
+        repaint(self.surface);
+    }
+
+    fn rebuild_peaks(&mut self) {
+        let channels = self.wave.channels();
+        fn peaks(samples: &[impl effects::Sample], channels: usize) -> Vec<[(f32, f32); 2]> {
+            samples
+                .chunks(PEAK_BLOCK * channels)
+                .map(|samples| {
+                    let mut peaks = [(0.0_f32, 0.0_f32); 2];
+                    for frame in samples.chunks_exact(channels) {
+                        for (channel, &sample) in frame.iter().enumerate() {
+                            let sample = sample.amplitude() as f32;
+                            peaks[channel].0 = peaks[channel].0.min(sample);
+                            peaks[channel].1 = peaks[channel].1.max(sample);
+                        }
+                    }
+                    peaks
+                })
+                .collect()
+        }
+        self.peaks = match self.wave.samples.slice(0..self.wave.samples.len()) {
+            SampleSlice::Single(samples) => peaks(samples, channels),
+            SampleSlice::Double(samples) => peaks(samples, channels),
+        };
+    }
+
+    fn replace(&mut self, region: Range<usize>, samples: Vec<f64>) {
+        self.replace_with_format(region, samples, self.wave.format);
+    }
+
+    fn replace_with_format(
+        &mut self,
+        region: Range<usize>,
+        samples: Vec<f64>,
+        format: wave::Format,
+    ) {
+        if region.is_empty() && samples.is_empty() {
+            return;
+        }
+        self.next_revision += 1;
+        let end = region.start + samples.len() / format.channels;
+        let cursor = Cursor {
+            anchor: region.start,
+            frame: end,
+        };
+        let edit = self.swap(region, samples, self.next_revision, cursor, format);
+        self.undo.push(edit);
+        self.redo = History::default();
+        self.after_edit();
+    }
+
+    fn swap(
+        &mut self,
+        region: Range<usize>,
+        samples: Vec<f64>,
+        revision: u64,
+        selection: Cursor,
+        format: wave::Format,
+    ) -> Edit {
+        let channels = self.wave.channels();
+        let inserted = samples.len() / format.channels;
+        let track = &mut self.wave.samples;
+        let removed = if region.start == 0 && region.end * channels == track.len() {
+            std::mem::replace(track, samples.into()).into_double()
+        } else {
+            let track = track.edit();
+            let removed = track
+                .splice(region.start * channels..region.end * channels, samples)
+                .collect();
+            if track.len() <= track.capacity() / 2 && track.capacity() - track.len() >= 1024 * 1024
+            {
+                track.shrink_to_fit();
+            }
+            removed
+        };
+        Edit {
+            start: region.start,
+            removed: Arc::new(removed),
+            inserted,
+            revision: std::mem::replace(&mut self.revision, revision),
+            selection: std::mem::replace(&mut self.cursor, selection),
+            format: std::mem::replace(&mut self.wave.format, format),
+        }
+    }
+
+    fn history(&mut self, redo: bool) {
+        let old = if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop()
+        };
+        if let Some(edit) = old {
+            let inverse = self.swap(
+                edit.start..edit.start + edit.inserted,
+                Arc::unwrap_or_clone(edit.removed),
+                edit.revision,
+                edit.selection,
+                edit.format,
+            );
+            if redo {
+                self.undo.push(inverse);
+            } else {
+                self.redo.push(inverse);
+            }
+            self.after_edit();
+        }
+    }
+
+    fn after_edit(&mut self) {
+        self.rebuild_peaks();
+        self.reveal_cursor();
+    }
+
+    fn status(&self) -> String {
+        let channels = i18n::text(if self.wave.channels() == 1 {
+            "audio.mono"
+        } else {
+            "audio.stereo"
+        });
+        format!(
+            "{channels} · {} Hz · {}",
+            self.wave.rate(),
+            timestamp(self.wave.frames(), self.wave.rate())
+        )
+    }
+
+    fn visible_frames(&self) -> usize {
+        let frames = self.wave.frames().max(1);
+        ((frames as f64 / self.zoom).ceil() as usize).clamp(frames.min(16), frames)
+    }
+
+    fn set_first(&mut self, first: usize) {
+        self.first = first.min(self.wave.frames().saturating_sub(self.visible_frames()));
+    }
+
+    fn reveal_cursor(&mut self) {
+        let visible = self.visible_frames();
+        let first = self
+            .first
+            .clamp(self.cursor.frame.saturating_sub(visible), self.cursor.frame);
+        self.set_first(first);
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        for window in self
+            .keyboard_controls()
+            .chain(self.settings.iter().map(|&(label, _)| label))
+            .filter(|&window| window != 0)
+        {
+            unsafe { DestroyWindow(window) };
+        }
+    }
+}
+
+fn timestamp(frame: usize, rate: u32) -> String {
+    let ms = (frame as u64 * 1000 + u64::from(rate) / 2) / u64::from(rate);
+    format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+}
+
+pub(super) fn paint_control(item: &DrawItem, palette: Paint) {
+    let id = item.id as usize;
+    let px = |unit: i32| (unit * palette.dpi / 96).max(1);
+    fill(item.dc, item.rect, palette.background);
+    if matches!(id, PITCH_LABEL | SPEED_LABEL) {
+        let (icon, unit) = if id == PITCH_LABEL {
+            (Icon::Pitch, i18n::text("audio.pitch.unit"))
+        } else {
+            (Icon::Speed, "×")
+        };
+        let glyph = Rect {
+            right: (item.rect.left + px(25)).min(item.rect.right),
+            ..item.rect
+        };
+        paint_icon(item.dc, glyph, icon, px(20), palette.foreground);
+        if glyph.right < item.rect.right {
+            draw_label(
+                item.dc,
+                Rect {
+                    left: glyph.right,
+                    ..item.rect
+                },
+                unit,
+                palette.font,
+                palette.muted,
+                false,
+            );
+        }
+        return;
+    }
+    let (icon, active) = match id {
+        PLAY if caption(item.window) == i18n::text("audio.stop") => (Icon::Stop, true),
+        RECORD if caption(item.window) == i18n::text("audio.finish.recording") => {
+            (Icon::Stop, true)
+        }
+        _ => (BUTTONS[id - FIRST_BUTTON].1, false),
+    };
+    let tint = chrome::button_tint(item, palette, palette.control_rgb, active);
+    fill_rounded(item.dc, item.rect, px(4), tint);
+    let color = if unsafe { IsWindowEnabled(item.window) } == 0 {
+        palette.muted
+    } else if id == RECORD {
+        palette.highlight(Color::DiffRemoved)
+    } else if active || id == APPLY {
+        palette.accent
+    } else {
+        palette.foreground
+    };
+    paint_icon(item.dc, item.rect, icon, px(20), color);
+}
+
+fn paint_icon(dc: Handle, area: Rect, icon: Icon, size: i32, color: u32) {
+    let side = size.min(area.width()).min(area.height());
+    icons::paint(
+        dc,
+        Rect::from_size(
+            area.left + (area.width() - side) / 2,
+            area.top + (area.height() - side) / 2,
+            side,
+            side,
+        ),
+        icon,
+        color,
+    );
+}
+
+impl View {
+    fn clip(&self, range: Range<usize>) -> Clip {
+        let channels = self.wave.channels();
+        Clip {
+            format: self.wave.format,
+            samples: Arc::new(
+                self.wave
+                    .samples
+                    .copy_range(range.start * channels..range.end * channels),
+            ),
+        }
+    }
+
+    fn copy(&self, range: Range<usize>) {
+        let clip = self.clip(range);
+        if let Ok(mut clipboard) = CLIPBOARD.lock() {
+            *clipboard = Some(clip);
+        }
+    }
+
+    fn cut(&mut self, range: Range<usize>) {
+        self.replace(range, Vec::new());
+        if let Some(edit) = self.undo.edits.back()
+            && let Ok(mut clipboard) = CLIPBOARD.lock()
+        {
+            *clipboard = Some(Clip {
+                format: edit.format,
+                samples: Arc::clone(&edit.removed),
+            });
+        }
+    }
+
+    fn paste(&mut self, range: Range<usize>) -> io::Result<()> {
+        let Some(clip) = CLIPBOARD
+            .lock()
+            .ok()
+            .and_then(|clipboard| clipboard.clone())
+        else {
+            return Err(io::Error::other(i18n::text("audio.clipboard.empty")));
+        };
+        let step = f64::from(clip.format.rate) / f64::from(self.wave.rate());
+        let frames = effects::converted_frames(clip.samples.len() / clip.format.channels, step);
+        let channels = self.wave.channels();
+        if (self.wave.frames() - range.len() + frames) * channels > self.wave.max_samples() {
+            return Err(wave::too_long());
+        }
+        let inserted = if step == 1.0 && clip.format.channels == channels {
+            Arc::unwrap_or_clone(clip.samples)
+        } else {
+            effects::convert(&clip.samples, clip.format.channels, channels, step, frames)
+        };
+        self.replace(range, inserted);
+        Ok(())
+    }
+
+    fn apply(&mut self, parent: Handle, range: Range<usize>) -> io::Result<()> {
+        let parameter = |index: usize, bounds: std::ops::RangeInclusive<f64>| {
+            caption(self.settings[index].1)
+                .trim()
+                .replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|value| bounds.contains(value))
+        };
+        let semitones = parameter(0, -12.0..=12.0)
+            .ok_or_else(|| io::Error::other(i18n::text("audio.pitch.invalid")))?;
+        let speed = parameter(1, 0.5..=2.0)
+            .ok_or_else(|| io::Error::other(i18n::text("audio.speed.invalid")))?;
+        if semitones == 0.0 && speed == 1.0 {
+            return Ok(());
+        }
+        let channels = self.wave.channels();
+        let rate = self.wave.rate();
+        let frames = effects::converted_frames(range.len(), speed);
+        if (self.wave.frames() - range.len() + frames) * channels > self.wave.max_samples() {
+            return Err(wave::too_long());
+        }
+        let input = self
+            .wave
+            .samples
+            .copy_range(range.start * channels..range.end * channels);
+        let surface = self.surface;
+        let (send, receive) = mpsc::channel();
+        thread::Builder::new()
+            .name("maker-audio-effects".into())
+            .spawn(move || {
+                let result = effects::apply(input, channels, rate, semitones, speed);
+                let _ = send.send(result);
+                unsafe { PostMessageW(parent, READY, surface as usize, 0) };
+            })?;
+        self.effect = Some((range, receive));
+        Ok(())
+    }
+
+    fn insert_recording(&mut self, at: usize, rate: u32, samples: Vec<i16>) {
+        if samples.is_empty() {
+            return;
+        }
+        let step = f64::from(rate) / f64::from(self.wave.rate());
+        let channels = self.wave.channels();
+        let frames = effects::converted_frames(samples.len(), step);
+        let inserted = effects::convert(&samples, 1, channels, step, frames);
+        drop(samples);
+        self.replace(at..at, inserted);
+    }
+}
+
+impl App {
+    fn audio_output_format(&self) -> Option<(u32, usize)> {
+        let view = self
+            .active
+            .and_then(|index| self.documents[index].audio.as_ref())?;
+        (view.wave.frames() > 0 && !view.busy() && !self.audio_is_playing())
+            .then(|| (view.wave.rate(), view.wave.channels()))
+    }
+
+    pub(super) fn queue_audio_output(&self) {
+        let format = self.audio_output_format();
+        if let Some(format) = format {
+            let ready = device::output_ready(format);
+            if !ready {
+                device::release_idle_output();
+            }
+            unsafe {
+                SetTimer(
+                    self.window,
+                    OUTPUT_TIMER,
+                    if ready { OUTPUT_IDLE_MS } else { 60 },
+                    0,
+                )
+            };
+        } else {
+            self.release_audio_output();
+        }
+    }
+
+    pub(super) fn release_audio_output(&self) {
+        unsafe { KillTimer(self.window, OUTPUT_TIMER) };
+        device::release_idle_output();
+    }
+
+    pub(super) fn audio_output_tick(&self) {
+        unsafe { KillTimer(self.window, OUTPUT_TIMER) };
+        if device::has_idle_output() {
+            device::release_idle_output();
+        } else if let Some(format) = self.audio_output_format() {
+            device::warm_output(format);
+            if device::has_idle_output() {
+                unsafe { SetTimer(self.window, OUTPUT_TIMER, OUTPUT_IDLE_MS, 0) };
+            }
+        }
+    }
+
+    pub(super) fn new_audio(&mut self) -> io::Result<()> {
+        let label = format!("{}.wav", self.blank_name());
+        self.add_audio_document(None, label, Wave::blank(), true, Cursor::default())
+    }
+
+    pub(super) fn add_audio_document(
+        &mut self,
+        path: Option<PathBuf>,
+        label: String,
+        wave: Wave,
+        dirty: bool,
+        cursor: Cursor,
+    ) -> io::Result<()> {
+        let audio = View::new(self.window, wave, dirty, cursor)?;
+        self.add_document_with_media(path, label, "", Encoding::default(), None, Some(audio))
+    }
+
+    fn audio_index(&self, window: Handle) -> Option<usize> {
+        self.documents
+            .iter()
+            .position(|doc| doc.audio.as_ref().is_some_and(|view| view.contains(window)))
+    }
+
+    pub(super) fn focus_audio(&mut self, window: Handle) {
+        if let Some(index) = self.audio_index(window)
+            && self.active != Some(index)
+        {
+            self.activate(index, false);
+        }
+    }
+
+    pub(super) fn focus_audio_field(&mut self, label: Handle) {
+        let edit = self
+            .documents
+            .iter()
+            .filter_map(|doc| doc.audio.as_ref())
+            .find_map(|view| {
+                view.settings
+                    .iter()
+                    .find_map(|&(prefix, edit)| (prefix == label).then_some(edit))
+            });
+        if let Some(edit) = edit {
+            self.focus_audio(edit);
+            unsafe { SetFocus(edit) };
+        }
+    }
+
+    pub(super) fn layout_audio(&mut self) {
+        let Some(palette) = PAINT.get() else {
+            return;
+        };
+        for index in 0..self.documents.len() {
+            if self.documents[index].audio.is_none() {
+                continue;
+            }
+            let group = self.documents[index].group;
+            let area =
+                (self.group_document(group) == Some(index)).then(|| self.pane_content(group));
+            self.documents[index]
+                .audio
+                .as_mut()
+                .unwrap()
+                .layout(area, palette);
+        }
+    }
+
+    pub(super) fn update_audio_status(&self) {
+        if let Some(view) = self
+            .active
+            .and_then(|index| self.documents[index].audio.as_ref())
+        {
+            title(self.location, &view.status());
+        }
+    }
+
+    pub(super) fn audio_command(&mut self, window: Handle, id: usize) {
+        let Some(index) = self.audio_index(window) else {
+            return;
+        };
+        if self.active != Some(index) {
+            self.activate(index, false);
+        }
+        if let Err(error) = self.audio_action(index, id) {
+            self.report(&error.to_string());
+        }
+        let view = self.documents[index].audio.as_ref().unwrap();
+        if view.buttons.contains(&window) && unsafe { GetFocus() } == window {
+            unsafe { SetFocus(view.surface) };
+        }
+        self.audio_changed(index);
+    }
+
+    fn audio_action(&mut self, index: usize, id: usize) -> io::Result<()> {
+        if self.audio_transfer_pending(self.documents[index].editor) {
+            return Ok(());
+        }
+        let view = self.documents[index].audio.as_ref().unwrap();
+        if view.busy() {
+            return if id == RECORD && view.recording.is_some() {
+                self.finish_audio(index)
+            } else {
+                Ok(())
+            };
+        }
+        if id == INSERT {
+            return self.open_media_picker(media_picker::Target::Audio {
+                editor: self.documents[index].editor,
+                frame: view.cursor.range().start,
+            });
+        }
+        if matches!(id, PLAY | RECORD) {
+            let was_playing = view.playback.is_some();
+            for doc in &mut self.documents {
+                if let Some(view) = &mut doc.audio
+                    && view.playback.take().is_some()
+                {
+                    view.refresh();
+                }
+            }
+            if id == PLAY && was_playing {
+                return Ok(());
+            }
+            if self.documents.iter().any(|doc| {
+                doc.audio
+                    .as_ref()
+                    .is_some_and(|view| view.recording.is_some())
+            }) {
+                return Err(io::Error::other(i18n::text("audio.finish.first")));
+            }
+            if unsafe { SetTimer(self.window, TIMER, 30, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let view = self.documents[index].audio.as_mut().unwrap();
+        let range = view.cursor.range();
+        if id != COPY {
+            view.playback = None;
+        }
+        match id {
+            PLAY => {
+                let range = if range.is_empty() {
+                    view.cursor.frame..view.wave.frames()
+                } else {
+                    range
+                };
+                if !range.is_empty() {
+                    view.playback = Some(device::Playback::start(&view.wave, range)?);
+                }
+            }
+            RECORD => {
+                let at = range.start;
+                let remaining =
+                    (view.wave.max_samples() - view.wave.samples.len()) / view.wave.channels();
+                view.recording = Some(Recording {
+                    capture: device::Capture::start(view.wave.rate(), remaining)?,
+                    at,
+                });
+            }
+            COPY if !range.is_empty() => view.copy(range),
+            CUT if !range.is_empty() => view.cut(range),
+            0x2e if !range.is_empty() => view.replace(range, Vec::new()),
+            PASTE => view.paste(range)?,
+            UNDO | REDO => view.history(id == REDO),
+            APPLY if !range.is_empty() => view.apply(self.window, range)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn keyboard_audio(
+        &mut self,
+        window: Handle,
+        key: i32,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> bool {
+        let Some(index) = self.audio_index(window).filter(|_| !alt) else {
+            return false;
+        };
+        if key == 27 && self.cancel_audio_gesture(window) {
+            return true;
+        }
+        let view = self.documents[index].audio.as_mut().unwrap();
+        if view.settings.iter().any(|&(_, edit)| edit == window) {
+            if key == 13 && !ctrl {
+                self.audio_command(window, APPLY);
+                return true;
+            }
+            return false;
+        }
+        let command = if ctrl {
+            match key {
+                0x58 => CUT,
+                0x43 => COPY,
+                0x56 => PASTE,
+                0x5a if !shift => UNDO,
+                0x5a | 0x59 => REDO,
+                _ => 0,
+            }
+        } else if window == view.surface {
+            match key {
+                0x20 => PLAY,
+                0x2d => INSERT,
+                0x2e => 0x2e,
+                0x52 => RECORD,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        if command != 0 {
+            self.audio_command(window, command);
+            return true;
+        }
+        if window != view.surface {
+            return false;
+        }
+        if !ctrl && key == 27 && view.playback.take().is_some() {
+            view.refresh();
+            self.queue_audio_output();
+            return true;
+        }
+        let frame = view.cursor.frame;
+        let frames = view.wave.frames();
+        let wave = waveform_rect(bounds(window), self.dpi);
+        let step = if ctrl {
+            1
+        } else {
+            (view.visible_frames() / wave.width().max(1) as usize).max(1)
+        };
+        match key {
+            0x41 if ctrl && !view.busy() => {
+                view.cursor = Cursor {
+                    anchor: 0,
+                    frame: frames,
+                }
+            }
+            0x23..=0x25 | 0x27 | 27 if !view.busy() => {
+                view.cursor.frame = match key {
+                    0x23 => frames,
+                    0x24 => 0,
+                    0x25 => frame.saturating_sub(step),
+                    0x27 => (frame + step).min(frames),
+                    _ => frame,
+                };
+                if !shift || key == 27 {
+                    view.cursor.anchor = view.cursor.frame;
+                }
+                view.reveal_cursor();
+            }
+            0x30 | 0x60 if !ctrl => {
+                view.zoom = 1.0;
+                view.set_first(0);
+            }
+            0x6b | 0xbb | 0x6d | 0xbd if !ctrl => {
+                let direction = if matches!(key, 0x6b | 0xbb) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                view.zoom_at(
+                    view.x_at(frame, wave).clamp(wave.left, wave.right),
+                    direction,
+                    false,
+                    wave,
+                );
+            }
+            _ => return false,
+        }
+        view.refresh();
+        self.queue_session_save();
+        true
+    }
+
+    fn audio_changed(&mut self, index: usize) {
+        self.documents[index].audio.as_ref().unwrap().refresh();
+        self.update_document_dirty(index);
+        self.update_audio_status();
+        self.queue_audio_output();
+        self.queue_session_save();
+    }
+
+    pub(super) fn complete_audio(&mut self, window: Handle) {
+        let Some(index) = self.audio_index(window) else {
+            return;
+        };
+        let view = self.documents[index].audio.as_mut().unwrap();
+        let Some((range, pending)) = view.effect.as_ref() else {
+            return;
+        };
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(io::Error::other(i18n::text("audio.effect.error")))
+            }
+        };
+        let range = range.clone();
+        view.effect = None;
+        match result {
+            Ok(samples) => view.replace(range, samples),
+            Err(error) => self.show_error(error),
+        }
+        self.audio_changed(index);
+    }
+
+    pub(super) fn finish_audio(&mut self, index: usize) -> io::Result<()> {
+        let Some(view) = &mut self.documents[index].audio else {
+            return Ok(());
+        };
+        if view.effect.is_some() {
+            return Err(io::Error::other(i18n::text("audio.processing")));
+        }
+        let Some(recording) = view.recording.take() else {
+            return Ok(());
+        };
+        match recording.capture.finish() {
+            Ok(captured) => self.complete_recording(index, recording, captured),
+            Err(error) => {
+                self.audio_changed(index);
+                Err(error)
+            }
+        }
+    }
+
+    fn complete_recording(
+        &mut self,
+        index: usize,
+        recording: Recording,
+        captured: device::Captured,
+    ) -> io::Result<()> {
+        let view = self.documents[index].audio.as_mut().unwrap();
+        view.insert_recording(recording.at, recording.capture.rate(), captured.samples);
+        self.audio_changed(index);
+        if captured.status? {
+            self.report(&wave::too_long().to_string());
+        }
+        Ok(())
+    }
+
+    pub(super) fn audio_tick(&mut self) {
+        let mut running = false;
+        let mut playback_finished = false;
+        for index in 0..self.documents.len() {
+            let Some(view) = &mut self.documents[index].audio else {
+                continue;
+            };
+            if let Some(playback) = &mut view.playback {
+                let result = playback.pump(&view.wave);
+                running |= matches!(result, Ok(false));
+                if matches!(result, Ok(false)) {
+                    repaint(view.surface);
+                } else {
+                    view.playback = None;
+                    playback_finished = true;
+                    view.refresh();
+                    if let Err(error) = result {
+                        self.report(&error.to_string());
+                    }
+                }
+            }
+            let view = self.documents[index].audio.as_mut().unwrap();
+            if let Some(recording) = &view.recording {
+                if let Some(captured) = recording.capture.poll() {
+                    let recording = view.recording.take().unwrap();
+                    if let Err(error) = self.complete_recording(index, recording, captured) {
+                        self.report(&error.to_string());
+                    }
+                } else {
+                    running = true;
+                    repaint(view.surface);
+                }
+            }
+        }
+        if !running {
+            unsafe { KillTimer(self.window, TIMER) };
+        }
+        if playback_finished && device::has_idle_output() {
+            self.queue_audio_output();
+        }
+    }
+
+    pub(super) fn audio_is_playing(&self) -> bool {
+        self.documents.iter().any(|doc| {
+            doc.audio
+                .as_ref()
+                .is_some_and(|view| view.playback.is_some())
+        })
+    }
+
+    pub(super) fn save_audio(&mut self, index: usize, save_as: bool) -> io::Result<bool> {
+        self.finish_audio(index)?;
+        let document = &self.documents[index];
+        let view = document.audio.as_ref().unwrap();
+        let existing = document
+            .path
+            .as_ref()
+            .filter(|path| FileFormat::writable(path).is_some());
+        if !save_as && !view.dirty() && existing.is_some() {
+            return Ok(true);
+        }
+        let path = if let Some(path) = existing.filter(|_| !save_as) {
+            path.clone()
+        } else {
+            let default = existing
+                .and_then(|path| FileFormat::writable(path))
+                .unwrap_or(FileFormat::Wav);
+            let suggestion = Path::new(&document.label).with_extension(default.extension());
+            let Some(path) = default.save_dialog(self.window, suggestion.as_os_str())? else {
+                return Ok(false);
+            };
+            path
+        };
+        let format = FileFormat::writable(&path)
+            .ok_or_else(|| io::Error::other(i18n::text("audio.save.format")))?;
+        if self.find_open_path(&path).is_some_and(|open| open != index) {
+            return Err(io::Error::other(i18n::text(
+                "ui.this.file.is.already.open.in.another",
+            )));
+        }
+        format.save(&view.wave, &path)?;
+        let document = &mut self.documents[index];
+        let view = document.audio.as_mut().unwrap();
+        view.saved = view.revision;
+        document.label = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        document.path = Some(path);
+        self.audio_changed(index);
+        self.refresh_tab();
+        self.update_status();
+        self.report(i18n::text("ui.saved"));
+        self.request_git_refresh();
+        Ok(true)
+    }
+
+    pub(super) fn save_blank_audio(&mut self, index: usize, path: PathBuf) -> io::Result<bool> {
+        let doc = &self.documents[index];
+        if doc.path.is_some() || editor_size(doc.editor) != 0 {
+            return Err(io::Error::other(i18n::text("audio.save.text")));
+        }
+        if FileFormat::writable(&path).is_none() {
+            return Err(io::Error::other(i18n::text("audio.save.format")));
+        }
+        let view = View::new(self.window, Wave::blank(), true, Cursor::default())?;
+        let doc = &mut self.documents[index];
+        doc.path = Some(path);
+        doc.audio = Some(view);
+        if let Err(error) = self.save_audio(index, false) {
+            let doc = &mut self.documents[index];
+            doc.path = None;
+            doc.audio = None;
+            return Err(error);
+        }
+        send(self.documents[index].editor, EM_SETREADONLY, 1, 0);
+        self.layout();
+        if self.active == Some(index) {
+            self.focus_editor();
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_audio_editing(&mut self) -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("maker-audio-{}-한글.WAV", std::process::id()));
+        let mut original = Wave::blank();
+        original.samples = vec![0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875].into();
+        original.save(&path)?;
+        self.open_path(&path)?;
+        let index = self.active.unwrap();
+        let doc = &self.documents[index];
+        let surface = doc.audio.as_ref().unwrap().surface;
+        assert!(is_shown(surface));
+        assert!(!is_shown(doc.editor));
+        let view = self.documents[index].audio.as_mut().unwrap();
+        let palette = PAINT.get().unwrap();
+        for width in [300, 620].map(|width| width * palette.dpi / 96) {
+            view.layout(
+                Some(Rect::from_size(0, 0, width, 280 * palette.dpi / 96)),
+                palette,
+            );
+            for (button, (key, _)) in view.buttons.into_iter().zip(BUTTONS) {
+                assert!(is_shown(button));
+                assert_eq!(bounds(button).width(), bounds(button).height());
+                assert_eq!(caption(button), i18n::text(key));
+            }
+            let controls: Vec<_> = view
+                .keyboard_controls()
+                .filter(|&control| control != surface)
+                .chain(view.settings.map(|(label, _)| label))
+                .map(|control| relative_rect(control, self.window))
+                .collect();
+            for (position, rect) in controls.iter().enumerate() {
+                assert!(
+                    rect.right <= width && rect.bottom <= relative_rect(surface, self.window).top
+                );
+                assert!(controls[..position].iter().all(|other| {
+                    rect.right <= other.left
+                        || other.right <= rect.left
+                        || rect.bottom <= other.top
+                        || other.bottom <= rect.top
+                }));
+            }
+        }
+        view.cursor = Cursor {
+            anchor: 5,
+            frame: 2,
+        };
+        self.layout();
+        self.audio_changed(index);
+        assert!(self.keyboard_audio(surface, 0x58, true, false, false));
+        assert!(self.documents[index].dirty);
+        fn current(app: &App, index: usize) -> &View {
+            app.documents[index].audio.as_ref().unwrap()
+        }
+        assert_eq!(
+            current(self, index).wave.samples.values(),
+            [0.0, 0.125, 0.625, 0.75, 0.875]
+        );
+        assert!(self.keyboard_audio(surface, 0x5a, true, false, false));
+        assert_eq!(
+            current(self, index).wave.samples.values(),
+            original.samples.values()
+        );
+        assert!(!self.documents[index].dirty);
+        assert!(self.keyboard_audio(surface, 0x59, true, false, false));
+        assert_eq!(current(self, index).cursor.frame, 2);
+
+        self.perform(NEW_AUDIO)?;
+        let pasted = self.active.unwrap();
+        let target = self.documents[pasted].audio.as_ref().unwrap().surface;
+        assert!(self.keyboard_audio(target, 0x56, true, false, false));
+        assert_eq!(
+            self.documents[pasted]
+                .audio
+                .as_ref()
+                .unwrap()
+                .wave
+                .samples
+                .values(),
+            [0.25, 0.375, 0.5]
+        );
+        self.remove_document(pasted, false);
+
+        let view = self.documents[index].audio.as_mut().unwrap();
+        view.insert_recording(2, 48_000, vec![-8192, -4096]);
+        assert_eq!(
+            view.wave.samples.values(),
+            [0.0, 0.125, -0.25, -0.125, 0.625, 0.75, 0.875]
+        );
+        assert_eq!(view.cursor.range(), 2..4);
+        assert_eq!(
+            read_draft(&view.wave.draft()?)?.samples.values(),
+            view.wave.samples.values()
+        );
+        self.save_document(index, false)?;
+        assert_eq!(
+            Wave::open(&path)?.samples.values(),
+            current(self, index).wave.samples.values()
+        );
+        assert!(!self.documents[index].dirty);
+        self.remove_document(index, false);
+        fs::remove_file(path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_audio_preserves_samples_and_undo_history() -> io::Result<()> {
+    let _ole = Ole::init()?;
+    let class = "MakerAudioCacheTest";
+    setup(class, window_proc)?;
+    let window = main_window(class)?;
+    let mut wave = Wave::blank();
+    let original = vec![0.25, -0.5, 0.125, 0.0].repeat(10_000);
+    wave.samples = Samples::Single(original.iter().map(|&value| value as f32).collect());
+    let mut view = View::new(window, wave, false, Cursor::default())?;
+    view.suspend()?;
+    assert!(view.wave.samples.is_empty() && view.cache.is_some());
+    view.wake()?;
+    assert_eq!(
+        view.wave.samples.byte_capacity(),
+        original.len() * size_of::<f32>()
+    );
+    assert_eq!(view.wave.samples.values(), original);
+    view.replace(1..4, vec![0.75, -0.125, 0.5]);
+    let edited = view.wave.samples.values();
+    view.suspend()?;
+    assert!(view.wave.samples.is_empty() && view.cache.is_some());
+    assert!(
+        view.peaks.capacity() * size_of::<[(f32, f32); 2]>() < edited.len() * size_of::<f64>() / 4
+    );
+    assert!(view.dirty());
+    assert_eq!(read_draft(&view.session_draft()?)?.samples.values(), edited);
+    view.wake()?;
+    assert_eq!(view.wave.samples.values(), edited);
+    view.history(false);
+    assert_eq!(view.wave.samples.values(), original);
+    assert!(!view.dirty());
+    drop(view);
+    unsafe { DestroyWindow(window) };
+    Ok(())
+}

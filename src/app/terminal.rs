@@ -567,7 +567,12 @@ fn pane_rectangles(area: Rect, count: usize, preferred_width: i32, gap: i32) -> 
 }
 
 pub(super) fn register() -> io::Result<()> {
-    register_class(CLASS, proc)
+    static REGISTERED: std::sync::LazyLock<io::Result<()>> =
+        std::sync::LazyLock::new(|| register_class(CLASS, proc));
+    REGISTERED
+        .as_ref()
+        .map_err(|error| io::Error::other(error.to_string()))
+        .copied()
 }
 
 extern "system" fn proc(window: Handle, msg: u32, wp: usize, lp: isize) -> isize {
@@ -577,8 +582,17 @@ extern "system" fn proc(window: Handle, msg: u32, wp: usize, lp: isize) -> isize
         WM_PAINT | WM_PRINTCLIENT => {
             let draw = |dc, rect| {
                 if let Some(palette) = PAINT.get() {
-                    fill(dc, rect, palette.background);
-                    with_app(|app| app.paint_terminal(id, window, dc, rect, palette));
+                    if with_app(|app| app.paint_terminal(id, window, dc, rect, palette)).is_none() {
+                        fill_color(
+                            dc,
+                            rect,
+                            if is_body {
+                                palette.terminal_rgb
+                            } else {
+                                palette.chrome_rgb
+                            },
+                        );
+                    }
                 }
             };
             if msg == WM_PAINT {
@@ -2375,7 +2389,7 @@ impl App {
             );
             let slide = ((1.0 - opened) * self.px(6) as f32).round() as i32;
             let base = motion::mix(palette.chrome_rgb, palette.control_rgb, hover);
-            let background = motion::mix(base, palette.editor_rgb, selection * opened);
+            let background = motion::mix(base, palette.terminal_rgb, selection * opened);
             let tint = |color| motion::mix(background, color, opened);
             fill_color(dc, cell, background);
             let indicator = selection.max(if self.terminal.pane_tabs.contains(&index) && !active {
@@ -2483,7 +2497,7 @@ impl App {
         rect: Rect,
         palette: Paint,
     ) {
-        fill(dc, rect, palette.background);
+        fill_color(dc, rect, palette.terminal_rgb);
         if self.terminal.is_split() {
             fill(
                 dc,
@@ -2585,7 +2599,7 @@ impl App {
                 let (fg, bg) = colors(current.style, palette, self.settings.dark());
                 if selected {
                     fill(dc, cell_rect, palette.selected);
-                } else if bg != palette.editor_rgb {
+                } else if bg != palette.terminal_rgb {
                     fill_color(dc, cell_rect, bg);
                 }
                 if text.bytes().any(|byte| byte != b' ') {
@@ -2660,23 +2674,28 @@ impl App {
 }
 
 fn colors(style: Style, palette: Paint, dark: bool) -> (u32, u32) {
-    let foreground = match style.fg {
-        Ink::Indexed(i @ 0..=7) if style.bright => ansi(i + 8, dark),
-        ink => ink_rgb(ink, palette.foreground, dark),
+    let indexed = |i| {
+        palette
+            .terminal_ansi
+            .get(usize::from(i))
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| ansi(i, dark))
     };
-    let background = ink_rgb(style.bg, palette.editor_rgb, dark);
+    let ink_rgb = |ink, fallback| match ink {
+        Ink::Default => fallback,
+        Ink::Indexed(i) => indexed(i),
+        Ink::Rgb(r, g, b) => rgb(r, g, b),
+    };
+    let foreground = match style.fg {
+        Ink::Indexed(i @ 0..=7) if style.bright => indexed(i + 8),
+        ink => ink_rgb(ink, palette.terminal_foreground),
+    };
+    let background = ink_rgb(style.bg, palette.terminal_rgb);
     if style.reverse {
         (background, foreground)
     } else {
         (foreground, background)
-    }
-}
-
-fn ink_rgb(ink: Ink, fallback: u32, dark: bool) -> u32 {
-    match ink {
-        Ink::Default => fallback,
-        Ink::Indexed(i) => ansi(i, dark),
-        Ink::Rgb(r, g, b) => rgb(r, g, b),
     }
 }
 

@@ -13,6 +13,8 @@ pub type Handle = isize;
 pub type Proc = extern "system" fn(Handle, u32, usize, isize) -> isize;
 
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_SETTEXT: u32 = 0x000c;
+pub const WM_NCDESTROY: u32 = 0x0082;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_MOVE: u32 = 0x0003;
 pub const WM_CLOSE: u32 = 0x0010;
@@ -45,6 +47,7 @@ pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_MOUSEWHEEL: u32 = 0x020a;
@@ -74,6 +77,8 @@ pub const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
 pub const LBS_DISABLENOSCROLL: u32 = 0x1000;
 pub const SS_CENTERIMAGE: u32 = 0x0200;
 pub const SS_NOPREFIX: u32 = 0x0080;
+pub const SS_OWNERDRAW: u32 = 0x000d;
+pub const SS_NOTIFY: u32 = 0x0100;
 
 pub const EM_SETMODIFY: u32 = 0x00b9;
 pub const EM_GETMODIFY: u32 = 0x00b8;
@@ -88,6 +93,8 @@ pub const EM_POSFROMCHAR: u32 = 0x00d6;
 pub const EM_SETMARGINS: u32 = 0x00d3;
 pub const EM_EXLINEFROMCHAR: u32 = 0x0400 + 54;
 pub const EM_EMPTYUNDOBUFFER: u32 = 0x00cd;
+pub const EM_CANUNDO: u32 = 0x00c6;
+pub const EM_CANREDO: u32 = 0x0400 + 85;
 pub const EM_REDO: u32 = 0x0400 + 84;
 pub const EM_UNDO: u32 = 0x00c7;
 pub const EM_EXLIMITTEXT: u32 = 0x0400 + 53;
@@ -100,6 +107,7 @@ pub const EM_GETSCROLLPOS: u32 = 0x0400 + 221;
 pub const EM_SETSCROLLPOS: u32 = 0x0400 + 222;
 pub const EN_CHANGE: u16 = 0x0300;
 pub const EN_SETFOCUS: u16 = 0x0100;
+pub const EN_HSCROLL: u16 = 0x0601;
 pub const EN_VSCROLL: u16 = 0x0602;
 pub const EN_SELCHANGE: u32 = 0x0702;
 pub const ENM_CHANGE: isize = 1;
@@ -337,7 +345,9 @@ struct TomRangeVtable {
     get_start: unsafe extern "system" fn(*mut TomRange, *mut i32) -> i32,
     before_font: [usize; 3],
     get_font: unsafe extern "system" fn(*mut TomRange, *mut *mut TomFont) -> i32,
-    before_index: [usize; 7],
+    set_font: usize,
+    get_para: unsafe extern "system" fn(*mut TomRange, *mut *mut TomPara) -> i32,
+    before_index: [usize; 5],
     get_index: unsafe extern "system" fn(*mut TomRange, i32, *mut i32) -> i32,
     set_index: unsafe extern "system" fn(*mut TomRange, i32, i32, i32) -> i32,
     set_range: unsafe extern "system" fn(*mut TomRange, i32, i32) -> i32,
@@ -357,6 +367,60 @@ struct TomFontVtable {
     set_background: unsafe extern "system" fn(*mut TomFont, i32) -> i32,
     before_foreground: [usize; 5],
     set_foreground: unsafe extern "system" fn(*mut TomFont, i32) -> i32,
+    before_spacing: [usize; 25],
+    set_spacing: unsafe extern "system" fn(*mut TomFont, f32) -> i32,
+}
+
+#[repr(C)]
+struct TomPara {
+    vtable: *const TomParaVtable,
+}
+
+#[repr(C)]
+struct TomParaVtable {
+    query: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut TomPara) -> u32,
+    before_indents: [usize; 39],
+    set_indents: unsafe extern "system" fn(*mut TomPara, f32, f32, f32) -> i32,
+}
+
+pub struct TextGap {
+    range: *mut TomRange,
+    paragraph: bool,
+}
+
+impl TextGap {
+    pub fn set(&self, points: f32) -> bool {
+        unsafe {
+            let range = &*(*self.range).vtable;
+            if self.paragraph {
+                let mut para = null_mut();
+                if (range.get_para)(self.range, &mut para) < 0 || para.is_null() {
+                    return false;
+                }
+                let table = &*(*para).vtable;
+                let applied = (table.set_indents)(para, points, 0.0, 0.0) >= 0;
+                (table.release)(para);
+                applied
+            } else {
+                let mut font = null_mut();
+                if (range.get_font)(self.range, &mut font) < 0 || font.is_null() {
+                    return false;
+                }
+                let table = &*(*font).vtable;
+                let applied = (table.set_spacing)(font, points) >= 0;
+                (table.release)(font);
+                applied
+            }
+        }
+    }
+}
+
+impl Drop for TextGap {
+    fn drop(&mut self) {
+        unsafe { ((*(*self.range).vtable).release)(self.range) };
+    }
 }
 
 pub struct RangeColor {
@@ -485,6 +549,14 @@ pub struct FormattingPause {
 }
 
 impl FormattingPause {
+    pub fn text_gap(&self, start: i32, end: i32, paragraph: bool) -> Option<TextGap> {
+        unsafe {
+            let range = tom_range(self.document, start)?;
+            let gap = TextGap { range, paragraph };
+            (((*(*range).vtable).set_range)(range, start, end) >= 0).then_some(gap)
+        }
+    }
+
     pub fn range_color(&self) -> Option<RangeColor> {
         unsafe {
             let range = tom_range(self.document, 0)?;
@@ -570,6 +642,7 @@ pub type SubclassProc = extern "system" fn(Handle, u32, usize, isize, usize, usi
 unsafe extern "system" {
     fn GetSystemDirectoryW(buffer: *mut u16, length: u32) -> u32;
     fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn GetLogicalDrives() -> u32;
     fn LoadLibraryW(name: *const u16) -> Handle;
     fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
     pub fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
@@ -602,7 +675,7 @@ unsafe extern "system" {
     pub fn DestroyWindow(window: Handle) -> i32;
     pub fn PostQuitMessage(exit: i32);
     pub fn GetMessageW(message: *mut Msg, window: Handle, min: u32, max: u32) -> i32;
-    fn PeekMessageW(message: *mut Msg, window: Handle, min: u32, max: u32, remove: u32) -> i32;
+    pub fn PeekMessageW(message: *mut Msg, window: Handle, min: u32, max: u32, remove: u32) -> i32;
     pub fn TranslateMessage(message: *const Msg) -> i32;
     pub fn DispatchMessageW(message: *const Msg) -> isize;
     fn SendMessageW(window: Handle, message: u32, wp: usize, lp: isize) -> isize;
@@ -692,6 +765,9 @@ unsafe extern "system" {
     fn CreateSolidBrush(color: u32) -> Handle;
     fn CreateCompatibleDC(dc: Handle) -> Handle;
     fn CreateCompatibleBitmap(dc: Handle, width: i32, height: i32) -> Handle;
+    fn SaveDC(dc: Handle) -> i32;
+    fn RestoreDC(dc: Handle, saved: i32) -> i32;
+    fn IntersectClipRect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn CreateDIBSection(
         dc: Handle,
         info: *const BitmapInfoHeader,
@@ -828,6 +904,47 @@ impl AlphaBitmap {
     }
 
     pub fn draw(&self, dc: Handle, rect: Rect) {
+        self.blend(dc, rect, 255);
+    }
+
+    pub fn thumbnail(&self) -> io::Result<Self> {
+        let width = (self.width / 2).max(1);
+        let height = (self.height / 2).max(1);
+        let bitmap = Self::new(
+            width,
+            height,
+            &vec![0; width as usize * height as usize * 4],
+        )?;
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            if dc == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let previous = SelectObject(dc, bitmap.bitmap);
+            self.draw(dc, Rect::from_size(0, 0, width, height));
+            SelectObject(dc, previous);
+            DeleteDC(dc);
+        }
+        Ok(bitmap)
+    }
+
+    pub fn draw_clipped(&self, dc: Handle, rect: Rect, clip: Rect, opacity: u8) {
+        if clip.width() == 0 || clip.height() == 0 {
+            return;
+        }
+        unsafe {
+            let saved = SaveDC(dc);
+            if saved == 0 {
+                return;
+            }
+            if IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom) > 1 {
+                self.blend(dc, rect, opacity);
+            }
+            RestoreDC(dc, saved);
+        }
+    }
+
+    fn blend(&self, dc: Handle, rect: Rect, opacity: u8) {
         unsafe {
             let source = CreateCompatibleDC(dc);
             if source == 0 {
@@ -848,7 +965,7 @@ impl AlphaBitmap {
                 BlendFunction {
                     operation: 0,
                     flags: 0,
-                    opacity: 255,
+                    opacity,
                     alpha: 1,
                 },
             );
@@ -984,6 +1101,7 @@ unsafe extern "system" {
         show: i32,
     ) -> Handle;
     fn DragQueryFileW(drop: Handle, index: u32, path: *mut u16, len: u32) -> u32;
+    fn DragQueryPoint(drop: Handle, point: *mut Point) -> i32;
     fn DragFinish(drop: Handle);
     fn SHCreateItemFromParsingName(
         name: *const u16,
@@ -1331,6 +1449,14 @@ impl Tooltips {
             labels.insert(key, TooltipEntry { text, rect });
         } else if let Some(entry) = labels.get_mut(&key) {
             entry.rect = rect;
+        }
+    }
+}
+
+impl Drop for Tooltips {
+    fn drop(&mut self) {
+        if self.window != 0 {
+            unsafe { DestroyWindow(self.window) };
         }
     }
 }
@@ -1860,6 +1986,28 @@ pub fn repaint(window: Handle) {
     }
 }
 
+pub fn with_client_dc(window: Handle, draw: impl FnOnce(Handle)) {
+    let dc = unsafe { GetDC(window) };
+    if dc != 0 {
+        draw(dc);
+        unsafe { ReleaseDC(window, dc) };
+    }
+}
+
+pub fn with_clip(dc: Handle, clip: Rect, draw: impl FnOnce()) {
+    let saved = unsafe { SaveDC(dc) };
+    if saved != 0 {
+        if unsafe { IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom) } > 1 {
+            draw();
+        }
+        unsafe { RestoreDC(dc, saved) };
+    }
+}
+
+pub fn editor_read_only(window: Handle) -> bool {
+    unsafe { (GetWindowLongW(window, -16) & 0x0800) != 0 } // GWL_STYLE, ES_READONLY
+}
+
 pub fn repaint_rect(window: Handle, rect: Rect) {
     unsafe {
         InvalidateRect(window, &rect, 0);
@@ -2148,6 +2296,11 @@ pub fn font(height: i32) -> Handle {
     named_font("Segoe UI", height)
 }
 
+pub fn italic_font(height: i32) -> Handle {
+    let face = wide("Segoe UI");
+    unsafe { CreateFontW(-height, 0, 0, 0, 400, 1, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
+}
+
 pub fn font_families(window: Handle) -> Vec<String> {
     extern "system" fn collect(font: *const LogFont, _: *const c_void, _: u32, data: isize) -> i32 {
         let face = unsafe { &(*font).face };
@@ -2318,6 +2471,25 @@ pub fn draw_label(dc: Handle, rect: Rect, text: &str, font: Handle, color: u32, 
     draw_wide_label(dc, rect, &text[..text.len() - 1], font, color, flags);
 }
 
+pub fn wrapped_text_height(window: Handle, text: &str, font: Handle, width: i32) -> i32 {
+    let text = wide(text);
+    let mut rect = Rect::from_size(0, 0, width, 0);
+    with_client_dc(window, |dc| unsafe {
+        let previous = SelectObject(dc, font);
+        DrawTextW(
+            dc,
+            text.as_ptr(),
+            (text.len() - 1) as i32,
+            &mut rect,
+            0x0010 | 0x0400 | 0x0800,
+        );
+        if previous != 0 {
+            SelectObject(dc, previous);
+        }
+    });
+    rect.height()
+}
+
 pub fn text_width(dc: Handle, text: &str, font: Handle) -> i32 {
     let text = wide(text);
     let mut size = Point::default();
@@ -2450,19 +2622,91 @@ pub fn list_selection(list: Handle) -> Vec<usize> {
 }
 
 pub fn file_dialog(window: Handle, save: bool, suggestion: &OsStr) -> io::Result<Vec<PathBuf>> {
+    let filter = wide(crate::i18n::text("ui.all.files"));
+    file_dialog_with_format(window, save, suggestion, &filter, 1, null(), None)
+}
+
+pub fn select_file_dialog(
+    window: Handle,
+    folder: &std::path::Path,
+    filter: &str,
+) -> io::Result<Option<PathBuf>> {
+    let filter = wide(filter);
+    Ok(file_dialog_with_format(
+        window,
+        false,
+        OsStr::new(""),
+        &filter,
+        1,
+        null(),
+        Some(folder),
+    )?
+    .into_iter()
+    .next())
+}
+
+pub fn drive_roots() -> impl Iterator<Item = PathBuf> {
+    let drives = unsafe { GetLogicalDrives() };
+    (b'A'..=b'Z')
+        .filter(move |&letter| drives & (1 << (letter - b'A')) != 0)
+        .map(|letter| PathBuf::from(format!("{}:\\", char::from(letter))))
+}
+
+pub fn save_file_dialog(
+    window: Handle,
+    suggestion: &OsStr,
+    filter: &str,
+    filter_index: u32,
+    extension: &str,
+) -> io::Result<Option<PathBuf>> {
+    let filter = wide(filter);
+    let extension = wide(extension);
+    Ok(file_dialog_with_format(
+        window,
+        true,
+        suggestion,
+        &filter,
+        filter_index,
+        extension.as_ptr(),
+        None,
+    )?
+    .into_iter()
+    .next())
+}
+
+fn file_dialog_with_format(
+    window: Handle,
+    save: bool,
+    suggestion: &OsStr,
+    filter: &[u16],
+    filter_index: u32,
+    default_extension: *const u16,
+    folder: Option<&std::path::Path>,
+) -> io::Result<Vec<PathBuf>> {
     let mut buffer = vec![0u16; 32768];
     let suggestion = wide(suggestion);
     let amount = suggestion.len().min(buffer.len() - 1);
     buffer[..amount].copy_from_slice(&suggestion[..amount]);
-    let filter = wide(crate::i18n::text("ui.all.files"));
     let mut info: OpenFile = unsafe { std::mem::zeroed() };
     info.size = size_of::<OpenFile>() as u32;
     info.owner = window;
     info.filter = filter.as_ptr();
-    info.filter_index = 1;
+    info.filter_index = filter_index;
+    info.default_extension = default_extension;
+    let folder_path = folder.map(wide);
+    info.initial_dir = folder_path.as_ref().map_or(null(), |path| path.as_ptr());
     info.file = buffer.as_mut_ptr();
     info.max_file = buffer.len() as u32;
-    info.flags = 0x00080000 | 0x00000008 | 0x00000800 | if save { 2 } else { 0x00001200 };
+    info.flags = 0x00080000
+        | 0x00000008
+        | 0x00000800
+        | if save {
+            2
+        } else if folder.is_some() {
+            0x00001000
+        } else {
+            0x00001200
+        };
     let success = unsafe {
         if save {
             GetSaveFileNameW(&mut info)
@@ -2644,12 +2888,14 @@ pub fn clipboard_paths(window: Handle) -> io::Result<Vec<PathBuf>> {
     }
 }
 
-pub fn dropped_files(handle: Handle) -> Vec<PathBuf> {
+pub fn dropped_files(handle: Handle) -> (Vec<PathBuf>, Option<Point>) {
     let files = file_drop_paths(handle);
+    let mut point = Point::default();
+    let position = (unsafe { DragQueryPoint(handle, &mut point) } != 0).then_some(point);
     unsafe {
         DragFinish(handle);
     }
-    files
+    (files, position)
 }
 
 fn file_drop_paths(handle: Handle) -> Vec<PathBuf> {

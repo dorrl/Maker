@@ -3,7 +3,6 @@ use super::*;
 pub(super) const NEW_FILE: usize = 350;
 pub(super) const NEW_FOLDER: usize = 351;
 pub(super) const NAME: usize = 352;
-pub(super) const NAME_FRAME: usize = 353;
 pub(super) const CANCEL_EDIT: u32 = 0x8051;
 
 enum Edit {
@@ -15,7 +14,6 @@ pub(super) struct Explorer {
     pub file: Handle,
     pub folder: Handle,
     pub input: Handle,
-    pub frame: Handle,
     edit: Option<(usize, Edit)>,
     pub selected: Vec<PathBuf>,
     pub archive: archive::Panel,
@@ -31,8 +29,7 @@ impl Explorer {
         Ok(Self {
             file,
             folder,
-            frame: child(window, NAME_FRAME, chrome::SURFACE, "", 0)?,
-            input: child(window, NAME, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL)?,
+            input: ui::input(window, NAME, "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL)?,
             edit: None,
             selected: Vec::new(),
             archive: archive::Panel::default(),
@@ -107,23 +104,13 @@ impl App {
     }
 
     pub(super) fn layout_explorer_edit(&self) {
-        let Some(frame) = self.explorer_edit_rect() else {
+        let Some(area) = self.explorer_edit_rect() else {
             show(self.explorer.input, false);
-            show(self.explorer.frame, false);
             return;
         };
-        let input_height = self.px(17).min(frame.height() - 2);
-        let input = Rect::from_size(
-            frame.left + self.px(4),
-            frame.top + (frame.height() - input_height) / 2,
-            frame.width() - self.px(8),
-            input_height,
-        );
-        for (window, area) in [(self.explorer.frame, frame), (self.explorer.input, input)] {
-            if unsafe { IsWindowVisible(window) } == 0 || relative_rect(window, self.window) != area
-            {
-                show_overlay(window, area);
-            }
+        let input = self.explorer.input;
+        if !is_shown(input) || relative_rect(input, self.window) != area {
+            show_overlay(input, area);
         }
     }
 
@@ -138,8 +125,9 @@ impl App {
             return None;
         }
         let data = send(self.list, LB_GETITEMDATA, *row, 0) as usize;
-        let left =
-            item.left + chrome::file_row_label_left(data >> 8, item.width(), self.dpi) - self.px(4);
+        let left = item.left
+            + chrome::file_row_label_left((data >> 8) & 255, item.width(), self.dpi)
+            - self.px(4);
         let right = viewport.right - self.px(4);
         if right - left < self.px(40) {
             return None;
@@ -198,7 +186,6 @@ impl App {
             return;
         };
         show(self.explorer.input, false);
-        show(self.explorer.frame, false);
         if matches!(edit, Edit::Create { .. }) {
             chrome::reset_file_motion(self.list);
             self.list_items.remove(row);
@@ -318,7 +305,11 @@ impl App {
                 if *folder {
                     fs::create_dir(&target)?;
                 } else {
-                    let data = image_view::blank_file(&target)?;
+                    let data = if audio_view::supported(&target) {
+                        audio_view::blank_file(&target)?
+                    } else {
+                        image_view::blank_file(&target)?
+                    };
                     let mut file = fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -459,7 +450,7 @@ impl App {
                 &[(count).to_string()],
             )
         };
-        if message(self.window, &prompt, "Maker", MB_OKCANCEL | MB_ICONWARNING) != 1 {
+        if ui::prompt(self.window, &prompt, MB_OKCANCEL | MB_ICONWARNING) != 1 {
             return Ok(());
         }
         let result = recycle_paths(self.window, &paths);
@@ -471,7 +462,7 @@ impl App {
             for index in (0..self.documents.len()).rev() {
                 let doc = &mut self.documents[index];
                 if doc.path.as_deref().is_some_and(removed) {
-                    if doc.modified() {
+                    if doc.modified() || doc.audio.as_ref().is_some_and(audio_view::View::busy) {
                         doc.path = None;
                         doc.build_buttons = build::Buttons::default();
                         doc.label =
@@ -543,7 +534,11 @@ impl App {
             else {
                 continue;
             };
-            let language = Language::from_path(&path);
+            let language = if doc.audio.is_some() {
+                Language::Plain
+            } else {
+                Language::from_path(&path)
+            };
             if doc.language != language {
                 changed_language.push(index);
                 doc.data_view = None;

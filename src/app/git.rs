@@ -14,7 +14,7 @@ use std::{
 pub(super) const TIMER: usize = 7;
 pub(super) const EXPLORER_VIEW: usize = 360;
 pub(super) const CHANGES_VIEW: usize = 361;
-const MESSAGE: usize = 362;
+pub(super) const MESSAGE: usize = 362;
 pub(super) const COMMIT: usize = 363;
 pub(super) const STAGE: usize = 364;
 pub(super) const UNSTAGE: usize = 365;
@@ -47,6 +47,57 @@ struct Snapshot {
     root: PathBuf,
     branch: String,
     changes: Vec<Change>,
+}
+
+#[derive(Default)]
+struct Badges {
+    files: std::collections::HashMap<String, u8>,
+    folders: std::collections::HashMap<String, u8>,
+}
+
+fn badge_key(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+impl Badges {
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        let mut badges = Self::default();
+        let rank = |kind| match kind {
+            b'!' => 4,
+            b'A' | b'U' => 3,
+            b'M' | b'R' | b'C' | b'T' => 2,
+            _ => 1,
+        };
+        for change in &snapshot.changes {
+            let path = snapshot.root.join(&change.path);
+            let kind = match change.kind {
+                b'?' => b'U',
+                b'U' => b'!',
+                kind => kind,
+            };
+            let update = |current: &mut u8| {
+                if rank(kind) > rank(*current) {
+                    *current = kind;
+                }
+            };
+            badges
+                .files
+                .entry(badge_key(&path))
+                .and_modify(update)
+                .or_insert(kind);
+            for folder in path.ancestors().skip(1) {
+                badges
+                    .folders
+                    .entry(badge_key(folder))
+                    .and_modify(update)
+                    .or_insert(kind);
+                if folder == snapshot.root {
+                    break;
+                }
+            }
+        }
+        badges
+    }
 }
 
 enum Operation {
@@ -117,6 +168,7 @@ pub(super) struct Panel {
     refresh: Handle,
     root: Option<PathBuf>,
     snapshot: Option<Snapshot>,
+    badges: Badges,
     job: Option<Job>,
     preview: Option<Job>,
     pending_preview: Option<Operation>,
@@ -147,13 +199,7 @@ impl Panel {
             chrome::watch_control(handle, true);
             Ok(handle)
         };
-        let message = child(
-            window,
-            MESSAGE,
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-        )?;
+        let message = ui::input(window, MESSAGE, "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL)?;
         edit_hint(message, crate::i18n::text("ui.commit.message"));
         Ok(Self {
             open: false,
@@ -167,6 +213,7 @@ impl Panel {
             refresh: button(REFRESH, "⟳")?,
             root: None,
             snapshot: None,
+            badges: Badges::default(),
             job: None,
             preview: None,
             pending_preview: None,
@@ -190,6 +237,18 @@ impl Panel {
 
     pub fn has_repository(&self) -> bool {
         self.snapshot.is_some()
+    }
+
+    pub fn file_badge(&self, path: &Path, directory: bool) -> u8 {
+        let entries = if directory {
+            &self.badges.folders
+        } else {
+            &self.badges.files
+        };
+        if entries.is_empty() {
+            return 0;
+        }
+        entries.get(&badge_key(path)).copied().unwrap_or(0)
     }
 
     pub fn action_controls(&self) -> [Handle; 5] {
@@ -380,6 +439,7 @@ impl App {
         let gap = self.px(5);
         let margin = self.px(7);
         let row = self.px(25);
+        let input_height = self.px(30);
         let left = area.left + margin;
         let top = area.top + header;
         let width = (area.width() - margin * 2).max(0);
@@ -392,15 +452,16 @@ impl App {
         );
         show(self.git.refresh, show_git && self.root.is_some());
         let stride = row + gap;
-        place(self.git.message, left, top, width, row);
-        place(self.git.commit, left, top + stride, width, row);
+        let commit_top = top + input_height + gap;
+        place(self.git.message, left, top, width, input_height);
+        place(self.git.commit, left, commit_top, width, row);
         let halves = (width - gap).max(0);
         let half = halves / 2;
-        place(self.git.stage, left, top + 2 * stride, half, row);
+        place(self.git.stage, left, commit_top + stride, half, row);
         place(
             self.git.unstage,
             left + half + gap,
-            top + 2 * stride,
+            commit_top + stride,
             halves - half,
             row,
         );
@@ -412,7 +473,11 @@ impl App {
         ] {
             show(window, show_actions);
         }
-        top + if show_actions { 3 * stride } else { 0 }
+        if show_actions {
+            commit_top + 2 * stride
+        } else {
+            top
+        }
     }
 
     pub(super) fn set_git_view(&mut self, open: bool) {
@@ -448,6 +513,7 @@ impl App {
         if self.git.root != root {
             self.git.root = root.clone();
             self.git.snapshot = None;
+            self.git.badges = Badges::default();
             self.git.notice = None;
             self.git.pending = None;
             self.git.pending_preview = None;
@@ -455,11 +521,13 @@ impl App {
             title(self.git.message, "");
             if self.git.open {
                 self.show_git_items();
+            } else {
+                self.update_explorer_badges();
             }
         }
         self.git.next_scan = Instant::now();
         self.git.graph.invalidate();
-        if self.sidebar && self.git.open && root.is_some() {
+        if self.sidebar && root.is_some() {
             unsafe {
                 SetTimer(self.window, TIMER, 400, 0);
             }
@@ -488,6 +556,9 @@ impl App {
                         let first = self.git.snapshot.is_none();
                         let changed = self.git.snapshot.as_ref() != Some(&snapshot)
                             || self.git.notice.is_some();
+                        if changed {
+                            self.git.badges = Badges::from_snapshot(&snapshot);
+                        }
                         self.git.snapshot = Some(snapshot);
                         self.git.notice = None;
                         if let Some(completed) = completed {
@@ -505,10 +576,14 @@ impl App {
                                 }
                             }
                         }
-                        if self.git.open && changed {
-                            self.show_git_items();
-                            if first {
-                                self.layout();
+                        if changed {
+                            if self.git.open {
+                                self.show_git_items();
+                                if first {
+                                    self.layout();
+                                }
+                            } else {
+                                self.update_explorer_badges();
                             }
                         }
                     }
@@ -518,9 +593,12 @@ impl App {
                             || self.git.notice.as_ref() != Some(&notice)
                         {
                             self.git.notice = Some(notice);
+                            self.git.badges = Badges::default();
                             if self.git.open {
                                 self.show_git_items();
                                 self.layout();
+                            } else {
+                                self.update_explorer_badges();
                             }
                         }
                     }
@@ -531,9 +609,12 @@ impl App {
                                 || self.git.notice.as_ref() != Some(&notice)
                             {
                                 self.git.notice = Some(notice);
+                                self.git.badges = Badges::default();
                                 if self.git.open {
                                     self.show_git_items();
                                     self.layout();
+                                } else {
+                                    self.update_explorer_badges();
                                 }
                             }
                         } else {
@@ -557,7 +638,7 @@ impl App {
             if let Err(error) = self.git.start(self.window, root, operation) {
                 self.show_error(error);
             }
-        } else if !self.sidebar || !self.git.open || self.root.is_none() {
+        } else if !self.sidebar || self.root.is_none() {
             unsafe {
                 KillTimer(self.window, TIMER);
             }
@@ -702,13 +783,6 @@ impl App {
                     unsafe {
                         SetFocus(self.git.message);
                     }
-                } else if !self
-                    .git
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.changes.iter().any(|change| change.staged))
-                {
-                    self.report(crate::i18n::text("ui.stage.the.files.you.want.to.commit"));
                 } else {
                     self.start_git_action(Operation::Commit(message))?;
                 }
@@ -917,6 +991,27 @@ fn run_at(program: &Path, root: &Path, operation: Operation) -> io::Result<Reply
             Ok(Reply::Status(status(program, root)?, None))
         }
         Operation::Commit(message) => {
+            let index = command(program, root)
+                .args([
+                    "diff",
+                    "--cached",
+                    "--quiet",
+                    "--no-ext-diff",
+                    "--ignore-submodules=none",
+                    "--ita-invisible-in-index",
+                    "--",
+                ])
+                .output()?;
+            match index.status.code() {
+                Some(0) => {
+                    let output = command(program, root).args(["add", "--all"]).output()?;
+                    if !output.status.success() {
+                        return Err(command_error(&output));
+                    }
+                }
+                Some(1) => {}
+                _ => return Err(command_error(&index)),
+            }
             let output = command(program, root)
                 .args(["commit", "-m", &message])
                 .output()?;
@@ -1157,6 +1252,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explorer_badges_merge_git_states_and_mark_parent_folders() {
+        let snapshot = parse_status(
+            Path::new("C:\\Repo"),
+            b"## main\0?? src/new/audio.wav\0MM src/app.rs\0UU src/merge.rs\0 D docs/removed.md\0\
+              AM added/new.rs\0 D added/old.rs\0MD edited/old.rs\0 M edited/current.rs\0\
+              D untracked/old.rs\0?? untracked/new.rs\0",
+        );
+        let badges = Badges::from_snapshot(&snapshot);
+        let file = |path| badges.files.get(&badge_key(Path::new(path))).copied();
+        let folder = |path| badges.folders.get(&badge_key(Path::new(path))).copied();
+        assert_eq!(file("c:/repo/src/new/audio.wav"), Some(b'U'));
+        assert_eq!(file("C:/Repo/src/app.rs"), Some(b'M'));
+        assert_eq!(file("C:/Repo/src/merge.rs"), Some(b'!'));
+        assert_eq!(folder("C:/Repo/src/new"), Some(b'U'));
+        assert_eq!(folder("C:/Repo/src"), Some(b'!'));
+        assert_eq!(folder("C:/Repo/docs"), Some(b'D'));
+        assert_eq!(file("C:/Repo/added/new.rs"), Some(b'A'));
+        assert_eq!(folder("C:/Repo/added"), Some(b'A'));
+        assert_eq!(file("C:/Repo/edited/old.rs"), Some(b'M'));
+        assert_eq!(folder("C:/Repo/edited"), Some(b'M'));
+        assert_eq!(folder("C:/Repo/untracked"), Some(b'U'));
+        assert_eq!(folder("C:/AnotherRepo"), None);
+    }
+
+    #[test]
     fn parses_staged_unstaged_and_rename_paths() {
         let snapshot = parse_status(Path::new("C:\\repo"),
             "## main...origin/main [ahead 1]\0MM 한글.txt\0R  new file.rs\0old file.rs\0?? space name.ts\0".as_bytes());
@@ -1169,5 +1289,85 @@ mod tests {
             Some(Path::new("old file.rs"))
         );
         assert_eq!(snapshot.changes[3].kind, b'?');
+    }
+
+    #[test]
+    fn commit_only_auto_stages_when_the_index_has_no_changes() -> io::Result<()> {
+        let program = match git_path() {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let parent = std::env::temp_dir().canonicalize()?;
+        let root = parent.join(format!("maker-git-commit-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        assert_eq!(root.parent(), Some(parent.as_path()));
+        struct TestRepository(PathBuf);
+        impl Drop for TestRepository {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let repository = TestRepository(root);
+        let root = &repository.0;
+        let git = |args: &[&str]| -> io::Result<String> {
+            let output = command(&program, root).args(args).output()?;
+            if !output.status.success() {
+                return Err(command_error(&output));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"))
+        };
+        let commit = |message: &str| -> io::Result<Snapshot> {
+            let Reply::Status(snapshot, Some(Completed::Commit)) =
+                run_at(&program, root, Operation::Commit(message.to_owned()))?
+            else {
+                panic!("expected a completed commit");
+            };
+            Ok(snapshot)
+        };
+        git(&["init", "--template=", "-b", "main"])?;
+        git(&["config", "user.name", "Maker Test"])?;
+        git(&["config", "user.email", "maker-test@example.com"])?;
+        git(&["config", "commit.gpgsign", "false"])?;
+        git(&["config", "core.hooksPath", ".git/hooks"])?;
+        fs::write(root.join(".gitignore"), "ignored.tmp\n")?;
+        fs::write(root.join("ignored.tmp"), "ignored")?;
+        fs::write(root.join("tracked.txt"), "initial\n")?;
+        fs::write(root.join("remove.txt"), "remove later\n")?;
+        assert!(commit("first commit")?.changes.is_empty());
+        assert!(!git(&["ls-tree", "--name-only", "HEAD"])?.contains("ignored.tmp"));
+
+        fs::write(root.join("tracked.txt"), "staged content\n")?;
+        git(&["add", "--", "tracked.txt"])?;
+        fs::write(root.join("tracked.txt"), "unstaged content\n")?;
+        fs::write(root.join("new file.txt"), "new content\n")?;
+        fs::remove_file(root.join("remove.txt"))?;
+        let remaining = commit("only stage")?;
+        assert_eq!(git(&["show", "HEAD:tracked.txt"])?, "staged content\n");
+        assert_eq!(remaining.changes.len(), 3);
+        assert!(remaining.changes.iter().all(|change| !change.staged));
+        git(&["add", "-N", "--", "new file.txt"])?;
+        assert!(commit("all remaining")?.changes.is_empty());
+        assert_eq!(git(&["show", "HEAD:tracked.txt"])?, "unstaged content\n");
+        assert_eq!(git(&["show", "HEAD:new file.txt"])?, "new content\n");
+        assert!(!git(&["ls-tree", "--name-only", "HEAD"])?.contains("remove.txt"));
+
+        git(&["checkout", "-b", "conflict"])?;
+        fs::write(root.join("tracked.txt"), "conflicting edit\n")?;
+        commit("change on branch")?;
+        git(&["checkout", "main"])?;
+        fs::write(root.join("tracked.txt"), "change on main\n")?;
+        commit("change on main")?;
+        assert!(git(&["merge", "conflict"]).is_err());
+        let unresolved = git(&["ls-files", "--unmerged"])?;
+        assert!(!unresolved.is_empty());
+        assert!(commit("cannot commit unresolved changes").is_err());
+        assert_eq!(git(&["ls-files", "--unmerged"])?, unresolved);
+        Ok(())
     }
 }

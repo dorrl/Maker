@@ -82,6 +82,7 @@ impl Browser {
                 }
             }
             let query = make(QUERY_ID, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL)?;
+            ui::center_input(query, false);
             chrome::watch_control(query, false);
             let list = make(
                 RESULTS,
@@ -343,21 +344,23 @@ impl Drop for Browser {
 }
 
 fn children(folder: &Path) -> Vec<(PathBuf, bool)> {
-    let mut entries: Vec<_> = fs::read_dir(folder)
+    let mut entries: Vec<_> = local_entries(folder)
         .into_iter()
         .flatten()
-        .flatten()
         .take(MAX_ENTRIES)
-        .filter_map(|entry| {
-            let kind = entry.file_type().ok()?;
-            let path = entry.path();
-            let directory = kind.is_dir() || kind.is_symlink() && path.is_dir();
-            (directory || kind.is_file() || kind.is_symlink() && path.is_file())
-                .then_some((path, directory))
-        })
         .collect();
     entries.sort_by_cached_key(|(path, dir)| (!dir, file_name(path).to_lowercase()));
     entries
+}
+
+pub(super) fn local_entries(folder: &Path) -> io::Result<impl Iterator<Item = (PathBuf, bool)>> {
+    Ok(fs::read_dir(folder)?.flatten().filter_map(|entry| {
+        let kind = entry.file_type().ok()?;
+        let path = entry.path();
+        let directory = kind.is_dir() || kind.is_symlink() && path.is_dir();
+        (directory || kind.is_file() || kind.is_symlink() && path.is_file())
+            .then_some((path, directory))
+    }))
 }
 
 pub(super) fn is_url(text: &str) -> bool {
@@ -408,7 +411,7 @@ pub(super) fn inferred_https_url(text: &str) -> Option<String> {
     Some(format!("https://{text}"))
 }
 
-fn target_path(base: &Path, text: &str) -> io::Result<PathBuf> {
+pub(super) fn target_path(base: &Path, text: &str) -> io::Result<PathBuf> {
     let path = Path::new(text);
     if path.is_absolute() {
         return Ok(path.to_owned());
@@ -998,7 +1001,6 @@ impl App {
                     .as_ref()
                     .is_some_and(|view| view.query == window || view.list == window)
             }) {
-                let previous_count = self.documents.len();
                 if path.is_dir() {
                     self.documents[index].browser =
                         Some(Browser::new(self.window, path.clone(), true)?);
@@ -1006,11 +1008,14 @@ impl App {
                     self.activate(index, true);
                     return Ok(());
                 }
-                self.open_path(&path)?;
-                if self.active != Some(index) {
-                    let more = self.documents.len() > previous_count;
+                let browser = self.documents[index].editor;
+                let already_open = self.find_open_path(&path).is_some();
+                self.preview_path(&path, true)?;
+                if let Some(index) = self.documents.iter().position(|doc| doc.editor == browser)
+                    && self.active != Some(index)
+                {
                     self.remove_document(index, false);
-                    if more {
+                    if !already_open {
                         self.move_document(self.documents.len() - 1, index);
                     }
                 }

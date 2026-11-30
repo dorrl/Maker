@@ -3,8 +3,7 @@ use resvg::{tiny_skia, usvg};
 use std::sync::LazyLock;
 
 mod edit;
-mod icons;
-mod picker;
+pub(super) mod picker;
 mod svg_edit;
 mod tools;
 
@@ -53,6 +52,7 @@ struct Preview {
     transparent: bool,
     svg_tree: Option<Arc<usvg::Tree>>,
     render_side: u32,
+    thumbnail: bool,
 }
 
 pub(super) struct View {
@@ -332,6 +332,7 @@ impl View {
             transparent: pixels.transparent,
             svg_tree: pixels.svg_tree,
             render_side: pixels.width.max(pixels.height) as u32,
+            thumbnail: false,
         });
         Ok(())
     }
@@ -352,11 +353,15 @@ impl View {
         if self.svg || self.pending.is_some() || self.failed {
             return;
         }
+        let rebuild = self
+            .preview
+            .as_ref()
+            .is_none_or(|preview| preview.thumbnail);
         if self.raster.is_some() {
-            if self.preview.is_none() {
+            if rebuild {
                 self.failed = self.refresh_raster().is_err();
             }
-        } else if (self.preview.is_none() || self.tools.editing)
+        } else if (rebuild || self.tools.editing)
             && let Some(path) = path
         {
             let path = path.to_owned();
@@ -384,7 +389,16 @@ impl View {
             }
             repaint(self.surface);
         } else {
-            self.preview = None;
+            if let Some(preview) = self.preview.as_mut().filter(|preview| !preview.thumbnail) {
+                if let Ok(bitmap) = preview.bitmap.thumbnail() {
+                    preview.bitmap = bitmap;
+                    preview.thumbnail = true;
+                    preview.render_side = (preview.render_side / 2).max(1);
+                    preview.svg_tree = None;
+                } else {
+                    self.preview = None;
+                }
+            }
             self.failed = false;
             self.drag = None;
             self.tools.gesture = None;
@@ -410,7 +424,18 @@ impl View {
 
     #[cfg(test)]
     pub fn cached_side(&self) -> Option<u32> {
-        self.preview.as_ref().map(|preview| preview.render_side)
+        self.preview
+            .as_ref()
+            .filter(|preview| !preview.thumbnail)
+            .map(|preview| preview.render_side)
+    }
+
+    pub(super) fn suspend_raster(&mut self) -> io::Result<()> {
+        self.raster.as_mut().map_or(Ok(()), Raster::suspend)
+    }
+
+    pub(super) fn wake_raster(&mut self) -> io::Result<()> {
+        self.raster.as_mut().map_or(Ok(()), Raster::wake)
     }
 
     fn geometry(&self, area: Rect, size: (f64, f64), dpi: i32) -> (f64, (f64, f64)) {
@@ -491,6 +516,7 @@ impl View {
             checkerboard(dc, area, target, palette);
         }
         preview.bitmap.draw(dc, target);
+        self.paint_insertion(dc, area, target, preview.size, palette);
         self.paint_gesture(dc, area, target, preview.size);
         self.paint_selection(dc, area, target, preview.size);
     }
@@ -634,6 +660,9 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
         }
         WM_MOUSELEAVE => {
             with_app(|app| app.image_hover(window, None));
+        }
+        WM_RBUTTONDOWN if with_app(|app| app.cancel_image_insert(window)).unwrap_or(false) => {
+            return 0;
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
             with_app(|app| {

@@ -114,6 +114,7 @@ struct Picker {
     color: Hsva,
     drag: Option<Part>,
     square: Option<(u32, i32, i32, AlphaBitmap)>,
+    apply: Option<Box<dyn FnOnce(Rgba<u8>)>>,
 }
 
 impl Picker {
@@ -127,12 +128,12 @@ impl Picker {
         let margin = px(16);
         let right = (area.right - margin).max(margin);
         let width = right - margin;
-        let buttons = area.bottom - px(45);
+        let buttons = area.bottom - px(43);
         let hex = Rect::from_size(
             margin + px(132),
             buttons - px(40),
             (width - px(132)).max(0),
-            px(27),
+            px(30),
         );
         let recent = Rect::from_size(margin, hex.top - px(30), width, px(21));
         let presets = Rect::from_size(margin, recent.top - px(28), width, px(21));
@@ -147,8 +148,8 @@ impl Picker {
             recent,
             hex,
             sample: Rect::from_size(margin, hex.top, px(120), hex.height()),
-            apply: Rect::from_size(right - px(170), buttons, px(80), px(29)),
-            cancel: Rect::from_size(right - px(80), buttons, px(80), px(29)),
+            apply: Rect::from_size(right - px(88), buttons, px(88), px(30)),
+            cancel: Rect::from_size(right - px(186), buttons, px(88), px(30)),
         }
     }
 
@@ -200,6 +201,19 @@ impl Picker {
     fn paint(&mut self, dc: Handle, area: Rect, palette: Paint) {
         fill(dc, area, palette.panel);
         let layout = self.layout();
+        let footer = Rect {
+            top: layout.apply.top - 8 * self.dpi() / 96,
+            ..area
+        };
+        fill(dc, footer, palette.chrome);
+        fill(
+            dc,
+            Rect {
+                bottom: footer.top + 1,
+                ..footer
+            },
+            palette.border,
+        );
         let (width, height) = (layout.field.width(), layout.field.height());
         let h = self.color.h.to_bits();
         if self
@@ -401,12 +415,16 @@ fn swatch_at(row: Rect, index: usize) -> Rect {
     )
 }
 
-pub(super) fn swatch(dc: Handle, rect: Rect, color: Rgba<u8>, palette: Paint) {
-    checkerboard(dc, rect, rect, palette);
+pub(in crate::app) fn swatch(dc: Handle, rect: Rect, color: Rgba<u8>, palette: Paint) {
     let [r, g, b, a] = color.0;
-    let premul = |channel| (u16::from(channel) * u16::from(a) / 255) as u8;
-    if let Ok(bitmap) = AlphaBitmap::new(1, 1, &[premul(b), premul(g), premul(r), a]) {
-        bitmap.draw(dc, rect);
+    if a == 255 {
+        fill_color(dc, rect, rgb(r, g, b));
+    } else {
+        checkerboard(dc, rect, rect, palette);
+        let premul = |channel| (u16::from(channel) * u16::from(a) / 255) as u8;
+        if let Ok(bitmap) = AlphaBitmap::new(1, 1, &[premul(b), premul(g), premul(r), a]) {
+            bitmap.draw(dc, rect);
+        }
     }
     outline(dc, rect, palette.border_rgb);
 }
@@ -418,14 +436,39 @@ fn with_picker<T>(callback: impl FnOnce(&mut Picker) -> T) -> Option<T> {
         .flatten()
 }
 
+#[cfg(test)]
+pub(in crate::app) fn input_for_test() -> Option<Handle> {
+    with_picker(|picker| picker.fields[0])
+}
+
 pub(super) fn open(owner: Handle, surface: Handle, color: Rgba<u8>, dpi: i32) -> io::Result<()> {
+    open_picker(owner, surface, color, dpi, None)
+}
+
+pub(in crate::app) fn open_for_text(
+    owner: Handle,
+    editor: Handle,
+    color: Rgba<u8>,
+    dpi: i32,
+    apply: impl FnOnce(Rgba<u8>) + 'static,
+) -> io::Result<()> {
+    open_picker(owner, editor, color, dpi, Some(Box::new(apply)))
+}
+
+fn open_picker(
+    owner: Handle,
+    surface: Handle,
+    color: Rgba<u8>,
+    dpi: i32,
+    apply: Option<Box<dyn FnOnce(Rgba<u8>)>>,
+) -> io::Result<()> {
     static REGISTERED: LazyLock<io::Result<()>> = LazyLock::new(|| register_class(CLASS, proc));
     REGISTERED
         .as_ref()
         .map_err(|error| io::Error::other(error.to_string()))?;
     let previous = with_picker(|picker| (picker.window, picker.surface));
     if let Some((window, target)) = previous {
-        if target == surface {
+        if apply.is_none() && target == surface {
             unsafe { SetForegroundWindow(window) };
             return Ok(());
         }
@@ -442,12 +485,11 @@ pub(super) fn open(owner: Handle, surface: Handle, color: Rgba<u8>, dpi: i32) ->
     )?;
     let controls = (|| {
         Ok::<_, io::Error>([
-            child(
+            ui::input(
                 window,
                 500,
-                "EDIT",
                 "",
-                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | 1, // ES_CENTER
             )?,
             child(
                 window,
@@ -481,6 +523,7 @@ pub(super) fn open(owner: Handle, surface: Handle, color: Rgba<u8>, dpi: i32) ->
         color: Hsva::from_color(color, 0.0),
         drag: None,
         square: None,
+        apply,
     };
     PICKER.with_borrow_mut(|slot| *slot = Some(picker));
     refresh();
@@ -511,7 +554,7 @@ pub(in crate::app) fn refresh() {
     }
 }
 
-pub(super) fn close_for(surface: Handle) {
+pub(in crate::app) fn close_for(surface: Handle) {
     if let Some(window) =
         with_picker(|picker| (picker.surface == surface).then_some(picker.window)).flatten()
     {
@@ -524,20 +567,25 @@ fn finish(window: Handle, accept: bool) {
         if !accept {
             return None;
         }
-        parse_hex(&caption(picker.fields[0]), picker.color.a).map(|color| (picker.surface, color))
+        parse_hex(&caption(picker.fields[0]), picker.color.a)
+            .map(|color| (picker.surface, color, picker.apply.take()))
     })
     .flatten();
     if accept && chosen.is_none() {
         return;
     }
     unsafe { DestroyWindow(window) };
-    if let Some((surface, color)) = chosen {
+    if let Some((surface, color, apply)) = chosen {
         RECENT.with_borrow_mut(|colors| {
             colors.retain(|&old| old != color);
             colors.insert(0, color);
             colors.truncate(PRESETS.len());
         });
-        with_app(|app| app.set_image_color(surface, color));
+        if let Some(apply) = apply {
+            apply(color);
+        } else {
+            with_app(|app| app.set_image_color(surface, color));
+        }
     }
 }
 
@@ -608,34 +656,8 @@ extern "system" fn proc(window: Handle, message: u32, wp: usize, lp: isize) -> i
         WM_DRAWITEM => {
             if let Some(palette) = PAINT.get() {
                 let item = unsafe { &*(lp as *const DrawItem) };
-                let primary = wp == APPLY && item.state & 4 == 0;
-                let base = if primary {
-                    palette.accent
-                } else {
-                    palette.control_rgb
-                };
-                let color = if item.state & (1 | 0x10) != 0 {
-                    motion::mix(base, palette.selected_rgb, 0.42)
-                } else {
-                    base
-                };
-                fill(item.dc, item.rect, palette.panel);
-                fill_rounded(item.dc, item.rect, 4, color);
-                let text = if primary {
-                    0x00141820
-                } else if item.state & 4 != 0 {
-                    palette.muted
-                } else {
-                    palette.foreground
-                };
-                draw_label(
-                    item.dc,
-                    item.rect,
-                    &caption(item.window),
-                    palette.font,
-                    text,
-                    true,
-                );
+                ui::dialog_button(item, palette, wp == APPLY, palette.chrome);
+                return 1;
             }
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {

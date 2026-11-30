@@ -1,4 +1,5 @@
 use super::*;
+use resvg::tiny_skia;
 use std::collections::HashMap;
 use tiny_skia::{Paint as Ink, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -24,6 +25,16 @@ pub(super) enum Icon {
     Undo,
     Redo,
     Chevron,
+    Play,
+    Stop,
+    Record,
+    Cut,
+    Copy,
+    Paste,
+    Pitch,
+    Speed,
+    AudioInsert,
+    Component,
 }
 
 thread_local! {
@@ -195,6 +206,65 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             path.cubic_to(x(21.), 10., x(22.), 19., x(15.), 19.);
         }
         Icon::Chevron => lines(&[(4., 9.), (12., 17.), (20., 9.)]),
+        Icon::Play => {
+            filled = true;
+            lines(&[(7., 4.), (20., 12.), (7., 20.)]);
+            path.close();
+        }
+        Icon::Stop => {
+            filled = true;
+            path.push_rect(tiny_skia::Rect::from_xywh(5., 5., 14., 14.)?);
+        }
+        Icon::Record => {
+            filled = true;
+            path.push_circle(12., 12., 7.5);
+        }
+        Icon::Cut => {
+            lines(&[(9., 9.), (20., 20.)]);
+            lines(&[(9., 15.), (20., 4.)]);
+            path.push_circle(6.5, 6.5, 3.5);
+            path.push_circle(6.5, 17.5, 3.5);
+        }
+        Icon::Copy => {
+            lines(&[(14., 4.), (4., 4.), (4., 16.)]);
+            path.push_rect(tiny_skia::Rect::from_xywh(8., 8., 12., 12.)?);
+        }
+        Icon::Paste => {
+            lines(&[
+                (9., 5.),
+                (5., 5.),
+                (5., 21.),
+                (19., 21.),
+                (19., 5.),
+                (15., 5.),
+            ]);
+            path.push_rect(tiny_skia::Rect::from_xywh(9., 3., 6., 4.)?);
+            path.move_to(9., 12.);
+            path.line_to(15., 12.);
+            path.move_to(9., 16.);
+            path.line_to(15., 16.);
+        }
+        Icon::Pitch => {
+            lines(&[(11., 17.), (11., 4.), (18., 7.)]);
+            path.push_oval(tiny_skia::Rect::from_xywh(4., 14., 7., 6.)?);
+        }
+        Icon::Speed => {
+            lines(&[(12., 14.), (17., 9.)]);
+            path.move_to(5., 19.);
+            path.cubic_to(-1., 12., 4., 4., 12., 4.);
+            path.cubic_to(20., 4., 25., 12., 19., 19.);
+            path.line_to(5., 19.);
+        }
+        Icon::AudioInsert => {
+            lines(&[(3., 11.), (6., 11.), (8., 6.), (11., 17.), (13., 11.)]);
+            lines(&[(18., 8.), (18., 16.)]);
+            lines(&[(14., 12.), (22., 12.)]);
+        }
+        Icon::Component => {
+            lines(&[(7., 6.), (2., 12.), (7., 18.)]);
+            lines(&[(17., 6.), (22., 12.), (17., 18.)]);
+            lines(&[(13.5, 5.), (10.5, 19.)]);
+        }
     }
     if let Some(path) = path.finish() {
         if filled {

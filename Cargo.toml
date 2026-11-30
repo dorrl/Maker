@@ -14,6 +14,11 @@ yaml-rust2 = { version = "0.13", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 ego-tree = "0.11"
 
+[target.'cfg(windows)'.dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", default-features = false, features = ["full", "parsing"] }
+windows = { version = "0.62.2", features = ["Media_MediaProperties", "Media_Transcoding", "Storage_Streams", "Win32_Media_MediaFoundation", "Win32_System_WinRT"] }
+
 [profile.release]
 lto = true
 strip = true

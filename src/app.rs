@@ -1,20 +1,27 @@
 mod archive;
+mod audio_view;
 mod browser;
 mod build;
 mod chrome;
 mod data_view;
+mod diagnostics;
 mod dock;
 mod explorer;
 mod file_actions;
 mod git;
 mod gutter;
 mod highlight;
+mod icons;
 mod image_view;
+mod media_picker;
 mod motion;
 mod panes;
 mod preferences;
 mod session;
+mod swatches;
+mod tab_cache;
 mod terminal;
+mod ui;
 
 use crate::{
     i18n,
@@ -122,6 +129,7 @@ struct Paint {
     foreground: u32,
     muted: u32,
     accent: u32,
+    line_number: u32,
     background: Handle,
     panel: Handle,
     chrome: Handle,
@@ -132,6 +140,7 @@ struct Paint {
     accent_brush: Handle,
     thumb: Handle,
     font: Handle,
+    preview_font: Handle,
     gutter_font: Handle,
     gutter_cell_width: i32,
     gutter_width: i32,
@@ -147,8 +156,11 @@ struct Paint {
     border_rgb: u32,
     thumb_rgb: u32,
     thumb_hover_rgb: u32,
+    terminal_rgb: u32,
+    terminal_foreground: u32,
+    terminal_ansi: [Option<u32>; 16],
     icons: [u32; 6],
-    syntax_colors: [u32; 15],
+    syntax_colors: [u32; crate::theme::SYNTAX_COLOR_COUNT],
     diff_backgrounds: [u32; 2],
     dpi: i32,
 }
@@ -179,6 +191,7 @@ impl Paint {
             foreground,
             muted,
             accent,
+            line_number: colors.line_number(),
             background: brush(background),
             panel: brush(panel),
             chrome: brush(chrome),
@@ -189,6 +202,7 @@ impl Paint {
             accent_brush: brush(accent),
             thumb: brush(thumb),
             font: font(13 * dpi / 96),
+            preview_font: italic_font(13 * dpi / 96),
             gutter_font,
             gutter_cell_width: gutter_cell.x,
             gutter_width: gutter_cell.x * 8 + 14 * dpi / 96,
@@ -204,6 +218,9 @@ impl Paint {
             border_rgb: border,
             thumb_rgb: thumb,
             thumb_hover_rgb: thumb_hover,
+            terminal_rgb: colors.terminal_color("background"),
+            terminal_foreground: colors.terminal_color("foreground"),
+            terminal_ansi: colors.terminal_ansi(),
             icons,
             syntax_colors: colors.syntax(),
             diff_backgrounds: colors.diff_backgrounds(),
@@ -223,6 +240,7 @@ impl Paint {
             self.accent_brush,
             self.thumb,
             self.font,
+            self.preview_font,
             self.gutter_font,
             self.large_font,
             self.icon_font,
@@ -262,16 +280,21 @@ struct Document {
     encoding: Encoding,
     language: Language,
     dirty: bool,
+    transient: bool,
+    cached_text: Option<tab_cache::Text>,
     highlighting: Option<highlight::Highlighting>,
     highlight_pending: bool,
     colored_view: Option<Selection>,
     git_diff: Option<(PathBuf, bool)>,
+    syntax_errors: Option<(u64, Vec<Selection>)>,
+    syntax_check: Option<(u64, mpsc::Receiver<Vec<Selection>>)>,
     archive_member: Option<(PathBuf, PathBuf)>,
     browser: Option<browser::Browser>,
     response: bool,
     response_url: Option<String>,
     data_view: Option<data_view::View>,
     image: Option<image_view::View>,
+    audio: Option<audio_view::View>,
     build_buttons: build::Buttons,
 }
 
@@ -288,6 +311,7 @@ impl Document {
     fn source_visible(&self) -> bool {
         self.browser.is_none()
             && self.image.is_none()
+            && self.audio.is_none()
             && self.data_mode() == data_view::ViewMode::Raw
     }
 
@@ -296,7 +320,9 @@ impl Document {
     }
 
     fn modified(&self) -> bool {
-        if self.is_raster() {
+        if let Some(view) = &self.audio {
+            view.dirty()
+        } else if self.is_raster() {
             self.image
                 .as_ref()
                 .and_then(|view| view.raster.as_ref())
@@ -395,6 +421,7 @@ struct App {
     build_tools: build::Tools,
     chrome: chrome::Chrome,
     dock: dock::Dock,
+    audio_drop: Option<audio_view::DropLocation>,
     secondary_browser: Option<browser::Browser>,
     detached: bool,
     terminal: terminal::Panel,
@@ -497,8 +524,10 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
         if message.message == WM_MOUSEWHEEL {
             let hovered = window_from_screen_point(Point::packed(message.lparam));
             if unsafe {
-                GetDlgCtrlID(hovered) as usize == image_view::SURFACE
-                    && GetParent(hovered) == window
+                matches!(
+                    GetDlgCtrlID(hovered) as usize,
+                    image_view::SURFACE | audio_view::SURFACE
+                ) && GetParent(hovered) == window
             } {
                 message.window = hovered;
             }
@@ -525,7 +554,6 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
                 }
                 if ![
                     app.explorer.input,
-                    app.explorer.frame,
                     app.explorer.file,
                     app.explorer.folder,
                     app.list,
@@ -544,16 +572,18 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
             with_app(|app| app.refresh_terminal_cursor());
         }
         let used = if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-            image_view::picker_key(message.window, message.wparam as i32).unwrap_or_else(|| {
-                with_app(|app| {
-                    if preferences::has_focus(app.preferences_window, message.window) {
-                        preferences::keyboard(app.preferences_window, message.wparam as i32)
-                    } else {
-                        app.keyboard(message.window, message.wparam as i32)
-                    }
+            media_picker::key(message.window, message.wparam as i32)
+                .or_else(|| image_view::picker_key(message.window, message.wparam as i32))
+                .unwrap_or_else(|| {
+                    with_app(|app| {
+                        if preferences::has_focus(app.preferences_window, message.window) {
+                            preferences::keyboard(app.preferences_window, message.wparam as i32)
+                        } else {
+                            app.keyboard(message.window, message.wparam as i32)
+                        }
+                    })
+                    .unwrap_or(false)
                 })
-                .unwrap_or(false)
-            })
         } else {
             false
         };
@@ -590,12 +620,24 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
         return 0;
     }
     match message {
+        diagnostics::READY => {
+            with_app(|app| app.complete_syntax_check(wp as Handle));
+            return 0;
+        }
+        swatches::OPEN => {
+            swatches::open(window, wp as Handle, Point::packed(lp));
+            return 0;
+        }
         data_view::READY => {
             with_app(|app| app.complete_data_view(wp as Handle));
             return 0;
         }
         image_view::READY => {
             with_app(|app| app.complete_image(wp as Handle));
+            return 0;
+        }
+        audio_view::READY => {
+            with_app(|app| app.complete_audio(wp as Handle));
             return 0;
         }
         data_view::TOGGLE => {
@@ -640,11 +682,21 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             with_app(|app| app.cancel_explorer_edit(false));
             return 0;
         }
-        0x0006 if wp & 0xffff == 0 => {
-            with_app(|app| app.close_menu(false));
+        0x0006 => {
+            with_app(|app| {
+                if wp & 0xffff == 0 {
+                    app.close_menu(false);
+                    app.release_audio_output();
+                } else {
+                    app.queue_audio_output();
+                }
+            });
         }
         WM_DESTROY => {
-            with_app(App::clear_dock);
+            with_app(|app| {
+                app.clear_dock();
+                app.release_audio_output();
+            });
             unsafe { PostQuitMessage(0) };
             return 0;
         }
@@ -691,6 +743,9 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
         WM_COMMAND => {
             let id = wp & 0xffff;
             let event = (wp >> 16) as u16;
+            if matches!(id, EDITOR | data_view::PRETTY_EDITOR) && event == EN_CHANGE {
+                swatches::invalidate(lp);
+            }
             with_app(|app| app.on_command(id, event, lp));
             return 0;
         }
@@ -716,18 +771,31 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                 SEARCH_TIMER => app.check_search(),
                 browser::TIMER => app.start_browser_searches(),
                 terminal::TIMER => app.terminal_tick(),
+                audio_view::TIMER => app.audio_tick(),
+                audio_view::OUTPUT_TIMER => app.audio_output_tick(),
                 archive::TIMER => app.archive_tick(),
                 session::TIMER => {
-                    let _ = app.save_session();
+                    if !app.audio_is_playing() {
+                        let _ = app.save_session();
+                    }
                 }
                 git::TIMER => app.git_tick(),
+                tab_cache::TIMER => app.suspend_hidden_tabs(),
                 _ => {}
             });
             return 0;
         }
         WM_DROPFILES => {
-            let paths = dropped_files(wp as Handle);
-            with_app(|app| app.open_paths(paths));
+            let (paths, point) = dropped_files(wp as Handle);
+            with_app(|app| {
+                if let Some(result) = point.and_then(|point| app.drop_audio_files(point, &paths)) {
+                    if let Err(error) = result {
+                        app.show_error(error);
+                    }
+                } else {
+                    app.open_paths(paths);
+                }
+            });
             return 0;
         }
         WM_ERASEBKGND => return 1,
@@ -806,7 +874,11 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                     | git::FETCH
                     | git::PULL
                     | git::PUSH => (palette.panel, palette.panel_rgb, palette.foreground),
+                    git::MESSAGE => (palette.background, palette.editor_rgb, palette.foreground),
                     _ if message == WM_CTLCOLORBTN => {
+                        (palette.control, palette.control_rgb, palette.foreground)
+                    }
+                    _ if message == WM_CTLCOLOREDIT => {
                         (palette.control, palette.control_rgb, palette.foreground)
                     }
                     browser::QUERY_ID => (palette.control, palette.control_rgb, palette.foreground),
@@ -896,6 +968,11 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                         with_app(|app| app.paint_graph_row(item, palette))
                             .unwrap_or_else(|| fill(item.dc, item.rect, palette.panel));
                     }
+                    audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON
+                    | audio_view::PITCH_LABEL
+                    | audio_view::SPEED_LABEL => {
+                        audio_view::paint_control(item, palette);
+                    }
                     id => {
                         let toolbar = BUTTONS.iter().any(|button| button.0 == id);
                         let mode = (data_view::FIRST_MODE..=data_view::LAST_MODE).contains(&id);
@@ -916,21 +993,11 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                             palette.control_rgb
                         };
                         let tint = chrome::button_tint(item, palette, base, active);
-                        if toolbar
-                            || matches!(
-                                id,
-                                browser::WORK_FOLDER | browser::OPEN_FILE | browser::RECENT_FILE
-                            )
-                        {
-                            fill(
-                                item.dc,
-                                item.rect,
-                                if toolbar {
-                                    palette.chrome
-                                } else {
-                                    palette.background
-                                },
-                            );
+                        if matches!(
+                            id,
+                            browser::WORK_FOLDER | browser::OPEN_FILE | browser::RECENT_FILE
+                        ) {
+                            fill(item.dc, item.rect, palette.background);
                             fill_rounded(item.dc, item.rect, (5 * palette.dpi / 96).max(1), tint);
                         } else {
                             fill_color(item.dc, item.rect, tint);
@@ -985,15 +1052,7 @@ impl App {
             chrome::watch_control(control, true);
             Ok(control)
         };
-        let input = |id| {
-            child(
-                window,
-                id,
-                "EDIT",
-                "",
-                WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-            )
-        };
+        let input = |id| ui::input(window, id, "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL);
         let toolbar = BUTTONS
             .iter()
             .map(|&(id, label, size)| Ok((button(id, i18n::text(label))?, size)))
@@ -1007,6 +1066,7 @@ impl App {
             build_tools: build::Tools::new(),
             chrome: chrome::Chrome::new(window)?,
             dock: dock::Dock::new(window)?,
+            audio_drop: None,
             secondary_browser: None,
             detached: false,
             terminal: terminal::Panel::new(window)?,
@@ -1086,8 +1146,15 @@ impl App {
     }
 
     fn layout(&mut self) {
+        let visible: Vec<_> = self.visible_documents().collect();
+        for index in visible {
+            if let Err(error) = self.wake_tab(index) {
+                self.report(&error.to_string());
+            }
+        }
         self.layout_geometry();
         self.update_image_status();
+        self.update_audio_status();
         self.refresh_tab();
         for group in self.editor_groups() {
             repaint(self.editor_panes[group].gutter);
@@ -1324,6 +1391,7 @@ impl App {
         self.layout_browsers();
         self.layout_data_panels();
         self.layout_images();
+        self.layout_audio();
         let location_width = self.px(335).min(width / 2);
         let margin = self.px(10);
         place(
@@ -1665,6 +1733,7 @@ impl App {
         let previous = PAINT.replace(Some(paint));
         self.chrome.tips.colors(paint.menu_rgb, paint.foreground);
         image_view::refresh_picker();
+        media_picker::refresh();
         for control in self
             .git
             .controls()
@@ -1747,6 +1816,9 @@ impl App {
                     if let Some(view) = &doc.image {
                         return Some(view.surface);
                     }
+                    if let Some(view) = &doc.audio {
+                        return Some(view.surface);
+                    }
                     let mode = doc.data_mode();
                     if mode == data_view::ViewMode::Raw {
                         return None;
@@ -1794,6 +1866,18 @@ impl App {
         encoding: Encoding,
         image: Option<image_view::View>,
     ) -> io::Result<()> {
+        self.add_document_with_media(path, label, code, encoding, image, None)
+    }
+
+    fn add_document_with_media(
+        &mut self,
+        path: Option<PathBuf>,
+        label: String,
+        code: &str,
+        encoding: Encoding,
+        image: Option<image_view::View>,
+        audio: Option<audio_view::View>,
+    ) -> io::Result<()> {
         let editor = child(
             self.window,
             EDITOR,
@@ -1810,12 +1894,13 @@ impl App {
                 | ES_DISABLENOSCROLL,
         )?;
         chrome::watch_control(editor, false);
+        swatches::enable(editor);
         send(editor, EM_EXLIMITTEXT, 0, 64 * 1024 * 1024);
         send(editor, EM_SETUNDOLIMIT, 128, 0);
         set_editor_text(editor, code);
         send(editor, EM_EMPTYUNDOBUFFER, 0, 0);
         send(editor, EM_SETMODIFY, 0, 0);
-        if image.as_ref().is_some_and(|view| !view.svg) {
+        if audio.is_some() || image.as_ref().is_some_and(|view| !view.svg) {
             send(editor, EM_SETREADONLY, 1, 0);
         }
         send(
@@ -1826,14 +1911,16 @@ impl App {
         );
         let language = path
             .as_deref()
+            .filter(|_| audio.is_none())
             .map(Language::from_path)
             .unwrap_or(Language::Plain);
         let index = self.documents.len();
         let build_buttons = self.build_tools.buttons(path.as_deref());
-        let dirty = image
-            .as_ref()
-            .and_then(|view| view.raster.as_ref())
-            .is_some_and(image_view::Raster::dirty);
+        let dirty = audio.as_ref().is_some_and(audio_view::View::dirty)
+            || image
+                .as_ref()
+                .and_then(|view| view.raster.as_ref())
+                .is_some_and(image_view::Raster::dirty);
         self.documents.push(Document {
             editor,
             group: self.active_group(),
@@ -1843,16 +1930,21 @@ impl App {
             encoding,
             language,
             dirty,
+            transient: false,
+            cached_text: None,
             highlighting: None,
             highlight_pending: false,
             colored_view: None,
             git_diff: None,
+            syntax_errors: None,
+            syntax_check: None,
             archive_member: None,
             browser: None,
             response: false,
             response_url: None,
             data_view: None,
             image,
+            audio,
             build_buttons,
         });
         self.format(index, true);
@@ -1863,6 +1955,51 @@ impl App {
 
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
         self.open_path_with_svg_preview(path, true)
+    }
+
+    fn preview_path(&mut self, path: &Path, svg: bool) -> io::Result<()> {
+        let path = std::path::absolute(path)?;
+        let group = self.active_group();
+        let previous = self
+            .documents
+            .iter()
+            .find(|doc| doc.group == group && doc.transient)
+            .map(|doc| doc.editor);
+        let already_open = self.find_open_path(&path).is_some();
+        self.open_path_with_svg_preview(&path, svg)?;
+        let Some(index) = self.active.filter(|&index| {
+            self.documents[index].group == group
+                && self.documents[index]
+                    .path
+                    .as_deref()
+                    .is_some_and(|open| same_path(open, &path))
+        }) else {
+            return Ok(());
+        };
+        if !already_open {
+            self.documents[index].transient = true;
+        }
+        let current = self.documents[index].editor;
+        if let Some(index) = self
+            .documents
+            .iter()
+            .position(|doc| Some(doc.editor) == previous && doc.editor != current)
+        {
+            let doc = &self.documents[index];
+            if doc.modified() || doc.audio.as_ref().is_some_and(audio_view::View::busy) {
+                self.pin_tab(index);
+            } else {
+                self.remove_document(index, false);
+            }
+        }
+        self.refresh_tab();
+        Ok(())
+    }
+
+    fn pin_tab(&mut self, index: usize) {
+        if std::mem::take(&mut self.documents[index].transient) {
+            self.refresh_tab();
+        }
     }
 
     fn open_path_with_svg_preview(&mut self, path: &Path, svg_preview: bool) -> io::Result<()> {
@@ -1884,6 +2021,16 @@ impl App {
             .into_owned();
         if image_view::is_raster(&path) {
             return self.add_raster_document(path, label);
+        }
+        if audio_view::supported(&path) {
+            let wave = audio_view::open(&path)?;
+            return self.add_audio_document(
+                Some(path),
+                label,
+                wave,
+                false,
+                audio_view::Cursor::default(),
+            );
         }
         let (code, encoding) = text::read(&path)?;
         if code.len() > 64 * 1024 * 1024 {
@@ -1931,11 +2078,18 @@ impl App {
     }
 
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        let single = paths.len() == 1;
         for path in paths {
             let result = if path.is_dir() {
                 self.load_folder(path)
+            } else if single {
+                self.preview_path(&path, true)
             } else {
-                self.open_path(&path)
+                self.open_path(&path).map(|()| {
+                    if let Some(index) = self.active {
+                        self.pin_tab(index);
+                    }
+                })
             };
             if let Err(error) = result {
                 self.show_error(error);
@@ -1944,6 +2098,10 @@ impl App {
     }
 
     fn activate(&mut self, index: usize, focus: bool) {
+        if let Err(error) = self.wake_tab(index) {
+            self.report(&error.to_string());
+            return;
+        }
         let previous = self.active;
         if previous.is_none() {
             self.report("");
@@ -1964,10 +2122,14 @@ impl App {
         self.tab_reveal(index);
         self.animate_editor_tabs(previous, Some(index));
         self.update_status();
+        if previous != Some(index) {
+            self.queue_audio_output();
+        }
         if focus {
             self.focus_editor();
         }
         self.queue_session_save();
+        self.schedule_tab_cache();
     }
 
     fn refresh_tab(&self) {
@@ -1983,6 +2145,8 @@ impl App {
                 title(self.location, &view.base().display().to_string());
             } else if let Some(view) = &document.image {
                 title(self.location, &view.status(self.dpi));
+            } else if document.audio.is_some() {
+                self.update_audio_status();
             } else if document.data_mode() != data_view::ViewMode::Raw {
                 let mode = match document.data_mode() {
                     data_view::ViewMode::Markdown => i18n::text("image.preview"),
@@ -2044,9 +2208,11 @@ impl App {
     }
 
     fn format(&mut self, index: usize, full: bool) {
+        self.refresh_syntax_errors(index, full);
         let document = &mut self.documents[index];
         let editor = document.editor;
         if full {
+            swatches::invalidate(editor);
             let padding = (7 * self.dpi / 96) as isize;
             send(editor, EM_SETMARGINS, 3, padding | padding << 16);
             send(
@@ -2126,7 +2292,18 @@ impl App {
                 || editor_text(editor),
                 |range| editor_range(editor, range.start, range.end),
             );
-            highlight::Highlighting::new(code, document.language)
+            if document
+                .path
+                .as_deref()
+                .and_then(Path::extension)
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("jsx")
+                })
+            {
+                highlight::Highlighting::jsx(code, document.language)
+            } else {
+                highlight::Highlighting::new(code, document.language)
+            }
         });
         let reset = full || previous.is_none();
         let offset = region.map_or(0, |range| range.start);
@@ -2235,6 +2412,11 @@ impl App {
     }
 
     fn save_document(&mut self, index: usize, save_as: bool) -> io::Result<bool> {
+        self.wake_tab(index)?;
+        self.pin_tab(index);
+        if self.documents[index].audio.is_some() {
+            return self.save_audio(index, save_as);
+        }
         self.commit_tree_edit(index)?;
         self.sync_pretty_to_source(index);
         let document = &self.documents[index];
@@ -2299,6 +2481,9 @@ impl App {
             .path
             .as_ref()
             .is_none_or(|open| !same_path(open, &path));
+        if audio_view::supported(&path) && !raster {
+            return self.save_blank_audio(index, path);
+        }
         let blank_view = if document.path.is_none() && !raster && editor_size(editor) == 0 {
             if image_view::is_svg(&path) {
                 Some(image_view::View::svg(self.window)?)
@@ -2375,6 +2560,10 @@ impl App {
     }
 
     fn confirm_document(&mut self, index: usize) -> bool {
+        if let Err(error) = self.finish_audio(index) {
+            self.show_error(error);
+            return false;
+        }
         if let Err(error) = self.commit_tree_edit(index) {
             self.show_error(error);
             return false;
@@ -2383,10 +2572,9 @@ impl App {
         if !document.modified() {
             return true;
         }
-        match message(
+        match ui::prompt(
             self.window,
             &crate::i18n::message("ui.save.changes.to", std::slice::from_ref(&document.label)),
-            "Maker",
             MB_YESNOCANCEL | MB_ICONWARNING,
         ) {
             6 => match self.save_document(index, false) {
@@ -2422,7 +2610,9 @@ impl App {
         let strip = self.chrome.tab_handle(self.documents[index].group);
         let closing_cell = self.tab_cell(index);
         self.clear_tab_motion();
-        let document = self.documents.remove(index);
+        let mut document = self.documents.remove(index);
+        media_picker::close_for(document.editor);
+        let audio_closed = document.audio.take().is_some();
         self.dock.forget_window_move(document.editor);
         if remember && let Some(path) = document.path {
             self.recently_closed.push(path);
@@ -2464,6 +2654,9 @@ impl App {
         }
         if let Some(cell) = closing_cell {
             motion::close_tab(self.window, strip, cell);
+        }
+        if audio_closed {
+            self.queue_audio_output();
         }
     }
 
@@ -2700,7 +2893,11 @@ impl App {
                     )
                 }
             };
-            list_entry(self.list, &label, (depth << 8) | icon);
+            list_entry(
+                self.list,
+                &label,
+                (depth << 8) | icon | self.explorer_badge(item),
+            );
         }
         if !items.is_empty() {
             if self.is_tree() {
@@ -2719,6 +2916,30 @@ impl App {
         !self.git.open
             && !self.showing_issues
             && !matches!(self.mode, Some(Mode::Quick | Mode::Workspace))
+    }
+
+    fn explorer_badge(&self, item: &ListItem) -> usize {
+        let (path, folder) = match item {
+            ListItem::File(path, Some(_)) | ListItem::Archive { path, .. } => (path, false),
+            ListItem::Folder { path, .. } => (path, true),
+            _ => return 0,
+        };
+        (usize::from(self.git.file_badge(path, folder)) << 16) | (usize::from(folder) << 24)
+    }
+
+    fn update_explorer_badges(&self) {
+        if !self.is_tree() {
+            return;
+        }
+        // Update the owner-draw data in place so selection and scroll stay put.
+        for (row, item) in self.list_items.iter().enumerate() {
+            let old = send(self.list, LB_GETITEMDATA, row, 0);
+            let next = (old & 0xffff) | self.explorer_badge(item) as isize;
+            if old >= 0 && next != old {
+                send(self.list, LB_SETITEMDATA, row, next);
+            }
+        }
+        repaint(self.list);
     }
 
     fn remember_tree_focus(&mut self, row: usize, path: PathBuf) {
@@ -2845,13 +3066,13 @@ impl App {
                 if self.mode == Some(Mode::Quick) {
                     self.clear_mode();
                 }
-                self.open_path(&path)?;
+                self.preview_path(&path, true)?;
             }
             ListItem::Match {
                 path, line, column, ..
             } => {
                 let (path, line, column) = (path.clone(), *line, *column);
-                self.open_path_with_svg_preview(&path, false)?;
+                self.preview_path(&path, false)?;
                 self.jump_line(line, column);
             }
             ListItem::Issue { index, .. } => {
@@ -3386,6 +3607,9 @@ impl App {
 
     fn update_document_dirty(&mut self, index: usize) {
         let dirty = self.documents[index].modified();
+        if dirty {
+            self.pin_tab(index);
+        }
         if self.documents[index].dirty != dirty {
             self.documents[index].dirty = dirty;
             self.refresh_tab();
@@ -3416,6 +3640,14 @@ impl App {
 
     fn on_command(&mut self, id: usize, event: u16, sender: Handle) {
         match (id, event) {
+            (audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON, 0) => {
+                self.audio_command(sender, id)
+            }
+            (audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON, 6)
+            | (audio_view::PITCH | audio_view::SPEED, EN_SETFOCUS) => self.focus_audio(sender),
+            (audio_view::PITCH_LABEL | audio_view::SPEED_LABEL, 0) => {
+                self.focus_audio_field(sender)
+            }
             (data_view::PRETTY_EDITOR, EN_CHANGE) => self.pretty_changed(sender),
             (data_view::EDIT_VALUE, 0) => self.edit_selected_tree_value(sender),
             (data_view::TREE, 4)
@@ -3459,7 +3691,7 @@ impl App {
             {
                 self.dismiss_completion();
             }
-            (EDITOR | data_view::PRETTY_EDITOR, EN_VSCROLL) => {
+            (EDITOR | data_view::PRETTY_EDITOR, EN_HSCROLL | EN_VSCROLL) => {
                 chrome::queue_scroll_sync(self.window, sender)
             }
             (EDITOR, EN_SETFOCUS) => {
@@ -3555,6 +3787,7 @@ impl App {
             | terminal::CLOSE_SPLIT
             | terminal::CLOSE_TAB => self.terminal_command(id)?,
             NEW => self.new_document()?,
+            audio_view::NEW_AUDIO => self.new_audio()?,
             WELCOME_NEW => self.new_document()?,
             NEW_WINDOW => {
                 self.new_window_sender()?
@@ -3583,7 +3816,13 @@ impl App {
             }
             SAVE_ALL => {
                 for index in 0..self.documents.len() {
-                    if self.documents[index].dirty && !self.save_document(index, false)? {
+                    if (self.documents[index].dirty
+                        || self.documents[index]
+                            .audio
+                            .as_ref()
+                            .is_some_and(audio_view::View::busy))
+                        && !self.save_document(index, false)?
+                    {
                         break;
                     }
                 }
@@ -3705,6 +3944,7 @@ impl App {
             FILE_MENU => &[
                 (browser::NEW_TAB, crate::i18n::text("ui.new.tab_2")),
                 (NEW, crate::i18n::text("ui.new.file_2")),
+                (audio_view::NEW_AUDIO, i18n::text("audio.new")),
                 (NEW_WINDOW, crate::i18n::text("ui.new.window")),
                 (OPEN, crate::i18n::text("ui.open.file_2")),
                 (FOLDER, crate::i18n::text("ui.open.folder")),
@@ -3953,6 +4193,9 @@ impl App {
         if self.keyboard_image(target, key, ctrl, shift, alt) {
             return true;
         }
+        if self.keyboard_audio(target, key, ctrl, shift, alt) {
+            return true;
+        }
         if self.pending_chord && !matches!(key, 0x10..=0x12) {
             self.pending_chord = false;
             let command = match key {
@@ -4140,7 +4383,7 @@ impl App {
             .iter()
             .map(|&(handle, _)| handle)
             .collect::<Vec<_>>();
-        controls.insert(controls.len().saturating_sub(1), self.open_anything);
+        controls.push(self.open_anything);
         if let Some(mode) = self.mode {
             controls.push(self.query);
             if mode == Mode::Replace {
@@ -4185,6 +4428,8 @@ impl App {
                     controls.extend(view.keyboard_controls());
                 } else if let Some(view) = &doc.image {
                     controls.push(view.surface);
+                } else if let Some(view) = &doc.audio {
+                    controls.extend(view.keyboard_controls());
                 } else if doc.data_mode() != data_view::ViewMode::Raw {
                     if let Some(view) = doc.data_view.as_ref() {
                         controls.extend(view.keyboard_controls());
@@ -4280,7 +4525,7 @@ impl App {
 }
 
 fn report_error(window: Handle, error: &str) {
-    message(window, error, "Maker", MB_ICONERROR);
+    ui::prompt(window, error, MB_ICONERROR);
 }
 fn relative<'a>(path: &'a Path, root: Option<&Path>) -> std::borrow::Cow<'a, str> {
     root.and_then(|base| path.strip_prefix(base).ok())
@@ -4319,6 +4564,55 @@ fn caret_position(editor: Handle, wrapped: bool) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_file_previews_replace_each_other_and_keep_pinned_tabs() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerFilePreviewTest";
+        setup(class, window_proc)?;
+        chrome::register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let paths = ["one", "two", "three", "four"]
+            .map(|name| std::env::temp_dir().join(format!("maker-preview-{nonce}-{name}.txt")));
+        for path in &paths {
+            fs::write(path, "preview")?;
+        }
+        let [one, two, three, four] = &paths;
+        app.preview_path(one, true)?;
+        assert!(app.documents[0].transient);
+        assert!(
+            app.preview_path(&four.with_extension("missing"), true)
+                .is_err()
+        );
+        assert!(app.find_open_path(one).is_some());
+        app.preview_path(two, true)?;
+        assert!(app.find_open_path(one).is_none());
+        assert_eq!(app.documents.len(), 1);
+        app.insert(app.documents[0].editor, "edit ");
+        assert!(!app.documents[0].transient);
+        app.preview_path(three, true)?;
+        app.pin_tab(1);
+        app.preview_path(four, true)?;
+        assert_eq!(app.documents.len(), 3);
+        assert!(app.find_open_path(two).is_some() && app.find_open_path(three).is_some());
+        assert!(app.documents[2].transient);
+        assert_eq!(chrome::file_icon(Some(Path::new("a.MP3"))), 20);
+        assert_ne!(
+            chrome::file_icon(Some(Path::new("view.tsx"))),
+            chrome::file_icon(Some(Path::new("view.ts")))
+        );
+        unsafe { DestroyWindow(window) };
+        for path in paths {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_editor_keeps_unicode_selection_and_undo_after_recoloring() -> io::Result<()> {
@@ -4494,6 +4788,9 @@ mod tests {
         app.verify_editable_data_views()?;
         markdown_preview_keeps_unsaved_source(&mut app)?;
         image_tabs_keep_source_and_files(&mut app)?;
+        app.verify_audio_editing()?;
+        app.verify_audio_drag()?;
+        app.verify_media_picker()?;
         tab_and_drop_motion_preserve_layout(&mut app)?;
         app.verify_editor_tab_drag()?;
         app.verify_terminal_file_links()?;
@@ -4541,11 +4838,20 @@ mod tests {
             let settings = relative_rect(settings, app.window);
             let menu = relative_rect(app.toolbar[app.toolbar.len() - 2].0, app.window);
             assert!(
-                search.left > menu.right && search.right < settings.left && settings.right <= width
+                settings.left > menu.right && search.left > settings.right && search.right <= width
             );
             search.width()
         };
         let regular = bounds(app.window).width();
+        let original_settings_left = app.px(8)
+            + app.toolbar[..app.toolbar.len() - 1]
+                .iter()
+                .map(|&(_, size)| app.px(size + 2))
+                .sum::<i32>();
+        assert_eq!(
+            relative_rect(settings, app.window).left,
+            original_settings_left
+        );
         let wide = header_size(app, regular);
         let compact = app.px(420);
         app.layout_workbench_header(compact);
@@ -4661,6 +4967,23 @@ mod tests {
         assert!(app.keyboard_image(surface, 0x5a, true, false, false));
         assert!(!app.documents[raster].modified());
 
+        let attachment = image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 40, 80, 160]));
+        app.begin_image_insert(raster, attachment.clone())?;
+        assert!(!app.image_down(surface, from, false)?);
+        app.image_up(surface)?;
+        assert!(!app.documents[raster].modified());
+        assert!(app.cancel_image_insert(surface));
+        assert!(!app.cancel_image_insert(surface));
+        assert!(!app.documents[raster].modified());
+
+        app.begin_image_insert(raster, attachment.clone())?;
+        assert!(!app.image_down(surface, from, false)?);
+        assert!(!app.documents[raster].modified());
+        assert!(!app.image_down(surface, to, false)?);
+        assert!(app.documents[raster].modified());
+        assert!(app.keyboard_image(surface, 0x5a, true, false, false));
+        assert!(!app.documents[raster].modified());
+
         let source = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 40"><rect width="64" height="40"/></svg>"#;
         let svg = png.with_extension("SVG");
         fs::write(&svg, source)?;
@@ -4695,6 +5018,21 @@ mod tests {
         let svg_editor = app.documents[index].editor;
         assert!(editor_text(svg_editor).contains("<path d="));
         assert!(app.documents[index].modified());
+        assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
+        assert_eq!(editor_text(svg_editor), source);
+
+        app.begin_image_insert(index, attachment)?;
+        assert!(!app.image_down(initial_svg, start, false)?);
+        assert_eq!(editor_text(svg_editor), source);
+        assert!(!app.image_down(
+            initial_svg,
+            Point {
+                x: start.x + 15,
+                y: start.y + 15,
+            },
+            false,
+        )?);
+        assert!(editor_text(svg_editor).contains("<image "));
         assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
         assert_eq!(editor_text(svg_editor), source);
         assert!(app.save_document(index, false)?);

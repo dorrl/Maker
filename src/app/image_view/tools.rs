@@ -24,11 +24,66 @@ pub(super) struct Controls {
     tool: Tool,
     style: Style,
     pub gesture: Option<Gesture>,
-    asset: Option<RgbaImage>,
+    insertion: Option<Insertion>,
     shape: Tool,
     hover: Option<Button>,
     selected: Option<Region>,
     pub(super) selection_drag: Option<SelectionDrag>,
+}
+
+struct Insertion {
+    image: RgbaImage,
+    preview: AlphaBitmap,
+    anchor: Option<Position>,
+    corner: Option<Position>,
+}
+
+impl Insertion {
+    fn new(image: RgbaImage) -> io::Result<Self> {
+        let side = image.width().max(image.height());
+        let thumbnail = if side > 768 {
+            let scale = |dimension: u32| (dimension * 768 / side).max(1);
+            std::borrow::Cow::Owned(image::imageops::thumbnail(
+                &image,
+                scale(image.width()),
+                scale(image.height()),
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(&image)
+        };
+        let pixels = raster_pixels(thumbnail.dimensions(), thumbnail.as_raw().clone());
+        let preview = AlphaBitmap::new(pixels.width, pixels.height, &pixels.bgra)?;
+        Ok(Self {
+            image,
+            preview,
+            anchor: None,
+            corner: None,
+        })
+    }
+
+    fn region(&self, raster: bool) -> Option<Region> {
+        let anchor = self.anchor?;
+        let corner = self.corner?;
+        let (mut dx, mut dy) = (corner.0 - anchor.0, corner.1 - anchor.1);
+        if raster {
+            dx = dx.floor();
+            dy = dy.floor();
+        }
+        if dx <= 0.0 || dy <= 0.0 {
+            return None;
+        }
+        let (w, h) = (
+            f64::from(self.image.width()),
+            f64::from(self.image.height()),
+        );
+        let scale = (dx / w).min(dy / h);
+        let (mut width, mut height) = (w * scale, h * scale);
+        if raster {
+            width = width.round().clamp(1.0, dx);
+            height = height.round().clamp(1.0, dy);
+        }
+        Region::between(anchor, (anchor.0 + width, anchor.1 + height))
+    }
 }
 
 pub(super) struct SelectionDrag {
@@ -64,7 +119,7 @@ impl Default for Controls {
             tool: Tool::Brush,
             style: Style::default(),
             gesture: None,
-            asset: None,
+            insertion: None,
             shape: Tool::Rectangle,
             hover: None,
             selected: None,
@@ -344,7 +399,70 @@ impl View {
         let Some(region) = region else {
             return;
         };
-        let rect = Self::region_rect(region, target, size);
+        Self::paint_region_outline(dc, area, Self::region_rect(region, target, size));
+    }
+
+    pub(super) fn paint_insertion(
+        &self,
+        dc: Handle,
+        area: Rect,
+        target: Rect,
+        size: Position,
+        palette: Paint,
+    ) {
+        let Some(insertion) = &self.tools.insertion else {
+            return;
+        };
+        if let Some(region) = insertion.region(!self.svg) {
+            let rect = Self::region_rect(region, target, size);
+            let mut clip = area;
+            if let Some(selected) = self.tools.selected.filter(|_| !self.svg) {
+                let selected = Self::region_rect(selected, target, size);
+                clip = Rect {
+                    left: clip.left.max(selected.left),
+                    top: clip.top.max(selected.top),
+                    right: clip.right.min(selected.right),
+                    bottom: clip.bottom.min(selected.bottom),
+                };
+            }
+            insertion
+                .preview
+                .draw_clipped(dc, rect, clip, self.tools.style.color[3]);
+            Self::paint_region_outline(dc, area, rect);
+        } else if let Some(anchor) = insertion.anchor {
+            let pixel = Self::region_rect(
+                Region {
+                    low: anchor,
+                    high: anchor,
+                },
+                target,
+                size,
+            );
+            if area.has(Point {
+                x: pixel.left,
+                y: pixel.top,
+            }) {
+                let length = (6 * palette.dpi / 96).max(2);
+                let x = pixel.left - length;
+                let y = pixel.top - length;
+                fill_color(
+                    dc,
+                    Rect::from_size(x, pixel.top, 2 * length + 1, 1),
+                    palette.accent,
+                );
+                fill_color(
+                    dc,
+                    Rect::from_size(pixel.left, y, 1, 2 * length + 1),
+                    palette.accent,
+                );
+            }
+        }
+    }
+
+    fn paint_region_outline(dc: Handle, area: Rect, rect: Rect) {
+        if rect.width() == 0 || rect.height() == 0 {
+            return;
+        }
         let dash = |horizontal, fixed, low: i32, high: i32| {
             let (min, max, first, last) = if horizontal {
                 (area.left, area.right, area.top, area.bottom)
@@ -500,8 +618,22 @@ impl App {
                     .at(bounds(surface), dpi, view.svg, point)
                     .map(|(button, _)| button)
             });
-            if view.tools.hover != button {
-                view.tools.hover = button;
+            let mut changed = view.tools.hover != button;
+            view.tools.hover = button;
+            if view
+                .tools
+                .insertion
+                .as_ref()
+                .is_some_and(|insertion| insertion.anchor.is_some())
+            {
+                let corner = point
+                    .filter(|&point| view.canvas(bounds(surface), dpi).has(point))
+                    .and_then(|point| view.image_position(point, dpi, false));
+                let insertion = view.tools.insertion.as_mut().unwrap();
+                changed |= insertion.corner != corner;
+                insertion.corner = corner;
+            }
+            if changed {
                 repaint(surface);
             }
         }
@@ -546,10 +678,19 @@ impl App {
         if !view.svg && view.raster.is_none() {
             return Ok(false);
         }
-        let Some(point) = view.image_position(point, self.dpi, true) else {
+        let sizing = view
+            .tools
+            .insertion
+            .as_ref()
+            .is_some_and(|insertion| insertion.anchor.is_some());
+        let Some(point) = view.image_position(point, self.dpi, !sizing) else {
             return Ok(false);
         };
         let tool = view.tools.tool;
+        if tool == Tool::Insert {
+            self.image_insert_click(index, point)?;
+            return Ok(false);
+        }
         if tool == Tool::Select {
             let moving = view.tools.selected.filter(|region| region.contains(point));
             view.tools.selection_drag = Some(SelectionDrag {
@@ -565,14 +706,121 @@ impl App {
             style: view.tools.style,
             points: vec![point],
         });
-        if matches!(tool, Tool::Fill | Tool::Pick | Tool::Insert)
-            || view.svg && tool == Tool::Eraser
-        {
+        if matches!(tool, Tool::Fill | Tool::Pick) || view.svg && tool == Tool::Eraser {
             self.image_up(surface)?;
             return Ok(false);
         }
         repaint(surface);
         Ok(true)
+    }
+
+    pub(in crate::app) fn begin_image_insert(
+        &mut self,
+        index: usize,
+        image: RgbaImage,
+    ) -> io::Result<()> {
+        let insertion = Insertion::new(image)?;
+        let view = self.documents[index].image.as_mut().unwrap();
+        view.tools.insertion = Some(insertion);
+        view.tools.tool = Tool::Insert;
+        self.report(i18n::text("image.insert.place"));
+        self.prepare_image_edit(index);
+        Ok(())
+    }
+
+    pub(in crate::app) fn insert_image_file(
+        &mut self,
+        index: usize,
+        path: &Path,
+    ) -> io::Result<()> {
+        self.begin_image_insert(index, load_asset(path)?)
+    }
+
+    fn image_insert_click(&mut self, index: usize, point: Position) -> io::Result<()> {
+        let doc = &mut self.documents[index];
+        let view = doc.image.as_mut().unwrap();
+        let Some(insertion) = &mut view.tools.insertion else {
+            return Ok(());
+        };
+        let surface = view.surface;
+        if insertion.anchor.is_none() {
+            insertion.anchor = Some(if view.svg {
+                point
+            } else {
+                (point.0.floor(), point.1.floor())
+            });
+            self.report(i18n::text("image.insert.size"));
+            repaint(surface);
+            return Ok(());
+        }
+        insertion.corner = Some(point);
+        repaint(surface);
+        let Some(region) = insertion.region(!view.svg) else {
+            return Ok(());
+        };
+        let width = (region.high.0 - region.low.0).round().max(1.0) as u32;
+        let height = (region.high.1 - region.low.1).round().max(1.0) as u32;
+        let (sample_w, sample_h) = if view.svg {
+            (
+                width.min(insertion.image.width()),
+                height.min(insertion.image.height()),
+            )
+        } else {
+            (width, height)
+        };
+        let image = if insertion.image.dimensions() == (sample_w, sample_h) {
+            std::borrow::Cow::Borrowed(&insertion.image)
+        } else {
+            std::borrow::Cow::Owned(image::imageops::resize(
+                &insertion.image,
+                sample_w,
+                sample_h,
+                image::imageops::FilterType::Triangle,
+            ))
+        };
+        if view.svg {
+            let Some(preview) = &view.preview else {
+                return Ok(());
+            };
+            let gesture = Gesture {
+                tool: Tool::Insert,
+                style: view.tools.style,
+                points: vec![region.low, region.high],
+            };
+            let source = editor_text(doc.editor);
+            if let Some(change) = svg_edit::apply(&source, preview.size, &gesture, Some(&image))? {
+                self.replace_svg(index, &source, change)?;
+            }
+            self.cancel_image_insert(surface);
+        } else if let Some(raster) = &mut view.raster {
+            let (x, y) = region.low;
+            let changed = raster.insert(
+                x as u32,
+                y as u32,
+                &image,
+                view.tools.style.color[3],
+                view.tools.selected,
+            );
+            self.cancel_image_insert(surface);
+            if changed {
+                self.raster_changed(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::app) fn cancel_image_insert(&mut self, surface: Handle) -> bool {
+        let Some(index) = self.image_index(surface) else {
+            return false;
+        };
+        let view = self.documents[index].image.as_mut().unwrap();
+        if view.tools.insertion.take().is_none() {
+            return false;
+        }
+        view.tools.tool = Tool::Brush;
+        repaint(surface);
+        self.report("");
+        true
     }
 
     pub(in crate::app) fn image_move(&mut self, surface: Handle, point: Point) {
@@ -631,9 +879,7 @@ impl App {
                 return Ok(());
             };
             let source = editor_text(doc.editor);
-            if let Some(change) =
-                svg_edit::apply(&source, size, &gesture, view.tools.asset.as_ref())?
-            {
+            if let Some(change) = svg_edit::apply(&source, size, &gesture, None)? {
                 self.replace_svg(index, &source, change)?;
             }
         } else if let Some(raster) = &mut view.raster {
@@ -644,20 +890,11 @@ impl App {
                     view.tools.style.color = *raster.pixels.get_pixel(x, y);
                     false
                 }
-                Tool::Insert => view.tools.asset.as_ref().is_some_and(|asset| {
-                    raster.insert(x, y, asset, gesture.style.color[3], view.tools.selected)
-                }),
                 _ => raster.draw(&gesture, view.tools.selected),
             };
             if changed {
                 self.raster_changed(index)?;
             }
-        }
-        if gesture.tool == Tool::Insert {
-            let view = self.documents[index].image.as_mut().unwrap();
-            view.tools.asset = None;
-            view.tools.tool = Tool::Brush;
-            self.report("");
         }
         Ok(())
     }
@@ -765,11 +1002,14 @@ impl App {
                 view.tools.gesture = None;
                 view.tools.selection_drag = None;
                 view.tools.hover = None;
-                view.tools.asset = None;
-                if view.tools.tool == Tool::Insert {
+                let canceled = view.tools.insertion.take().is_some();
+                if canceled {
                     view.tools.tool = Tool::Brush;
                 }
                 view.failed = false;
+                if canceled {
+                    self.report("");
+                }
             }
             Button::Shapes => {
                 let mut area = anchor.unwrap_or_default();
@@ -799,39 +1039,21 @@ impl App {
                 if let Some(chosen) = choose_popup_item(self.window, point, &rows)? {
                     view.tools.shape = SHAPES[chosen];
                     view.tools.tool = view.tools.shape;
-                    view.tools.asset = None;
+                    if view.tools.insertion.take().is_some() {
+                        self.report("");
+                    }
                 }
             }
             Button::Tool(Tool::Insert) => {
-                let Some(path) = file_dialog(self.window, false, OsStr::new(""))?
-                    .into_iter()
-                    .next()
-                else {
-                    return Ok(());
-                };
-                let mut asset = load_asset(&path)?;
-                if let Some(preview) = &view.preview {
-                    let factor = (preview.size.0 / f64::from(asset.width()))
-                        .min(preview.size.1 / f64::from(asset.height()));
-                    if factor < 1.0 {
-                        asset = image::imageops::resize(
-                            &asset,
-                            (f64::from(asset.width()) * factor).round().max(1.0) as u32,
-                            (f64::from(asset.height()) * factor).round().max(1.0) as u32,
-                            image::imageops::FilterType::Triangle,
-                        );
-                    }
-                }
-                view.tools.asset = Some(asset);
-                view.tools.tool = Tool::Insert;
-                self.report(i18n::text("image.insert.place"));
+                return self
+                    .open_media_picker(media_picker::Target::Image(self.documents[index].editor));
             }
             Button::Tool(tool) => {
                 view.tools.tool = tool;
                 if SHAPES.contains(&tool) {
                     view.tools.shape = tool;
                 }
-                if view.tools.asset.take().is_some() {
+                if view.tools.insertion.take().is_some() {
                     self.report("");
                 }
             }
@@ -879,13 +1101,11 @@ impl App {
         let button = match key {
             0x45 => Button::Toggle,
             _ if !view.tools.editing => return false,
+            0x1b if view.tools.insertion.is_some() => return self.cancel_image_insert(surface),
             0x1b => {
                 view.tools.gesture = None;
                 view.tools.selection_drag = None;
                 view.tools.selected = None;
-                if view.tools.asset.take().is_some() {
-                    view.tools.tool = Tool::Brush;
-                }
                 repaint(surface);
                 self.report("");
                 return true;

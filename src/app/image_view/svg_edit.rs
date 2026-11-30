@@ -445,11 +445,15 @@ pub(super) fn apply(
         let Some(asset) = asset else {
             return Ok(None);
         };
+        let (_, (right, bottom)) = gesture.ends();
+        let (w, h) = (right - x, bottom - y);
+        if w <= 0.0 || h <= 0.0 {
+            return Ok(None);
+        }
         let encoded = STANDARD.encode(edit::png(asset)?);
-        let (w, h) = asset.dimensions();
         let opacity = f64::from(gesture.style.color[3]) / 255.0;
         format!(
-            "<image xmlns:xlink=\"http://www.w3.org/1999/xlink\" x=\"{x:.3}\" y=\"{y:.3}\" width=\"{w}\" height=\"{h}\" opacity=\"{opacity:.4}\" xlink:href=\"data:image/png;base64,{encoded}\"/>"
+            "<image xmlns:xlink=\"http://www.w3.org/1999/xlink\" x=\"{x:.6}\" y=\"{y:.6}\" width=\"{w:.6}\" height=\"{h:.6}\" preserveAspectRatio=\"none\" opacity=\"{opacity:.4}\" xlink:href=\"data:image/png;base64,{encoded}\"/>"
         )
     } else {
         let Some(shape) = svg_shape(gesture) else {
@@ -520,11 +524,12 @@ mod tests {
             &Gesture {
                 tool: Tool::Insert,
                 style,
-                points: vec![(3.0, 3.0)],
+                points: vec![(3.0, 3.0), (7.0, 7.0)],
             },
             Some(&asset),
         )?;
         assert!(inserted.contains("xlink:href=\"data:image/png;base64,"));
+        assert!(inserted.contains("width=\"4.000000\" height=\"4.000000\""));
         let result = render_svg(parse_svg(&inserted)?, 32)?;
         assert!(
             result

@@ -97,7 +97,7 @@ impl Theme {
     }
 }
 
-const SYNTAX: [&str; 15] = [
+const SYNTAX: [&str; 17] = [
     "keyword",
     "comment",
     "string",
@@ -113,7 +113,11 @@ const SYNTAX: [&str; 15] = [
     "unmatched_bracket",
     "diff_added",
     "diff_removed",
+    "module",
+    "namespace",
 ];
+
+pub const SYNTAX_COLOR_COUNT: usize = SYNTAX.len();
 
 pub fn syntax_index(color: crate::text::Color) -> usize {
     use crate::text::Color;
@@ -133,6 +137,8 @@ pub fn syntax_index(color: crate::text::Color) -> usize {
         Color::UnmatchedBracket => 12,
         Color::DiffAdded => 13,
         Color::DiffRemoved => 14,
+        Color::Module => 15,
+        Color::Namespace => 16,
     }
 }
 
@@ -153,15 +159,39 @@ fn color(value: &serde_json::Value) -> Option<u32> {
 
 impl Palette {
     pub fn get(&self, key: &str) -> u32 {
+        self.ui_color(key).expect("built-in color")
+    }
+
+    fn ui_color(&self, key: &str) -> Option<u32> {
         self.overrides
             .as_ref()
             .and_then(|value| value.get(key))
             .and_then(color)
             .or_else(|| self.built_in.get(key).and_then(color))
-            .expect("built-in color")
     }
 
-    pub fn syntax(&self) -> [u32; 15] {
+    pub fn line_number(&self) -> u32 {
+        self.ui_color("line_number")
+            .unwrap_or_else(|| self.get("muted"))
+    }
+
+    pub fn terminal_color(&self, key: &str) -> u32 {
+        self.override_color("terminal", key)
+            .or_else(|| self.built_in["terminal"].get(key).and_then(color))
+            .unwrap_or_else(|| self.get(key))
+    }
+
+    pub fn terminal_ansi(&self) -> [Option<u32>; 16] {
+        std::array::from_fn(|index| {
+            self.overrides
+                .as_ref()
+                .and_then(|theme| theme["terminal"]["ansi"].get(index))
+                .and_then(color)
+                .or_else(|| self.built_in["terminal"]["ansi"].get(index).and_then(color))
+        })
+    }
+
+    pub fn syntax(&self) -> [u32; SYNTAX_COLOR_COUNT] {
         SYNTAX.map(|key| {
             let diff_key = match key {
                 "diff_added" => Some("added_text"),
@@ -176,7 +206,13 @@ impl Palette {
             }
             self.override_color("syntax", key)
                 .or_else(|| self.built_in["syntax"].get(key).and_then(color))
-                .expect("built-in syntax color")
+                .unwrap_or_else(|| {
+                    assert!(
+                        matches!(key, "module" | "namespace"),
+                        "built-in syntax color"
+                    );
+                    self.get("foreground")
+                })
         })
     }
 
@@ -211,6 +247,32 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vsc_dark_separates_editor_and_terminal_and_inherits_unspecified_colors() {
+        let mut palette = Palette {
+            built_in: serde_json::from_str(Theme::VscDark.bundled()).unwrap(),
+            overrides: Some(serde_json::json!({
+                "terminal": { "ansi": [[10, 20, 30]] }
+            })),
+        };
+        assert_eq!(palette.get("background"), 0x141312);
+        assert_eq!(palette.terminal_color("background"), 0x1b1a19);
+        assert_eq!(palette.terminal_ansi()[0], Some(0x1e140a));
+        assert_eq!(palette.terminal_ansi()[10], Some(0x8bd123));
+        palette.built_in = serde_json::from_str(Theme::VscLight.bundled()).unwrap();
+        palette.overrides = None;
+        assert_eq!(
+            palette.terminal_color("background"),
+            palette.get("background")
+        );
+        assert_eq!(palette.line_number(), palette.get("muted"));
+        assert_eq!(
+            palette.syntax()[syntax_index(crate::text::Color::Module)],
+            palette.get("foreground")
+        );
+    }
+
     #[test]
     fn bundled_palettes_cover_the_interface() {
         for theme in Theme::ALL {
@@ -241,7 +303,7 @@ mod tests {
             assert_eq!(Theme::from_name(theme.name()), Some(theme));
             assert_ne!(palette.get("foreground"), palette.get("background"));
             assert_eq!(palette.icons().len(), 6);
-            assert_eq!(palette.syntax().len(), 15);
+            assert_eq!(palette.syntax().len(), SYNTAX_COLOR_COUNT);
             for background in palette.diff_backgrounds() {
                 assert_ne!(background, palette.get("background"));
             }

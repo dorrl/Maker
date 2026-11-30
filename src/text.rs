@@ -1,5 +1,6 @@
 use crate::{i18n, theme::Theme};
 pub(crate) mod completion;
+mod jsx;
 pub(crate) mod symbols;
 
 use std::{
@@ -442,6 +443,8 @@ pub enum Color {
     UnmatchedBracket,
     DiffAdded,
     DiffRemoved,
+    Module,
+    Namespace,
 }
 
 pub struct Token {
@@ -455,6 +458,10 @@ fn identifier(ch: char) -> bool {
 }
 
 pub fn tokens(text: &str, lang: Language) -> Vec<Token> {
+    language_tokens(text, lang, false)
+}
+
+fn language_tokens(text: &str, lang: Language, jsx: bool) -> Vec<Token> {
     if lang == Language::Plain {
         return Vec::new();
     }
@@ -492,8 +499,18 @@ pub fn tokens(text: &str, lang: Language) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut start = 0;
     let mut previous = "";
+    let mut markup = jsx::Lexer::default();
     while let Some(ch) = text[start..].chars().next() {
         let tail = &text[start..];
+        if jsx && let Some(length) = markup.step(tail, start, previous, &mut tokens) {
+            if tail[..length].ends_with('>') {
+                previous = ">";
+            } else if tail.starts_with('{') {
+                previous = "{";
+            }
+            start += length;
+            continue;
+        }
         let word_len = || tail.find(|ch| !identifier(ch)).unwrap_or(tail.len());
         let block = lang
             .block_comment()
@@ -709,6 +726,14 @@ fn word_color(word: &str, previous: &str, next: &str, lang: Language) -> Option<
         }
     }) {
         return Some(Color::Keyword);
+    }
+    if lang == Rust {
+        if previous == "mod" {
+            return Some(Color::Module);
+        }
+        if next.starts_with("::") && word.starts_with(|ch: char| ch.is_lowercase() || ch == '_') {
+            return Some(Color::Namespace);
+        }
     }
     if code_language
         && (matches!(
@@ -1068,7 +1093,11 @@ fn triple_quote_len(tail: &str, quote: char) -> usize {
 }
 
 pub fn highlighting(text: &str, lang: Language) -> Vec<Token> {
-    let syntax = tokens(text, lang);
+    highlighting_with_jsx(text, lang, false)
+}
+
+pub fn highlighting_with_jsx(text: &str, lang: Language, jsx: bool) -> Vec<Token> {
+    let syntax = language_tokens(text, lang, jsx);
     let (brackets, _) = bracket_tokens(text, lang, &syntax);
     let mut syntax = syntax.into_iter().peekable();
     let mut highlights = Vec::new();
@@ -1083,7 +1112,11 @@ pub fn highlighting(text: &str, lang: Language) -> Vec<Token> {
 }
 
 pub fn brackets(text: &str, lang: Language) -> Vec<(usize, BracketIssue)> {
-    let (_, mut issues) = bracket_tokens(text, lang, &tokens(text, lang));
+    brackets_with_jsx(text, lang, false)
+}
+
+pub fn brackets_with_jsx(text: &str, lang: Language, jsx: bool) -> Vec<(usize, BracketIssue)> {
+    let (_, mut issues) = bracket_tokens(text, lang, &language_tokens(text, lang, jsx));
     issues.truncate(160);
     issues
 }
@@ -1166,6 +1199,20 @@ fn bracket_tokens(text: &str, lang: Language, syntax: &[Token]) -> (Vec<Token>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_module_declarations_and_namespace_paths_have_distinct_colors() {
+        let source = "mod audio_view;\nuse crate::audio_view::{self, Wave};";
+        let spans: Vec<_> = highlighting(source, Language::Rust)
+            .into_iter()
+            .map(|token| (&source[token.start..token.end], token.color))
+            .collect();
+        assert!(spans.contains(&("mod", Color::Keyword)));
+        assert!(spans.contains(&("crate", Color::Keyword)));
+        assert!(spans.contains(&("audio_view", Color::Module)));
+        assert!(spans.contains(&("audio_view", Color::Namespace)));
+        assert!(spans.contains(&("Wave", Color::Type)));
+    }
 
     #[test]
     fn offsets_match_rich_edit_utf16_positions() {

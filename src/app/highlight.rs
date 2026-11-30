@@ -12,6 +12,11 @@ impl Highlighting {
         Self { code, tokens }
     }
 
+    pub fn jsx(code: String, language: text::Language) -> Self {
+        let tokens = text::highlighting_with_jsx(&code, language, true);
+        Self { code, tokens }
+    }
+
     fn changes(&self, previous: Option<&Self>) -> (Range<usize>, &[Token]) {
         let Some(previous) = previous else {
             return (0..self.code.len(), &self.tokens);

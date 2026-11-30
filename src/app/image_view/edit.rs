@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ImageDecoder, ImageFormat, Pixel, Rgba, RgbaImage};
 use std::{
     collections::{BTreeSet, VecDeque},
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read, Seek, SeekFrom, Write},
 };
 use tiny_skia::{Paint as Ink, PathBuilder, Pixmap, Rect as InkRect, Stroke, Transform};
 
@@ -212,6 +212,19 @@ struct Patch {
     revision: u64,
 }
 
+struct CachedPixels {
+    file: fs::File,
+    size: (u32, u32),
+    undo: Vec<(u32, u32)>,
+    redo: Vec<(u32, u32)>,
+}
+
+fn read_cached_pixels(mut file: &fs::File, (width, height): (u32, u32)) -> io::Result<RgbaImage> {
+    let mut pixels = RgbaImage::new(width, height);
+    file.read_exact(pixels.as_mut())?;
+    Ok(pixels)
+}
+
 pub(in crate::app) struct Raster {
     pub(super) pixels: RgbaImage,
     undo: VecDeque<Patch>,
@@ -219,6 +232,7 @@ pub(in crate::app) struct Raster {
     revision: u64,
     saved: Option<u64>,
     next: u64,
+    cache: Option<CachedPixels>,
 }
 
 impl Raster {
@@ -230,6 +244,7 @@ impl Raster {
             revision: 0,
             saved: (!dirty).then_some(0),
             next: 1,
+            cache: None,
         }
     }
 
@@ -244,6 +259,59 @@ impl Raster {
     }
     pub(super) fn has_history(&self) -> bool {
         !self.undo.is_empty() || !self.redo.is_empty()
+    }
+
+    pub(super) fn suspend(&mut self) -> io::Result<()> {
+        let patches = self.undo.iter().chain(&self.redo);
+        let bytes = self.pixels.len() + patches.map(|patch| patch.data.len()).sum::<usize>();
+        if self.cache.is_some() || bytes < tab_cache::MIN_BYTES {
+            return Ok(());
+        }
+        let mut file = tab_cache::file()?;
+        file.write_all(self.pixels.as_raw())?;
+        for patch in self.undo.iter().chain(&self.redo) {
+            file.write_all(patch.data.as_raw())?;
+        }
+        self.cache = Some(CachedPixels {
+            file,
+            size: self.pixels.dimensions(),
+            undo: self
+                .undo
+                .iter()
+                .map(|patch| patch.data.dimensions())
+                .collect(),
+            redo: self
+                .redo
+                .iter()
+                .map(|patch| patch.data.dimensions())
+                .collect(),
+        });
+        self.pixels = RgbaImage::new(0, 0);
+        for patch in self.undo.iter_mut().chain(&mut self.redo) {
+            patch.data = RgbaImage::new(0, 0);
+        }
+        Ok(())
+    }
+
+    pub(super) fn wake(&mut self) -> io::Result<()> {
+        let Some(cache) = &self.cache else {
+            return Ok(());
+        };
+        let mut file = &cache.file;
+        file.seek(SeekFrom::Start(0))?;
+        let pixels = read_cached_pixels(file, cache.size)?;
+        let patches = cache
+            .undo
+            .iter()
+            .chain(&cache.redo)
+            .map(|&size| read_cached_pixels(file, size))
+            .collect::<io::Result<Vec<_>>>()?;
+        self.pixels = pixels;
+        for (patch, pixels) in self.undo.iter_mut().chain(&mut self.redo).zip(patches) {
+            patch.data = pixels;
+        }
+        self.cache = None;
+        Ok(())
     }
 
     fn record(&mut self, patch: Patch) {
@@ -541,7 +609,13 @@ impl Raster {
     }
 
     pub fn draft(&self) -> io::Result<String> {
-        let bytes = png(&self.pixels)?;
+        let bytes = if let Some(cache) = &self.cache {
+            let mut file = &cache.file;
+            file.seek(SeekFrom::Start(0))?;
+            png(&read_cached_pixels(file, cache.size)?)?
+        } else {
+            png(&self.pixels)?
+        };
         Ok(format!("{DRAFT_PREFIX}{}", STANDARD.encode(bytes)))
     }
 
@@ -656,6 +730,27 @@ pub(super) fn load_raster(path: &Path) -> io::Result<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_raster_preserves_transparency_and_history() -> io::Result<()> {
+        let transparent = Rgba([14, 22, 30, 0]);
+        let changed = Rgba([7, 20, 89, 129]);
+        let mut raster = Raster::new(RgbaImage::from_pixel(256, 256, transparent), false);
+        assert!(raster.fill(0, 0, changed, None));
+        assert!(raster.history(false));
+        raster.suspend()?;
+        assert!(raster.pixels.is_empty());
+        assert!(!raster.dirty());
+        assert_eq!(
+            read_draft(&raster.draft()?)?.pixels.get_pixel(0, 0),
+            &transparent
+        );
+        raster.wake()?;
+        assert!(raster.history(true));
+        assert_eq!(raster.pixels.get_pixel(0, 0), &changed);
+        assert!(raster.dirty());
+        Ok(())
+    }
 
     #[test]
     fn raster_tools_respect_alpha_and_preserve_undo_and_drafts() -> io::Result<()> {

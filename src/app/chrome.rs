@@ -481,7 +481,12 @@ impl Chrome {
 }
 
 pub(super) fn register() -> io::Result<()> {
-    register_class(SURFACE, surface_proc)
+    static REGISTERED: std::sync::LazyLock<io::Result<()>> =
+        std::sync::LazyLock::new(|| register_class(SURFACE, surface_proc));
+    REGISTERED
+        .as_ref()
+        .map_err(|error| io::Error::other(error.to_string()))
+        .copied()
 }
 
 extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isize) -> isize {
@@ -690,6 +695,9 @@ extern "system" fn control_proc(
         }
     }
     let rich_edit = matches!(id, EDITOR | data_view::PRETTY_EDITOR);
+    if rich_edit && swatches::before_input(window, message, lp) {
+        return isize::from(message == WM_SETCURSOR);
+    }
     if rich_edit && message == WM_MOUSEWHEEL && wp & 0x0c == 0 {
         scroll_editor_wheel(window, wp);
         return 0;
@@ -799,7 +807,20 @@ extern "system" fn control_proc(
     } else {
         0
     };
+    if rich_edit && matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+        swatches::prepare(window);
+    }
     let result = unsafe { DefSubclassProc(window, message, wp, lp) };
+    if rich_edit {
+        match message {
+            WM_PAINT if wp == 0 => {
+                with_client_dc(window, |dc| paint_editor_decorations(window, dc))
+            }
+            WM_PAINT | WM_PRINTCLIENT => paint_editor_decorations(window, wp as Handle),
+            WM_SETTEXT | WM_SIZE => swatches::invalidate(window),
+            _ => {}
+        }
+    }
     if deletes {
         DELETING_TEXT.set(previous_delete);
     }
@@ -838,10 +859,15 @@ extern "system" fn control_proc(
     result
 }
 
+fn paint_editor_decorations(editor: Handle, dc: Handle) {
+    swatches::paint(editor, dc);
+    with_app(|app| app.paint_syntax_errors(editor, dc));
+}
+
 pub(super) fn post_explorer_click(parent: Handle, window: Handle, row: usize, point: Point) {
     let data = send(window, LB_GETITEMDATA, row, 0) as usize;
     let dpi = PAINT.get().map_or(96, |paint| paint.dpi);
-    let icon_left = file_row_icon_left(data >> 8, bounds(window).width(), dpi);
+    let icon_left = file_row_icon_left((data >> 8) & 255, bounds(window).width(), dpi);
     let flag = if point.x < icon_left { TREE_ARROW } else { 0 };
     unsafe {
         PostMessageW(parent, EXPLORER_CLICK, row, flag);
@@ -1012,34 +1038,34 @@ pub(super) fn vertical_thumb(target: Handle, height: i32, minimum: i32) -> Optio
 impl App {
     pub(super) fn layout_workbench_header(&self, width: i32) {
         let margin = self.px(8);
-        let gap = self.px(3);
-        let height = self.px(26);
-        let (&(settings, size), menus) = self.toolbar.split_last().expect("settings in the header");
-        let settings_width = self.px(size + 6).min((width - 2 * margin).max(0) / 4);
-        let settings_left = (width - margin - settings_width).max(0);
-        place(settings, settings_left, self.px(4), settings_width, height);
-        show(settings, settings_width > 0);
-        let available = (settings_left - margin - gap * menus.len() as i32).max(0);
-        let wanted = menus
+        let spacing = |size| self.px(size + 2) - self.px(size);
+        let gaps = self
+            .toolbar
+            .iter()
+            .map(|&(_, size)| spacing(size))
+            .sum::<i32>();
+        let available = (width - 2 * margin - gaps).max(0);
+        let wanted = self
+            .toolbar
             .iter()
             .map(|&(_, size)| self.px(size))
             .sum::<i32>()
             .max(1);
         let mut x = margin;
-        for &(button, size) in menus {
-            let size = self.px(size) * available.min(wanted) / wanted;
-            place(button, x, self.px(4), size, height);
-            show(button, size > 0);
-            x += size + gap;
+        for &(button, size) in &self.toolbar {
+            let button_width = self.px(size) * available.min(wanted) / wanted;
+            place(button, x, self.px(4), button_width, self.px(25));
+            show(button, button_width > 0);
+            x += button_width + spacing(size);
         }
         let left = x + self.px(8);
-        let right = settings_left - self.px(11);
+        let right = width - margin;
         let room = right - left;
         let visible = room >= self.px(40);
         if visible {
             let width_hint = room.min(self.px(350));
             let x = ((width - width_hint) / 2).clamp(left, right - width_hint);
-            place(self.open_anything, x, self.px(4), width_hint, height);
+            place(self.open_anything, x, self.px(4), width_hint, self.px(26));
         }
         show(self.open_anything, visible);
     }
@@ -1074,6 +1100,7 @@ impl App {
     }
 
     pub(super) fn redraw_scroll_position(&mut self, target: Handle) {
+        swatches::scrolled(target);
         self.chrome.file_scroll.redraw_position(target);
         self.chrome.graph_scroll.redraw_position(target);
         for pane in &mut self.chrome.panes {
@@ -1103,6 +1130,15 @@ impl App {
             }
         }
         self.schedule_viewport_highlight(target);
+    }
+
+    pub(super) fn repaint_error_track(&self, target: Handle) {
+        for pane in &self.chrome.panes {
+            let bar = &pane.bars[0];
+            if bar.visible && bar.target == target {
+                repaint(bar.handle);
+            }
+        }
     }
 
     fn thumb(&self, bar: ScrollBar, rect: Rect) -> Option<Thumb> {
@@ -1167,19 +1203,6 @@ impl App {
                 self.paint_breadcrumb(id - BREADCRUMB_FIRST, dc, rect, palette)
             }
             GUTTER_FIRST..=GUTTER_LAST => self.paint_gutter(id - GUTTER_FIRST, dc, rect, palette),
-            explorer::NAME_FRAME => {
-                fill(dc, rect, palette.accent_brush);
-                fill(
-                    dc,
-                    Rect {
-                        left: rect.left + 1,
-                        top: rect.top + 1,
-                        right: rect.right - 1,
-                        bottom: rect.bottom - 1,
-                    },
-                    palette.background,
-                );
-            }
             dock::GUIDE | dock::SIDEBAR_SPLITTER | dock::SPLITTER_FIRST..=dock::SPLITTER_LAST => {
                 self.paint_dock(id, dc, rect, palette)
             }
@@ -1234,6 +1257,9 @@ impl App {
                         thumb_rect,
                         motion::mix(palette.thumb_rgb, palette.thumb_hover_rgb, emphasis),
                     );
+                }
+                if !bar.explorer && !bar.horizontal {
+                    self.paint_syntax_track(bar.target, dc, rect, palette);
                 }
             }
             _ => {}
@@ -1556,6 +1582,17 @@ impl App {
         None
     }
 
+    pub(super) fn editor_tab_at(&self, point: Point) -> Option<usize> {
+        let group = self.pane_group_at(point)?;
+        let strip = self.chrome.tab_handle(group);
+        if !is_shown(strip) {
+            return None;
+        }
+        let (viewport, _) = self.tab_limits(group, bounds(strip).width());
+        self.tab_target(group, map_point(self.window, strip, point), viewport)
+            .map(|(index, _)| index)
+    }
+
     pub(super) fn tab_cell(&self, index: usize) -> Option<Rect> {
         let doc = self.documents.get(index)?;
         let group = doc.group;
@@ -1722,10 +1759,28 @@ impl App {
                     right: end.min(viewport),
                     ..rect
                 };
-                let idle = motion::mix(palette.chrome_rgb, palette.selected_rgb, hover);
+                let audio_target = document.audio.as_ref().is_some_and(|view| {
+                    self.audio_drop
+                        .is_some_and(|drop| drop.tab && drop.surface == view.surface)
+                });
+                let idle = motion::mix(
+                    palette.chrome_rgb,
+                    palette.selected_rgb,
+                    if audio_target { 1.0 } else { hover },
+                );
                 let background = motion::mix(idle, palette.editor_rgb, selected * opened);
                 let tint = |color| motion::mix(background, color, opened);
                 fill_color(dc, cell, background);
+                if audio_target {
+                    fill(
+                        dc,
+                        Rect {
+                            bottom: cell.top + self.px(2).max(1),
+                            ..cell
+                        },
+                        palette.accent_brush,
+                    );
+                }
                 if selected > 0.0 {
                     fill_color(
                         dc,
@@ -1771,7 +1826,11 @@ impl App {
                         dc,
                         label,
                         &document.label,
-                        palette.font,
+                        if document.transient {
+                            palette.preview_font
+                        } else {
+                            palette.font
+                        },
                         tint(motion::mix(
                             palette.muted,
                             palette.foreground,
@@ -1924,6 +1983,7 @@ impl App {
                         ReleaseCapture();
                     }
                     if moved && index < self.documents.len() {
+                        self.pin_tab(index);
                         if area.has(point) {
                             if let Some(insertion) = self.tab_insertion(group, point) {
                                 self.move_document(index, insertion.index(index));
@@ -2017,6 +2077,11 @@ impl App {
                 let delta = (wp >> 16) as i16 as i32;
                 let offset = &mut self.chrome.panes[group].tab_offset;
                 *offset = (*offset - delta).clamp(0, max);
+            }
+            WM_LBUTTONDBLCLK => {
+                if let Some((index, false)) = self.tab_target(group, point, viewport) {
+                    self.pin_tab(index);
+                }
             }
             WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
                 if message == WM_LBUTTONDOWN && point.x >= area.right - self.px(32) {
@@ -2563,9 +2628,14 @@ impl App {
                     menu.active == Some(index),
                 );
                 if selected > 0.0 {
-                    fill_color(
+                    fill_rounded(
                         dc,
-                        row,
+                        Rect {
+                            top: row.top + 1,
+                            bottom: row.bottom - 1,
+                            ..row
+                        },
+                        self.px(4).max(2),
                         motion::mix(background, palette.selected_rgb, selected * shown),
                     );
                 }
@@ -2631,6 +2701,9 @@ pub(super) fn file_icon(path: Option<&Path>) -> usize {
     if name.to_ascii_lowercase().starts_with("readme") {
         return 19;
     }
+    if audio_view::supported(path) {
+        return 20;
+    }
     match path
         .extension()
         .and_then(OsStr::to_str)
@@ -2639,13 +2712,15 @@ pub(super) fn file_icon(path: Option<&Path>) -> usize {
         .as_str()
     {
         "rs" => 3,
-        "js" | "jsx" | "mjs" | "cjs" => 4,
-        "ts" | "tsx" | "mts" | "cts" => 5,
+        "js" | "mjs" | "cjs" => 4,
+        "ts" | "mts" | "cts" => 5,
+        "jsx" => 21,
+        "tsx" => 22,
         "py" | "pyi" | "pyw" => 6,
         "json" | "jsonc" | "toml" | "yaml" | "yml" | "ini" | "lock" | "xml" => 7,
-        "html" | "htm" | "svg" | "css" | "less" | "scss" => 8,
+        "html" | "htm" | "css" | "less" | "scss" => 8,
         "md" | "markdown" | "txt" | "rst" => 9,
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" | "bmp" => 10,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" | "bmp" | "svg" => 10,
         "zip" | "7z" | "rar" | "tar" | "gz" | "xz" => 17,
         "exe" | "msi" | "dll" | "com" => 18,
         "sh" | "ps1" | "cmd" | "bat" => 11,
@@ -2747,6 +2822,13 @@ pub(super) fn icon(dc: Handle, point: Point, code: usize, palette: Paint, dpi: i
         paint_file_mark(dc, rect, 17, palette, dpi);
     } else if matches!(code, 0 | 3 | 10 | 15..=19) {
         paint_file_mark(dc, rect, code, palette, dpi);
+    } else if matches!(code, 20..=22) {
+        let (glyph, color) = match code {
+            20 => (icons::Icon::Pitch, palette.icons[4]),
+            21 => (icons::Icon::Component, palette.icons[5]),
+            _ => (icons::Icon::Component, palette.icons[3]),
+        };
+        icons::paint(dc, rect, glyph, color);
     } else {
         draw_label(
             dc,
@@ -2879,7 +2961,7 @@ pub(super) fn paint_file_row(item: &DrawItem, palette: Paint, dpi: i32) {
         return;
     }
     let px = |n| n * dpi / 96;
-    let depth = item.data >> 8;
+    let depth = (item.data >> 8) & 255;
     let code = item.data & 255;
     if code == 14 {
         fill(item.dc, item.rect, palette.chrome);
@@ -2945,9 +3027,44 @@ pub(super) fn paint_file_row(item: &DrawItem, palette: Paint, dpi: i32) {
         item.rect,
     );
     let label = list_label(item.window, item.item as usize);
+    let badge = ((item.data >> 16) & 255) as u8;
+    let badge_color = match badge {
+        b'U' | b'A' => palette.icons[5],
+        b'D' | b'!' => palette.icons[1],
+        _ => palette.icons[2],
+    };
+    let badge_rect = Rect {
+        left: item.rect.right - px(23),
+        right: item.rect.right - px(5),
+        ..item.rect
+    };
+    if badge != 0 {
+        if item.data & (1 << 24) != 0 {
+            let dot = px(6).max(3);
+            fill_rounded(
+                item.dc,
+                Rect::from_size(badge_rect.right - px(7), center_y - dot / 2, dot, dot),
+                dot / 2,
+                motion::mix(background, badge_color, 0.78),
+            );
+        } else {
+            draw_label(
+                item.dc,
+                badge_rect,
+                &char::from(badge).to_string(),
+                palette.font,
+                badge_color,
+                true,
+            );
+        }
+    }
     let cell = Rect {
         left: item.rect.left + file_row_label_left(depth, item.rect.width(), dpi),
-        right: item.rect.right - px(5),
+        right: if badge == 0 {
+            item.rect.right - px(5)
+        } else {
+            badge_rect.left - px(2)
+        },
         ..item.rect
     };
     if cell.width() > 0 {
@@ -2956,7 +3073,11 @@ pub(super) fn paint_file_row(item: &DrawItem, palette: Paint, dpi: i32) {
             cell,
             &label,
             palette.font,
-            palette.foreground,
+            if badge == 0 {
+                palette.foreground
+            } else {
+                motion::mix(palette.foreground, badge_color, 0.8)
+            },
             false,
         );
     }

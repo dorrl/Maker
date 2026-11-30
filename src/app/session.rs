@@ -13,7 +13,7 @@ const PANE_APPENDIX_VERSION: u8 = 1;
 const TERMINAL_LAYOUT_APPENDIX: u8 = b'T';
 const MAX_ITEMS: usize = 16_384;
 const MAX_BUFFER: usize = 64 * 1024 * 1024;
-const MAX_IMAGE_DRAFT: usize = 176 * 1024 * 1024;
+const MAX_DRAFT: usize = 176 * 1024 * 1024;
 const MAX_SESSION: u64 = 256 * 1024 * 1024;
 pub(super) const TIMER: usize = 4;
 
@@ -266,7 +266,14 @@ impl App {
             let editor = doc.content_editor();
             let mut scroll = Point::default();
             send(editor, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
-            let draft = if !doc.modified() {
+            let draft = if let Some(view) = &doc.audio {
+                let needs_draft = view.dirty()
+                    || doc
+                        .path
+                        .as_deref()
+                        .is_none_or(|path| !audio_view::supported(path));
+                needs_draft.then(|| view.session_draft()).transpose()?
+            } else if !doc.modified() {
                 None
             } else if doc.is_raster() {
                 let raster = doc
@@ -283,8 +290,21 @@ impl App {
                 label: doc.label.clone(),
                 draft,
                 encoding: doc.encoding,
-                position: selection(editor),
-                scroll,
+                position: doc.audio.as_ref().map_or_else(
+                    || {
+                        doc.cached_text
+                            .as_ref()
+                            .map_or_else(|| selection(editor), |cache| cache.selection)
+                    },
+                    |view| Selection {
+                        start: view.cursor.anchor as i32,
+                        end: view.cursor.frame as i32,
+                    },
+                ),
+                scroll: doc
+                    .cached_text
+                    .as_ref()
+                    .map_or(scroll, |cache| cache.scroll),
             });
         }
         let path = session_file()?;
@@ -352,6 +372,39 @@ impl App {
                 index_map.push(None);
                 continue;
             }
+            let audio_draft = entry
+                .draft
+                .as_deref()
+                .filter(|draft| audio_view::is_draft(draft));
+            let audio_path = entry
+                .path
+                .as_deref()
+                .filter(|path| entry.draft.is_none() && audio_view::supported(path));
+            if audio_draft.is_some() || audio_path.is_some_and(Path::is_file) {
+                let payload = match audio_draft {
+                    Some(draft) => audio_view::read_draft(draft),
+                    None => audio_view::open(audio_path.unwrap()),
+                };
+                let cursor = audio_view::Cursor {
+                    anchor: entry.position.start.max(0) as usize,
+                    frame: entry.position.end.max(0) as usize,
+                };
+                let before = self.documents.len();
+                let opened = payload
+                    .and_then(|wave| {
+                        self.add_audio_document(
+                            entry.path,
+                            entry.label,
+                            wave,
+                            audio_draft.is_some(),
+                            cursor,
+                        )
+                    })
+                    .is_ok();
+                index_map.push(opened.then_some(before));
+                skipped += usize::from(!opened);
+                continue;
+            }
             if let Some(draft) = entry
                 .draft
                 .as_deref()
@@ -416,6 +469,7 @@ impl App {
         for &index in index_map.iter().flatten() {
             let doc = &mut self.documents[index];
             if !doc.is_raster()
+                && doc.audio.is_none()
                 && let Some(path) = doc.path.as_deref()
                 && let Ok(Some(view)) = image_view::View::for_svg_file(self.window, path)
             {
@@ -554,6 +608,12 @@ impl App {
                 "ui.you.can.close.the.window.when.extraction",
             ));
             return false;
+        }
+        for index in 0..self.documents.len() {
+            if let Err(error) = self.finish_audio(index) {
+                self.report(&error.to_string());
+                return false;
+            }
         }
         if self.detached {
             return self.confirm_exit();
@@ -711,7 +771,7 @@ impl Session {
                 y: read_i32(reader)?,
             };
             let draft = if read_bool(reader)? {
-                Some(read_string(reader, MAX_IMAGE_DRAFT)?)
+                Some(read_string(reader, MAX_DRAFT)?)
             } else {
                 None
             };

@@ -19,12 +19,14 @@ pub(super) const WINDOW_PREVIEW: u32 = 0x8029;
 pub(super) enum TabKind {
     File = 1,
     Terminal,
+    AudioFile,
+    AudioClip,
 }
 
 impl TabKind {
     fn label(self) -> &'static str {
         i18n::text(match self {
-            Self::File => "ui.drop.file.tab.here",
+            Self::File | Self::AudioFile | Self::AudioClip => "ui.drop.file.tab.here",
             Self::Terminal => "ui.drop.terminal.tab.here",
         })
     }
@@ -87,6 +89,14 @@ pub(super) enum Transfer {
     Path(PathBuf),
     Browser(PathBuf, bool, String),
     Raster(Option<PathBuf>, String, Option<image_view::Raster>),
+    Audio(
+        Option<PathBuf>,
+        String,
+        Box<audio_view::Wave>,
+        bool,
+        audio_view::Cursor,
+    ),
+    AudioClip(audio_view::Clip),
     Editor(Box<TransferredEditor>),
     Terminal(Box<terminal::Tab>),
 }
@@ -344,7 +354,8 @@ impl App {
             return false;
         };
         self.hide_local_dock();
-        if kind == TabKind::File || !unchanged {
+        self.show_audio_drop(None);
+        if kind != TabKind::Terminal || !unchanged {
             let position = target.point.x as u16 as u32 | ((target.point.y as u16 as u32) << 16);
             unsafe {
                 PostMessageW(
@@ -370,8 +381,18 @@ impl App {
     }
 
     pub(super) fn receive_tab_preview(&mut self, kind: usize, point: Point) {
+        let audio = kind == TabKind::AudioFile as usize || kind == TabKind::AudioClip as usize;
+        let location = if audio {
+            self.audio_drop_at(point)
+        } else {
+            None
+        };
+        self.show_audio_drop(location);
         let target = match kind {
-            value if value == TabKind::File as usize => {
+            value
+                if value == TabKind::File as usize
+                    || value == TabKind::AudioFile as usize && location.is_none() =>
+            {
                 let group = self.receiving_editor_group(point);
                 let tabs = self.chrome.tab_handle(group);
                 let header = if is_shown(tabs) {
@@ -422,12 +443,7 @@ impl App {
         };
         self.receive_tab_preview(0, Point::default());
         for item in incoming {
-            if !matches!(item.transfer, Transfer::Terminal(_)) {
-                if let Some(index) = self.group_document(self.receiving_editor_group(item.point)) {
-                    self.activate(index, false);
-                }
-            }
-            let result = self.receive_transfer(item.transfer);
+            let result = self.receive_drop(item.transfer, item.point);
             if let Some((window, handle)) = item.source {
                 unsafe {
                     PostMessageW(
@@ -447,6 +463,23 @@ impl App {
             }
             self.queue_session_save();
         }
+    }
+
+    fn receive_drop(&mut self, transfer: Transfer, point: Point) -> io::Result<()> {
+        if let Transfer::AudioClip(clip) = transfer {
+            return self.drop_audio_clip(point, clip);
+        }
+        if let Transfer::Path(path) = &transfer
+            && let Some(result) = self.drop_audio_files(point, std::slice::from_ref(path))
+        {
+            return result;
+        }
+        if !matches!(transfer, Transfer::Terminal(_))
+            && let Some(index) = self.group_document(self.receiving_editor_group(point))
+        {
+            self.activate(index, false);
+        }
+        self.receive_transfer(transfer)
     }
 
     pub(super) fn finish_window_move(&mut self, editor: Handle, accepted: bool) {
@@ -586,6 +619,20 @@ impl App {
                     )
                 }
             }
+            Transfer::Audio(path, label, wave, dirty, cursor) => {
+                if let Some(index) = path.as_deref().and_then(|path| self.find_open_path(path)) {
+                    if dirty {
+                        let label = i18n::message("ui.moved.draft", std::slice::from_ref(&label));
+                        self.add_audio_document(None, label, *wave, true, cursor)
+                    } else {
+                        self.activate(index, true);
+                        Ok(())
+                    }
+                } else {
+                    self.add_audio_document(path, label, *wave, dirty, cursor)
+                }
+            }
+            Transfer::AudioClip(_) => Err(io::Error::other(i18n::text("audio.drop.target"))),
             Transfer::Editor(editor) => {
                 let TransferredEditor {
                     path,
@@ -650,7 +697,8 @@ impl App {
         }
     }
 
-    fn document_transfer(&self, index: usize) -> io::Result<Transfer> {
+    fn document_transfer(&mut self, index: usize) -> io::Result<Transfer> {
+        self.wake_tab(index)?;
         let document = &self.documents[index];
         if document
             .browser
@@ -666,6 +714,17 @@ impl App {
                 view.base().to_owned(),
                 view.folder().is_some(),
                 caption(view.query),
+            )
+        } else if let Some(view) = &document.audio {
+            if view.busy() {
+                return Err(io::Error::other(i18n::text("audio.busy.move")));
+            }
+            Transfer::Audio(
+                document.path.clone(),
+                document.label.clone(),
+                Box::new(view.wave.clone()),
+                view.dirty(),
+                view.cursor,
             )
         } else if document.is_raster() {
             let draft = document
@@ -692,6 +751,10 @@ impl App {
             }))
         };
         Ok(payload)
+    }
+
+    pub(super) fn audio_transfer_pending(&self, editor: Handle) -> bool {
+        self.dock.pending.contains_key(&editor)
     }
 
     pub(super) fn detach_document(&mut self, index: usize) -> io::Result<()> {
@@ -812,6 +875,7 @@ impl App {
         if source == group || !self.dock.tree.contains(group) {
             return;
         }
+        self.pin_tab(index);
         self.documents[index].group = group;
         self.remove_empty_editor_pane(source);
         self.clear_tab_motion();
@@ -959,6 +1023,7 @@ impl App {
     pub(super) fn clear_dock(&mut self) {
         self.clear_transfer_preview();
         self.hide_local_dock();
+        self.show_audio_drop(None);
     }
 
     fn hide_local_dock(&mut self) {
@@ -1214,6 +1279,7 @@ impl App {
             .max((point.y - drag.origin.y).abs())
             >= self.px(7);
         let (target, group) = self.docking_at(control, point, drag.folder);
+        let audio = !drag.folder && audio_view::supported(&drag.path);
         let outside = !bounds(control).has(point)
             || control == self.list
                 && target == Destination::Sidebar
@@ -1221,8 +1287,24 @@ impl App {
         match event {
             WM_MOUSEMOVE => {
                 if moved && outside {
-                    if !self.preview_tab_transfer(control, point, TabKind::File) {
-                        self.show_tab_dock(target, group);
+                    let kind = if audio {
+                        TabKind::AudioFile
+                    } else {
+                        TabKind::File
+                    };
+                    if !self.preview_tab_transfer(control, point, kind) {
+                        let (root, local) = window_at(control, point);
+                        let location = if audio && root == self.window {
+                            self.audio_drop_at(local)
+                        } else {
+                            None
+                        };
+                        self.show_audio_drop(location);
+                        if location.is_some() {
+                            self.hide_local_dock();
+                        } else {
+                            self.show_tab_dock(target, group);
+                        }
                     }
                 } else {
                     self.clear_dock();
@@ -1242,7 +1324,13 @@ impl App {
                             ))
                         })
                     } else {
-                        self.drop_path(drag.path, target, group)
+                        let (root, local) = window_at(control, point);
+                        let audio_drop = if audio && root == self.window {
+                            self.drop_audio_files(local, std::slice::from_ref(&drag.path))
+                        } else {
+                            None
+                        };
+                        audio_drop.unwrap_or_else(|| self.drop_path(drag.path, target, group))
                     };
                     if let Err(error) = result {
                         self.show_error(error);

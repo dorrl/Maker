@@ -256,6 +256,7 @@ impl View {
             return;
         }
         send(self.pretty, EM_SETTARGETDEVICE, 0, 1);
+        swatches::invalidate(self.pretty);
         let font = Some((settings.font.as_str(), settings.points));
         char_format(self.pretty, 4, palette.foreground, None, font);
         char_format(self.pretty, 0, palette.foreground, None, font);
@@ -451,6 +452,7 @@ impl View {
         }
         if let Some(model) = &self.data {
             if let Some(text) = &model.pretty {
+                swatches::enable(self.pretty);
                 set_editor_text(self.pretty, text);
                 select(self.pretty, 0, 0);
                 self.preview_ready = true;
