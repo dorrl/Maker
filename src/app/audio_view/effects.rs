@@ -125,6 +125,7 @@ pub(super) fn apply(
     rate: u32,
     semitones: f64,
     speed: f64,
+    gain: f64,
 ) -> io::Result<Vec<f64>> {
     let frames = input.len() / channels;
     let pitch = 2.0_f64.powf(semitones / 12.0);
@@ -145,7 +146,15 @@ pub(super) fn apply(
         drop(input);
         pitched
     };
-    Ok(stretch(pitched, channels, rate, output_frames))
+    let mut output = stretch(pitched, channels, rate, output_frames);
+    if gain == 0.0 {
+        output.fill(0.0);
+    } else if gain != 1.0 {
+        for sample in &mut output {
+            *sample = (*sample * gain).clamp(-f64::MAX, f64::MAX);
+        }
+    }
+    Ok(output)
 }
 
 // Waveform similarity overlap-add keeps the pitch of the resampled input while changing its duration.
@@ -260,7 +269,7 @@ mod tests {
         for (pitch, speed, frequency) in
             [(12.0, 1.0, 440.0), (0.0, 1.5, 220.0), (-12.0, 0.75, 110.0)]
         {
-            let output = apply(input.clone(), 1, rate, pitch, speed)?;
+            let output = apply(input.clone(), 1, rate, pitch, speed, 1.0)?;
             assert_eq!(output.len(), converted_frames(input.len(), speed));
             let middle = &output[output.len() / 4..output.len() * 3 / 4];
             let cycles = middle

@@ -356,7 +356,7 @@ impl App {
         {
             self.reveal_explorer_row(row);
             self.redraw_scroll_position(self.list);
-            self.remember_tree_focus(row, target.clone());
+            self.remember_tree_focus(target.clone());
         }
         if new_file {
             self.open_path(&target)?;
@@ -398,7 +398,7 @@ impl App {
             .or_else(|| rows.last().copied())
             .unwrap_or(usize::MAX);
         if let Some(path) = self.list_items.get(row).and_then(row_path) {
-            self.remember_tree_focus(row, path.to_owned());
+            self.remember_tree_focus(path.to_owned());
         } else {
             self.explorer_selection = None;
             self.queue_session_save();

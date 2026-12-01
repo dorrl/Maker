@@ -1,5 +1,6 @@
 use crate::{i18n, theme::Theme};
 pub(crate) mod completion;
+pub(crate) mod emmet;
 mod jsx;
 pub(crate) mod symbols;
 
@@ -7,7 +8,10 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
 };
 
 #[derive(Clone, Copy, Default)]
@@ -103,6 +107,21 @@ pub enum TerminalDock {
     Sidebar,
 }
 
+static PLAYBACK_VOLUME: LazyLock<AtomicU32> = LazyLock::new(|| {
+    let contents = Settings::path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    AtomicU32::new(read_playback_volume(&contents))
+});
+
+fn read_playback_volume(contents: &str) -> u32 {
+    contents
+        .lines()
+        .find_map(|line| line.strip_prefix("playback_volume=")?.parse::<u32>().ok())
+        .unwrap_or(100)
+        .min(100)
+}
+
 impl TerminalDock {
     fn name(self) -> &'static str {
         match self {
@@ -133,6 +152,9 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn playback_volume() -> u32 {
+        PLAYBACK_VOLUME.load(Ordering::Relaxed)
+    }
     fn path() -> Option<PathBuf> {
         Some(
             PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
@@ -200,28 +222,40 @@ impl Settings {
     }
 
     pub fn save(&self) -> io::Result<()> {
+        self.save_with_playback_volume(None)
+    }
+
+    pub fn save_with_playback_volume(&self, volume: Option<u32>) -> io::Result<()> {
+        static WRITE: Mutex<()> = Mutex::new(());
+        let _write = WRITE.lock().unwrap_or_else(|error| error.into_inner());
+        let volume = volume.unwrap_or_else(Self::playback_volume).min(100);
         let path = Self::path().ok_or_else(|| {
             io::Error::other(crate::i18n::text("ui.could.not.find.the.settings.path"))
         })?;
         fs::create_dir_all(path.parent().expect("settings has a parent directory"))?;
-        write_atomically(&path, |file| {
-            write!(
-                file,
-                "locale={}\ntheme={}\ndark={}\nwrap={}\nfont={}\npoints={}\nspaces={}\nsidebar_width={}\nsidebar_right={}\nterminal_dock={}\nterminal_height={}\nterminal_width={}\n",
-                self.locale.code(),
-                self.theme.name(),
-                self.dark(),
-                self.wrap,
-                self.font,
-                self.points,
-                self.spaces,
-                self.sidebar_width,
-                self.sidebar_right,
-                self.terminal_dock.name(),
-                self.terminal_height,
-                self.terminal_width
-            )
-        })
+        write_atomically(&path, |file| self.write(file, volume))?;
+        PLAYBACK_VOLUME.store(volume, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn write(&self, mut file: impl Write, volume: u32) -> io::Result<()> {
+        write!(
+            file,
+            "locale={}\ntheme={}\ndark={}\nwrap={}\nfont={}\npoints={}\nspaces={}\nsidebar_width={}\nsidebar_right={}\nterminal_dock={}\nterminal_height={}\nterminal_width={}\nplayback_volume={}\n",
+            self.locale.code(),
+            self.theme.name(),
+            self.dark(),
+            self.wrap,
+            self.font,
+            self.points,
+            self.spaces,
+            self.sidebar_width,
+            self.sidebar_right,
+            self.terminal_dock.name(),
+            self.terminal_height,
+            self.terminal_width,
+            volume,
+        )
     }
 }
 
@@ -1199,6 +1233,22 @@ fn bracket_tokens(text: &str, lang: Language, syntax: &[Token]) -> (Vec<Token>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_volume_is_persisted_and_defaults_for_older_settings() -> io::Result<()> {
+        assert_eq!(read_playback_volume("theme=dark\n"), 100);
+        assert_eq!(read_playback_volume("playback_volume=invalid\n"), 100);
+        assert_eq!(read_playback_volume("playback_volume=150\n"), 100);
+        for volume in [0, 37, 100] {
+            let mut serialized = Vec::new();
+            Settings::default().write(&mut serialized, volume)?;
+            assert_eq!(
+                read_playback_volume(std::str::from_utf8(&serialized).unwrap()),
+                volume
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn rust_module_declarations_and_namespace_paths_have_distinct_colors() {

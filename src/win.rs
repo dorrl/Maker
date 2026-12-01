@@ -142,7 +142,6 @@ const SWP_NOMOVE: u32 = 2;
 const SWP_NOZORDER: u32 = 4;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const SWP_HIDEWINDOW: u32 = 0x0080;
-const WS_EX_COMPOSITED: u32 = 0x02000000;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -343,7 +342,9 @@ struct TomRangeVtable {
     release: unsafe extern "system" fn(*mut TomRange) -> u32,
     before_start: [usize; 11],
     get_start: unsafe extern "system" fn(*mut TomRange, *mut i32) -> i32,
-    before_font: [usize; 3],
+    set_start: usize,
+    get_end: unsafe extern "system" fn(*mut TomRange, *mut i32) -> i32,
+    set_end: usize,
     get_font: unsafe extern "system" fn(*mut TomRange, *mut *mut TomFont) -> i32,
     set_font: usize,
     get_para: unsafe extern "system" fn(*mut TomRange, *mut *mut TomPara) -> i32,
@@ -385,41 +386,60 @@ struct TomParaVtable {
     set_indents: unsafe extern "system" fn(*mut TomPara, f32, f32, f32) -> i32,
 }
 
+pub struct TextAnchor(*mut TomRange);
+
+impl TextAnchor {
+    pub fn bounds(&self) -> Option<Selection> {
+        let mut bounds = Selection::default();
+        unsafe {
+            let vtable = &*(*self.0).vtable;
+            ((vtable.get_start)(self.0, &mut bounds.start) >= 0
+                && (vtable.get_end)(self.0, &mut bounds.end) >= 0)
+                .then_some(bounds)
+        }
+    }
+}
+
+impl Drop for TextAnchor {
+    fn drop(&mut self) {
+        unsafe { ((*(*self.0).vtable).release)(self.0) };
+    }
+}
+
 pub struct TextGap {
-    range: *mut TomRange,
+    range: TextAnchor,
     paragraph: bool,
 }
 
 impl TextGap {
     pub fn set(&self, points: f32) -> bool {
+        if self.paragraph {
+            return self.set_indents(points, 0.0);
+        }
         unsafe {
-            let range = &*(*self.range).vtable;
-            if self.paragraph {
-                let mut para = null_mut();
-                if (range.get_para)(self.range, &mut para) < 0 || para.is_null() {
-                    return false;
-                }
-                let table = &*(*para).vtable;
-                let applied = (table.set_indents)(para, points, 0.0, 0.0) >= 0;
-                (table.release)(para);
-                applied
-            } else {
-                let mut font = null_mut();
-                if (range.get_font)(self.range, &mut font) < 0 || font.is_null() {
-                    return false;
-                }
-                let table = &*(*font).vtable;
-                let applied = (table.set_spacing)(font, points) >= 0;
-                (table.release)(font);
-                applied
+            let range = &*(*self.range.0).vtable;
+            let mut font = null_mut();
+            if (range.get_font)(self.range.0, &mut font) < 0 || font.is_null() {
+                return false;
             }
+            let table = &*(*font).vtable;
+            let applied = (table.set_spacing)(font, points) >= 0;
+            (table.release)(font);
+            applied
         }
     }
-}
 
-impl Drop for TextGap {
-    fn drop(&mut self) {
-        unsafe { ((*(*self.range).vtable).release)(self.range) };
+    pub fn set_indents(&self, first: f32, following: f32) -> bool {
+        unsafe {
+            let mut para = null_mut();
+            if ((*(*self.range.0).vtable).get_para)(self.range.0, &mut para) < 0 || para.is_null() {
+                return false;
+            }
+            let table = &*(*para).vtable;
+            let applied = (table.set_indents)(para, first, following, 0.0) >= 0;
+            (table.release)(para);
+            applied
+        }
     }
 }
 
@@ -550,11 +570,8 @@ pub struct FormattingPause {
 
 impl FormattingPause {
     pub fn text_gap(&self, start: i32, end: i32, paragraph: bool) -> Option<TextGap> {
-        unsafe {
-            let range = tom_range(self.document, start)?;
-            let gap = TextGap { range, paragraph };
-            (((*(*range).vtable).set_range)(range, start, end) >= 0).then_some(gap)
-        }
+        let range = unsafe { anchored_range(self.document, start, end)? };
+        Some(TextGap { range, paragraph })
     }
 
     pub fn range_color(&self) -> Option<RangeColor> {
@@ -1006,6 +1023,25 @@ pub fn rendered_pixel(point: Point, draw: impl FnOnce(Handle)) -> io::Result<u32
 }
 
 #[cfg(test)]
+pub fn update_includes(window: Handle, point: Point) -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetUpdateRgn(window: Handle, region: Handle, erase: i32) -> i32;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn PtInRegion(region: Handle, x: i32, y: i32) -> i32;
+    }
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let includes =
+            GetUpdateRgn(window, region, 0) > 1 && PtInRegion(region, point.x, point.y) != 0;
+        DeleteObject(region);
+        includes
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn draws_top_down_alpha_bitmaps() -> io::Result<()> {
     let source = AlphaBitmap::new(1, 2, &[0, 0, 255, 255, 128, 0, 0, 128])?;
@@ -1162,7 +1198,7 @@ pub fn setup(class: &str, proc: Proc) -> io::Result<()> {
         }
         let common = InitControls {
             size: size_of::<InitControls>() as u32,
-            classes: 8,
+            classes: 0x0004 | 0x0008, // ICC_BAR_CLASSES | ICC_TAB_CLASSES
         };
         if InitCommonControlsEx(&common) == 0 {
             return Err(io::Error::last_os_error());
@@ -1200,7 +1236,7 @@ pub fn main_window(class: &str) -> io::Result<Handle> {
     let (class, title) = (wide(class), wide("Maker"));
     let handle = unsafe {
         CreateWindowExW(
-            WS_EX_COMPOSITED,
+            0,
             class.as_ptr(),
             title.as_ptr(),
             0x02cf0000,
@@ -2579,9 +2615,18 @@ pub fn list_caret(list: Handle) -> Option<usize> {
 }
 
 pub fn list_select(list: Handle, row: usize) {
-    send(list, LB_SETSEL, 0, -1);
-    list_mark(list, row);
-    list_set_caret(list, row);
+    let selected = list_selection(list);
+    for &previous in &selected {
+        if previous != row {
+            send(list, LB_SETSEL, 0, previous as isize);
+        }
+    }
+    if !selected.contains(&row) {
+        list_mark(list, row);
+    }
+    if list_caret(list) != Some(row) {
+        list_set_caret(list, row);
+    }
     send(list, 0x019c, row, 0);
 }
 
@@ -3068,6 +3113,21 @@ unsafe fn tom_range(document: *mut TextDocument, position: i32) -> Option<*mut T
     let mut range = null_mut();
     let status = unsafe { ((*(*document).vtable).range)(document, position, position, &mut range) };
     (status == 0 && !range.is_null()).then_some(range)
+}
+
+unsafe fn anchored_range(document: *mut TextDocument, start: i32, end: i32) -> Option<TextAnchor> {
+    let range = unsafe { tom_range(document, start)? };
+    let anchor = TextAnchor(range);
+    (unsafe { ((*(*range).vtable).set_range)(range, start, end) } >= 0).then_some(anchor)
+}
+
+pub fn anchor_text(window: Handle, start: i32, end: i32) -> Option<TextAnchor> {
+    let document = text_document(window)?;
+    unsafe {
+        let anchor = anchored_range(document, start, end);
+        ((*(*document).vtable).release)(document);
+        anchor
+    }
 }
 
 pub fn editor_paragraph(window: Handle, position: i32) -> Option<(usize, i32)> {

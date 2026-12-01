@@ -17,17 +17,14 @@ fn identifier(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-')
 }
 
-pub(super) fn scan(source: &str) -> impl Iterator<Item = (i32, i32, Literal<'_>)> {
+pub(super) fn scan(source: &str) -> impl Iterator<Item = (i32, Literal<'_>)> {
     let mut previous = None;
     let mut offset = 0;
     let mut consumed = 0;
-    let mut spaces = 0;
     source.char_indices().filter_map(move |(at, c)| {
         let before = previous.replace(c);
         let start = offset;
         offset += c.len_utf16() as i32;
-        let padding = spaces;
-        spaces = if c == ' ' { (spaces + 1).min(4) } else { 0 };
         if at < consumed || before.is_some_and(|c| identifier(c) || c == '#') {
             return None;
         }
@@ -63,7 +60,7 @@ pub(super) fn scan(source: &str) -> impl Iterator<Item = (i32, i32, Literal<'_>)
         if source[consumed..].chars().next().is_some_and(identifier) {
             return None;
         }
-        Some((start, padding, literal))
+        Some((start, literal))
     })
 }
 
@@ -295,7 +292,7 @@ mod tests {
                       hsl(.5turn 100% 50%) hsla(240deg, 100%, 50%, .25) hwb(60 0% 0%) \
                       rgb(3, 4) not_rgb(1 2 3) #12345 #120oops one#abc";
         let values: Vec<_> = scan(source)
-            .map(|(start, _, color)| (start, color.color.0))
+            .map(|(start, color)| (start, color.color.0))
             .collect();
         assert_eq!(values[0].0, 4);
         assert_eq!(
@@ -327,9 +324,9 @@ mod tests {
             ("hwb(0rad 0% 0%)", "hwb("),
         ] {
             let color = Rgba([51, 135, 184, 148]);
-            let value = scan(original).next().unwrap().2.with_color(color);
+            let value = scan(original).next().unwrap().1.with_color(color);
             assert!(value.starts_with(prefix), "{value}");
-            assert_eq!(scan(&value).next().unwrap().2.color, color, "{value}");
+            assert_eq!(scan(&value).next().unwrap().1.color, color, "{value}");
         }
     }
 }

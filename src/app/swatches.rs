@@ -18,6 +18,7 @@ struct Preview {
     viewport: Option<Viewport>,
     marks: Vec<Marker>,
     gaps: Vec<(GapKey, TextGap)>,
+    continuations: Vec<(i32, TextGap)>,
     text_changed: bool,
 }
 
@@ -167,7 +168,7 @@ fn visible_literals(editor: Handle, view: Viewport) -> Vec<(GapKey, Marker)> {
     }
     for range in visible_ranges(editor, view) {
         let source = editor_range(editor, range.start, range.end);
-        for (offset, _, literal) in literal::scan(&source) {
+        for (offset, literal) in literal::scan(&source) {
             let start = range.start + offset;
             let paragraph = start == 0 || editor_line_break_before(editor, start);
             let gap = if paragraph {
@@ -234,9 +235,16 @@ fn update_gaps(editor: Handle, preview: &mut Preview, wanted: &[(GapKey, Marker)
     };
     let mask = send(editor, EM_SETEVENTMASK, 0, 0);
     let dirty = send(editor, EM_GETMODIFY, 0, 0);
+    let read_only = editor_read_only(editor);
+    if read_only {
+        send(editor, EM_SETREADONLY, 0, 0);
+    }
     let mut scroll = Point::default();
     send(editor, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
     for (_, gap) in preview.gaps.drain(..) {
+        gap.set(0.0);
+    }
+    for (_, gap) in preview.continuations.drain(..) {
         gap.set(0.0);
     }
     let padding = (3 * paint.dpi / 96).max(2);
@@ -249,6 +257,38 @@ fn update_gaps(editor: Handle, preview: &mut Preview, wanted: &[(GapKey, Marker)
         }
     }
     drop(hold);
+    // A literal can move onto a continuation row while the preceding character
+    // stays on the previous row. Reserve its room in that paragraph's wrap indent.
+    let mut wrapped = Vec::new();
+    for (key, mark) in wanted.iter().filter(|(key, _)| !key.paragraph) {
+        if let (Some(text), Some(before)) = (
+            position(editor, mark.range.start),
+            position(editor, key.range.start),
+        ) && text.y != before.y
+            && let Some((_, start)) = editor_paragraph(editor, mark.range.start)
+        {
+            wrapped.push(start);
+        }
+    }
+    wrapped.sort_unstable();
+    wrapped.dedup();
+    if !wrapped.is_empty()
+        && let Some(hold) = pause_formatting(editor)
+    {
+        for start in wrapped {
+            let first_has_swatch = wanted
+                .iter()
+                .any(|(key, _)| key.paragraph && key.range.start == start);
+            if let Some(gap) = hold.text_gap(start, start + 1, true)
+                && gap.set_indents(if first_has_swatch { 0.0 } else { -points }, points)
+            {
+                preview.continuations.push((start, gap));
+            }
+        }
+    }
+    if read_only {
+        send(editor, EM_SETREADONLY, 1, 0);
+    }
     send(editor, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
     send(editor, EM_SETMODIFY, usize::from(dirty != 0), 0);
     send(editor, EM_SETEVENTMASK, 0, mask);
@@ -285,10 +325,16 @@ fn with_preview<T>(
                         view.text.left
                     } else {
                         let before = position(editor, key.range.start)?;
-                        if before.y != text.y {
-                            return None;
+                        if before.y == text.y {
+                            before.x
+                        } else {
+                            let (_, paragraph) = editor_paragraph(editor, mark.range.start)?;
+                            preview
+                                .continuations
+                                .binary_search_by_key(&paragraph, |(start, _)| *start)
+                                .ok()?;
+                            view.text.left
                         }
-                        before.x
                     };
                     let x = text.x - size - padding;
                     if x < room.max(view.text.left)
@@ -410,7 +456,7 @@ fn replace(editor: Handle, revision: u64, mark: &Marker, color: Rgba<u8>) {
     {
         return;
     }
-    let Some((0, _, original)) = literal::scan(&mark.original).next() else {
+    let Some((0, original)) = literal::scan(&mark.original).next() else {
         return;
     };
     let updated = original.with_color(color);
@@ -459,6 +505,8 @@ mod tests {
             None,
             Some((&settings.font, settings.points)),
         );
+        let line_start = text::wide_offset(&source, source.find("#ffeedd").unwrap());
+        let first_x = position(editor, line_start).unwrap().x;
         show(window, true);
         show(editor, true);
         let marks = with_preview(editor, |preview, _, _| preview.marks.clone()).unwrap();
@@ -471,6 +519,14 @@ mod tests {
         );
         let opaque = marks[0].square;
         assert!(opaque.width() >= 12, "expected a larger swatch");
+        for mark in &marks {
+            let literal = position(editor, mark.range.start).unwrap();
+            assert!(
+                mark.square.right < literal.x,
+                "swatch must precede its text"
+            );
+        }
+        assert!(position(editor, line_start).unwrap().x >= first_x + opaque.width());
         let pixel = Point {
             x: opaque.left + 2,
             y: opaque.top + 2,
@@ -527,6 +583,35 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(last, Some(vec!["hsl(0 50% 75%)".into()]));
+
+        send(editor, EM_SETREADONLY, 0, 0);
+        send(editor, EM_LINESCROLL, 0, -42);
+        prepare(editor);
+        select(editor, line_start, line_start + 1);
+        replace_selection(editor, "x");
+        prepare(editor);
+        assert_eq!(position(editor, line_start).unwrap().x, first_x);
+        assert!(editor_text(editor).contains("xffeedd"));
+
+        set_editor_text(editor, "some text before a long color #fff tail");
+        send(editor, EM_SETTARGETDEVICE, 0, 0);
+        place(editor, 0, 0, 260, 160);
+        let mut found_wrap = false;
+        for width in 130..260 {
+            place(editor, 0, 0, width, 160);
+            let placed = with_preview(editor, |preview, _, _| {
+                (!preview.continuations.is_empty()).then_some(preview.marks.clone())
+            })
+            .flatten();
+            if let Some(marks) = placed {
+                assert_eq!(marks.len(), 1);
+                let mark = &marks[0];
+                assert!(mark.square.right < position(editor, mark.range.start).unwrap().x);
+                found_wrap = true;
+                break;
+            }
+        }
+        assert!(found_wrap, "expected a color at the start of a wrapped row");
 
         unsafe { DestroyWindow(window) };
         PAINT.set(None);

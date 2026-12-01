@@ -34,6 +34,7 @@ pub(super) enum Icon {
     Pitch,
     Speed,
     AudioInsert,
+    Volume,
     Component,
 }
 
@@ -259,6 +260,21 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             lines(&[(3., 11.), (6., 11.), (8., 6.), (11., 17.), (13., 11.)]);
             lines(&[(18., 8.), (18., 16.)]);
             lines(&[(14., 12.), (22., 12.)]);
+        }
+        Icon::Volume => {
+            lines(&[
+                (3., 9.),
+                (7., 9.),
+                (12., 5.),
+                (12., 19.),
+                (7., 15.),
+                (3., 15.),
+                (3., 9.),
+            ]);
+            path.move_to(15., 8.);
+            path.quad_to(19., 12., 15., 16.);
+            path.move_to(18., 5.);
+            path.quad_to(25., 12., 18., 19.);
         }
         Icon::Component => {
             lines(&[(7., 6.), (2., 12.), (7., 18.)]);

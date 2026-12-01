@@ -175,14 +175,9 @@ fn hover_row(window: Handle, next: Option<usize>) {
     let old = HOVERED_ROW.replace(next);
     if old != next {
         for (list, row) in old.into_iter().chain(next) {
-            let entering = next == Some((list, row));
-            motion::animate(
-                unsafe { GetParent(list) },
-                Key::item(list, row, Effect::Hover),
-                Area::Item,
-                !entering,
-                entering,
-            );
+            if let Some(rect) = list_item_rect(list, row) {
+                repaint_rect(list, rect);
+            }
         }
     }
 }
@@ -698,6 +693,15 @@ extern "system" fn control_proc(
     if rich_edit && swatches::before_input(window, message, lp) {
         return isize::from(message == WM_SETCURSOR);
     }
+    if id == EDITOR
+        && message == 0x0102
+        && unsafe { GetKeyState(0x11) >= 0 && GetKeyState(0x12) >= 0 }
+        && char::from_u32(wp as u32)
+            .is_some_and(|ch| with_app(|app| app.pair_character(window, ch)).unwrap_or(false))
+    {
+        queue_scroll_sync(parent, window);
+        return 0;
+    }
     if rich_edit && message == WM_MOUSEWHEEL && wp & 0x0c == 0 {
         scroll_editor_wheel(window, wp);
         return 0;
@@ -723,10 +727,22 @@ extern "system" fn control_proc(
         if HOVERED_ROW.get().is_none_or(|(list, _)| list != window) {
             watch_mouse(window);
         }
-        hover_row(window, list_at(window, lp));
+        let next = bounds(window)
+            .has(Point::packed(lp))
+            .then(|| list_at(window, lp))
+            .flatten();
+        hover_row(window, next);
+        const MOUSE_BUTTONS: usize = 0x73;
+        if wp & MOUSE_BUTTONS == 0 {
+            return 0;
+        }
     }
     if row_list && message == WM_MOUSELEAVE {
         clear_file_hover(window);
+        return 0;
+    }
+    if row_list && message == WM_NCDESTROY {
+        reset_file_motion(window);
     }
     if row_list && matches!(message, WM_MOUSEWHEEL | WM_VSCROLL) {
         reset_file_motion(window);
@@ -887,10 +903,10 @@ pub(super) fn handle_parent_message(message: u32, wp: usize, modifiers: isize) -
         EXPLORER_CLICK => {
             with_app(|app| {
                 if (app.is_tree() || app.git.open)
-                    && wp < app.list_items.len()
                     && modifiers & 0x0c == 0
+                    && list_caret(app.list) == Some(wp)
+                    && send(app.list, 0x0187, wp, 0) > 0
                 {
-                    select_file_row(app.list, wp);
                     app.track_explorer_selection();
                     let opened = match app.list_items.get(wp) {
                         Some(ListItem::Archive { path, .. }) if modifiers == TREE_ARROW => {
@@ -984,10 +1000,7 @@ pub(super) fn button_tint(item: &DrawItem, palette: Paint, base: u32, active: bo
 pub(super) fn file_row_tint(item: &DrawItem, palette: Paint) -> u32 {
     let index = item.item as usize;
     let key = |effect| Key::item(item.window, index, effect);
-    let hover = motion::value(
-        key(Effect::Hover),
-        HOVERED_ROW.get() == Some((item.window, index)),
-    );
+    let hover = f32::from(row_is_hovered(item.window, index));
     let selected = motion::value(key(Effect::Selected), item.state & 1 != 0);
     let color = motion::mix(palette.panel_rgb, palette.control_rgb, hover * 0.67);
     motion::mix(color, palette.selected_rgb, selected)
@@ -3097,6 +3110,158 @@ pub(super) fn chevron(dc: Handle, center: Point, radius: i32, open: f32, color: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_explorer_row_keeps_other_rows_and_viewport_in_place() -> io::Result<()> {
+        thread_local! {
+            static DRAWN_ROWS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        }
+        extern "system" fn record_rows(
+            window: Handle,
+            message: u32,
+            wp: usize,
+            lp: isize,
+            _id: usize,
+            _data: usize,
+        ) -> isize {
+            if message == WM_DRAWITEM && wp == LIST {
+                let item = unsafe { &*(lp as *const DrawItem) };
+                DRAWN_ROWS.with_borrow_mut(|rows| rows.push(item.item));
+            }
+            unsafe { DefSubclassProc(window, message, wp, lp) }
+        }
+
+        let _ole = Ole::init()?;
+        let class = "MakerExplorerClickTest";
+        setup(class, window_proc)?;
+        register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        let path = std::env::temp_dir().join(format!("maker-explorer-{}.txt", std::process::id()));
+        fs::write(&path, "preview")?;
+        app.root = path.parent().map(Path::to_owned);
+        app.sidebar = true;
+        app.set_list(
+            (0..80)
+                .map(|row| {
+                    let file = if row == 1 {
+                        path.clone()
+                    } else {
+                        path.with_file_name(format!("file-{row}.txt"))
+                    };
+                    ListItem::File(file, Some(0))
+                })
+                .collect(),
+        );
+        app.layout();
+        let list = app.list;
+        APP.with_borrow_mut(|slot| *slot = Some(app));
+        show(window, true);
+        list_select(list, 0);
+        unsafe {
+            SetFocus(list);
+            UpdateWindow(window);
+            UpdateWindow(list);
+        }
+        subclass(window, record_rows, 0);
+        let rect = list_item_rect(list, 1).unwrap();
+        let point = (32 | ((rect.top + rect.height() / 2) as usize) << 16) as isize;
+        let click = || {
+            send(list, WM_LBUTTONDOWN, 1, point);
+            send(list, WM_LBUTTONUP, 0, point);
+        };
+        let dispatch_click = || unsafe {
+            let mut message: Msg = zeroed();
+            assert_ne!(
+                PeekMessageW(&mut message, window, EXPLORER_CLICK, EXPLORER_CLICK, 1),
+                0
+            );
+            DispatchMessageW(&message);
+        };
+        click();
+        dispatch_click();
+        unsafe {
+            UpdateWindow(window);
+            UpdateWindow(list);
+        }
+        let drawn = DRAWN_ROWS.with_borrow_mut(std::mem::take);
+        assert!(drawn.contains(&1), "clicked row was not redrawn: {drawn:?}");
+        assert!(
+            drawn.iter().all(|&row| row < 2),
+            "unrelated rows were redrawn: {drawn:?}"
+        );
+        assert!(with_app(|app| app.find_open_path(&path).is_some()).unwrap());
+
+        click();
+        send(list, LB_SETTOPINDEX, 40, 0);
+        dispatch_click();
+        assert_eq!(send(list, LB_GETTOPINDEX, 0, 0), 40);
+        assert_eq!(with_app(|app| app.explorer_top), Some(40));
+        APP.with_borrow_mut(|slot| slot.take());
+        unsafe { DestroyWindow(window) };
+        fs::remove_file(path)
+    }
+
+    #[test]
+    fn pointer_hover_invalidates_only_the_entered_and_departed_list_rows() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerListHoverTest";
+        setup(class, window_proc)?;
+        let parent = main_window(class)?;
+        let list = child(parent, LIST, "LISTBOX", "", WS_VSCROLL | LBS_HASSTRINGS)?;
+        watch_control(list, false);
+        place(list, 0, 0, 180, 110);
+        for label in ["First", "Second", "Third"] {
+            list_entry(list, label, 0);
+        }
+        show(parent, true);
+        show(list, true);
+        unsafe {
+            UpdateWindow(list);
+        }
+        let points = [0, 1, 2].map(|row| {
+            let rect = list_item_rect(list, row).unwrap();
+            Point {
+                x: rect.left + 4,
+                y: rect.top + rect.height() / 2,
+            }
+        });
+        let move_to = |point: Point| {
+            let packed = (point.x as u16 as usize | (point.y as u16 as usize) << 16) as isize;
+            send(list, WM_MOUSEMOVE, 0, packed);
+        };
+        move_to(points[0]);
+        assert_eq!(
+            points.map(|point| update_includes(list, point)),
+            [true, false, false]
+        );
+        unsafe {
+            UpdateWindow(list);
+        }
+        move_to(points[2]);
+        assert_eq!(
+            points.map(|point| update_includes(list, point)),
+            [true, false, true]
+        );
+        unsafe {
+            UpdateWindow(list);
+        }
+        move_to(points[2]);
+        assert_eq!(
+            points.map(|point| update_includes(list, point)),
+            [false, false, false]
+        );
+        send(list, WM_MOUSELEAVE, 0, 0);
+        assert_eq!(
+            points.map(|point| update_includes(list, point)),
+            [false, false, true]
+        );
+        unsafe {
+            DestroyWindow(parent);
+        }
+        Ok(())
+    }
     #[test]
     fn thumb_scales_to_both_limits() {
         let info = ScrollInfo::sample(0, 99999, 800, 49600);

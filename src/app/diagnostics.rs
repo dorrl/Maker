@@ -189,7 +189,7 @@ impl App {
     fn errors(&self, editor: Handle) -> &[Selection] {
         self.documents
             .iter()
-            .find(|doc| doc.editor == editor)
+            .find(|doc| doc.editor == editor && !doc.is_preview())
             .and_then(|doc| {
                 doc.syntax_errors
                     .as_ref()
@@ -272,6 +272,56 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syntax_error_underlines_and_track_marks_clear_after_editing() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerSyntaxDecorationTest";
+        setup(class, window_proc)?;
+        chrome::register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        app.add_document(
+            Some(PathBuf::from("syntax.js")),
+            "syntax.js".into(),
+            "1;\n(\n2;",
+            Encoding::default(),
+        )?;
+        let index = app.active.unwrap();
+        let editor = app.documents[index].editor;
+        let mark = app.errors(editor)[0];
+        let palette = PAINT.get().unwrap();
+        let color = palette.highlight(Color::UnmatchedBracket);
+        let start = swatches::position(editor, mark.start).unwrap();
+        let point = Point {
+            x: start.x,
+            y: start.y + palette.gutter_height - app.px(2).max(1),
+        };
+        assert_eq!(
+            rendered_pixel(point, |dc| app.paint_syntax_errors(editor, dc))?,
+            color
+        );
+        let rail = Rect::from_size(0, 0, 12, 102);
+        let tick = Point {
+            x: 0,
+            y: (rail.height() - app.px(2).max(2)) / 2,
+        };
+        assert_eq!(
+            rendered_pixel(tick, |dc| app.paint_syntax_track(editor, dc, rail, palette))?,
+            color
+        );
+        select(editor, mark.start, mark.end);
+        app.insert(editor, "()");
+        app.format(index, false);
+        assert!(app.errors(editor).is_empty());
+        assert_ne!(
+            rendered_pixel(tick, |dc| app.paint_syntax_track(editor, dc, rail, palette))?,
+            color
+        );
+        unsafe { DestroyWindow(window) };
+        Ok(())
+    }
 
     #[test]
     fn marks_unmatched_brackets_and_parser_errors_in_source_coordinates() {

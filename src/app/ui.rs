@@ -24,6 +24,176 @@ pub(super) fn center_input(control: Handle, border: bool) {
     }
 }
 
+const TRACK_POSITION: u32 = 0x0400;
+const TRACK_SET_POSITION: u32 = 0x0405;
+const TRACK_THUMB_RECT: u32 = 0x0419;
+const TRACK_CHANNEL_RECT: u32 = 0x041a;
+
+#[derive(Clone, Copy)]
+pub(super) struct SliderRange {
+    pub min: i32,
+    pub max: i32,
+    pub decimals: u32,
+}
+
+impl SliderRange {
+    fn scale(self) -> f64 {
+        f64::from(10u32.pow(self.decimals))
+    }
+
+    pub fn create(
+        self,
+        parent: Handle,
+        id: usize,
+        label: &str,
+        value: f64,
+        panel: bool,
+    ) -> io::Result<Handle> {
+        let track = child(parent, id, "msctls_trackbar32", label, WS_TABSTOP | 0x0010)?; // TBS_NOTICKS
+        send(track, 0x0407, 0, self.min as isize); // TBM_SETRANGEMIN
+        send(track, 0x0408, 0, self.max as isize); // TBM_SETRANGEMAX
+        send(
+            track,
+            0x0415,
+            0,
+            ((self.max - self.min) / 10).max(1) as isize,
+        ); // TBM_SETPAGESIZE
+        send(track, 0x0417, 0, 1); // TBM_SETLINESIZE
+        self.set_position(track, value);
+        subclass(track, slider_proc, usize::from(panel));
+        Ok(track)
+    }
+
+    pub fn read(self, input: Handle) -> Option<f64> {
+        let value = caption(input)
+            .trim()
+            .replace(',', ".")
+            .parse::<f64>()
+            .ok()?;
+        let scaled = value * self.scale();
+        (f64::from(self.min)..=f64::from(self.max))
+            .contains(&scaled)
+            .then_some(value)
+    }
+
+    fn set_position(self, track: Handle, value: f64) {
+        let position = (value * self.scale()).round() as isize;
+        if send(track, TRACK_POSITION, 0, 0) != position {
+            send(track, TRACK_SET_POSITION, 1, position);
+        }
+    }
+
+    pub fn sync_from_input(self, input: Handle, track: Handle) {
+        if let Some(value) = self.read(input) {
+            self.set_position(track, value);
+        }
+    }
+
+    pub fn sync_from_slider(self, track: Handle, input: Handle) {
+        let value = send(track, TRACK_POSITION, 0, 0) as f64 / self.scale();
+        let text = format!("{:.*}", self.decimals as usize, value);
+        if caption(input) != text {
+            title(input, &text);
+        }
+        repaint(track);
+    }
+}
+
+extern "system" fn slider_proc(
+    window: Handle,
+    message: u32,
+    wp: usize,
+    lp: isize,
+    _: usize,
+    panel: usize,
+) -> isize {
+    let Some(paint) = PAINT.get() else {
+        return unsafe { DefSubclassProc(window, message, wp, lp) };
+    };
+    if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+        let draw = |dc, area: Rect| {
+            fill(
+                dc,
+                area,
+                if panel != 0 {
+                    paint.panel
+                } else {
+                    paint.background
+                },
+            );
+            let mut channel = Rect::default();
+            let mut thumb = Rect::default();
+            send(
+                window,
+                TRACK_CHANNEL_RECT,
+                0,
+                &mut channel as *mut _ as isize,
+            );
+            send(window, TRACK_THUMB_RECT, 0, &mut thumb as *mut _ as isize);
+            let enabled = unsafe { IsWindowEnabled(window) } != 0;
+            let scale = |n: i32| (n * paint.dpi / 96).max(1);
+            let y = area.top + area.height() / 2;
+            let x = thumb.left + thumb.width() / 2;
+            let track = Rect::from_size(channel.left, y - scale(2), channel.width(), scale(4));
+            let accent = if enabled { paint.accent } else { paint.muted };
+            fill_rounded(dc, track, scale(2), paint.border_rgb);
+            if x > track.left {
+                fill_rounded(
+                    dc,
+                    Rect {
+                        right: x.min(track.right),
+                        ..track
+                    },
+                    scale(2),
+                    accent,
+                );
+            }
+            let radius = scale(5);
+            let focused = enabled && unsafe { GetFocus() } == window;
+            if focused {
+                let halo = radius + scale(3);
+                fill_rounded(
+                    dc,
+                    Rect::from_size(x - halo, y - halo, 2 * halo, 2 * halo),
+                    halo,
+                    paint.selected_rgb,
+                );
+            }
+            fill_rounded(
+                dc,
+                Rect::from_size(x - radius, y - radius, 2 * radius, 2 * radius),
+                radius,
+                accent,
+            );
+        };
+        if message == WM_PAINT {
+            buffered_paint(window, draw);
+        } else {
+            draw(wp as Handle, bounds(window));
+        }
+        return 0;
+    }
+    if message == WM_ERASEBKGND {
+        return 1;
+    }
+    let result = unsafe { DefSubclassProc(window, message, wp, lp) };
+    if matches!(message, WM_SETFOCUS | WM_KILLFOCUS | TRACK_SET_POSITION) {
+        repaint(window);
+    }
+    if message == WM_SETFOCUS {
+        unsafe {
+            let id = GetDlgCtrlID(window) as usize;
+            PostMessageW(
+                GetParent(window),
+                WM_COMMAND,
+                id | ((EN_SETFOCUS as usize) << 16),
+                window,
+            );
+        }
+    }
+    result
+}
+
 extern "system" fn input_proc(
     window: Handle,
     message: u32,

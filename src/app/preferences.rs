@@ -10,6 +10,13 @@ const SIDEBAR_ROW: i32 = 6;
 const APPLY: i32 = 7;
 const CLOSE: i32 = 8;
 const LANGUAGE_ROW: i32 = 9;
+const VOLUME_ENTRY: i32 = 10;
+const VOLUME_SLIDER: i32 = 11;
+const VOLUME: ui::SliderRange = ui::SliderRange {
+    min: 0,
+    max: 100,
+    decimals: 0,
+};
 const GET_SELECTION: u32 = 0x0147;
 const SET_SELECTION: u32 = 0x014e;
 const SHOW_DROPDOWN: u32 = 0x014f;
@@ -27,6 +34,7 @@ const REPAINT_FONT_FRAME: u32 = 0x8000;
 thread_local! {
     static FONT_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static CHANGING_FONT_CHOICES: Cell<bool> = const { Cell::new(false) };
+    static DISPLAYED_VOLUME: Cell<u32> = const { Cell::new(100) };
 }
 
 const ROWS: [(i32, i32, &str); 7] = [
@@ -105,6 +113,7 @@ fn paint_settings(dc: Handle, area: Rect, paint: Paint) {
     for (top, height, key) in [
         (95, 154, "settings.appearance"),
         (261, 190, "settings.editor"),
+        (463, 77, "settings.audio"),
     ] {
         fill_rounded(dc, rect(24, top, 515, height), px(5), paint.border_rgb);
         fill_rounded(
@@ -132,7 +141,23 @@ fn paint_settings(dc: Handle, area: Rect, paint: Paint) {
             false,
         );
     }
-    fill(dc, rect(24, 466, 515, 1), paint.border);
+    draw_label(
+        dc,
+        rect(42, 500, 217, 27),
+        i18n::text("settings.playback_volume"),
+        paint.font,
+        paint.foreground,
+        false,
+    );
+    draw_label(
+        dc,
+        rect(509, 500, 18, 27),
+        "%",
+        paint.font,
+        paint.muted,
+        false,
+    );
+    fill(dc, rect(24, 553, 515, 1), paint.border);
 }
 
 fn combo_label(window: Handle, index: usize) -> String {
@@ -378,6 +403,14 @@ extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize)
                 return choice_colors(wp as Handle, paint);
             }
         }
+        WM_HSCROLL if lp != 0 && lp == field(window, VOLUME_SLIDER) => {
+            VOLUME.sync_from_slider(lp, field(window, VOLUME_ENTRY));
+            return 0;
+        }
+        WM_COMMAND if wp & 0xffff == VOLUME_ENTRY as usize && wp >> 16 == EN_CHANGE as usize => {
+            VOLUME.sync_from_input(lp, field(window, VOLUME_SLIDER));
+            return 0;
+        }
         WM_COMMAND if wp & 0xffff == APPLY as usize => {
             with_app(|app| {
                 if let Err(error) = app.save_preferences(window) {
@@ -481,6 +514,36 @@ fn update_font_choices(control: Handle, value: &str, filtering: bool) {
 }
 
 impl App {
+    #[cfg(test)]
+    pub(super) fn verify_playback_slider(&self) -> io::Result<()> {
+        register()?;
+        let window = tool_window(
+            CLASS,
+            "Playback volume",
+            self.window,
+            Point {
+                x: self.px(572),
+                y: self.px(640),
+            },
+        )?;
+        let result = (|| {
+            self.build_preferences(window)?;
+            let edit = field(window, VOLUME_ENTRY);
+            let track = field(window, VOLUME_SLIDER);
+            title(edit, "37");
+            assert_eq!(send(track, 0x0400, 0, 0), 37);
+            send(track, 0x0405, 1, 76);
+            send(window, WM_HSCROLL, 0, track);
+            assert_eq!(caption(edit), "76");
+            title(edit, "101");
+            assert!(VOLUME.read(edit).is_none());
+            assert_eq!(send(track, 0x0400, 0, 0), 76);
+            Ok(())
+        })();
+        unsafe { DestroyWindow(window) };
+        result
+    }
+
     pub(super) fn open_font_preferences(&mut self) -> io::Result<()> {
         self.open_preferences()?;
         let combo = field(self.preferences_window, FONT_ROW);
@@ -503,7 +566,7 @@ impl App {
             self.window,
             Point {
                 x: self.px(572),
-                y: self.px(555),
+                y: self.px(640),
             },
         )?;
         if let Err(error) = self.build_preferences(window) {
@@ -580,17 +643,33 @@ impl App {
                 }
             }
         }
+        let track = VOLUME.create(
+            window,
+            VOLUME_SLIDER as usize,
+            i18n::text("settings.playback_volume"),
+            f64::from(Settings::playback_volume()),
+            true,
+        )?;
+        place(track, self.px(284), self.px(500), self.px(157), self.px(27));
+        show(track, true);
+        let input = add(
+            VOLUME_ENTRY,
+            "EDIT",
+            WS_BORDER | ES_AUTOHSCROLL | 1,
+            Rect::from_size(449, 500, 53, 27),
+        )?;
+        send(input, 0x00c5, 3, 0); // EM_SETLIMITTEXT
         add(
             CLOSE,
             "BUTTON",
             BS_OWNERDRAW,
-            Rect::from_size(328, 479, 90, 29),
+            Rect::from_size(328, 566, 90, 29),
         )?;
         add(
             APPLY,
             "BUTTON",
             BS_OWNERDRAW,
-            Rect::from_size(432, 479, 90, 29),
+            Rect::from_size(432, 566, 90, 29),
         )?;
         Ok(())
     }
@@ -601,6 +680,13 @@ impl App {
         update_font_choices(font, &self.settings.font, false);
         edit_hint(combo_info(font).edit, i18n::text("settings.search_fonts"));
         title(field(window, SIZE_ROW), &self.settings.points.to_string());
+        let volume = Settings::playback_volume();
+        DISPLAYED_VOLUME.set(volume);
+        let input = field(window, VOLUME_ENTRY);
+        let track = field(window, VOLUME_SLIDER);
+        title(input, &volume.to_string());
+        title(track, i18n::text("settings.playback_volume"));
+        VOLUME.sync_from_input(input, track);
         title(field(window, APPLY), i18n::text("settings.apply"));
         title(field(window, CLOSE), i18n::text("settings.close"));
         set_combo(
@@ -641,7 +727,7 @@ impl App {
                 paint.chrome_rgb,
                 paint.foreground,
             );
-            for id in THEME_ROW..=LANGUAGE_ROW {
+            for id in THEME_ROW..=VOLUME_SLIDER {
                 set_font(field(window, id), paint.font);
                 repaint(field(window, id));
             }
@@ -661,6 +747,11 @@ impl App {
             .ok()
             .filter(|size| (8..=36).contains(size))
             .ok_or_else(|| io::Error::other(i18n::text("settings.invalid_size")))?;
+        let volume = VOLUME
+            .read(field(window, VOLUME_ENTRY))
+            .filter(|value| value.fract() == 0.0)
+            .ok_or_else(|| io::Error::other(i18n::text("settings.invalid_volume")))?
+            as u32;
         let mut settings = self.settings.clone();
         settings.locale = if selected(LANGUAGE_ROW) == 1 {
             i18n::Locale::English
@@ -676,7 +767,7 @@ impl App {
         settings.wrap = selected(WRAP_ROW) == 1;
         settings.spaces = selected(INDENT_ROW).clamp(0, 8) as usize;
         settings.sidebar_right = selected(SIDEBAR_ROW) == 1;
-        settings.save()?;
+        settings.save_with_playback_volume((volume != DISPLAYED_VOLUME.get()).then_some(volume))?;
         self.settings = settings;
         i18n::select(self.settings.locale);
         self.refresh_locale_labels();

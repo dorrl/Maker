@@ -308,18 +308,19 @@ pub(super) struct Playback {
 }
 
 impl Playback {
-    pub fn start(wave: &Wave, source: Range<usize>) -> io::Result<Self> {
+    pub fn start(wave: &Wave, source: Range<usize>, volume: u32) -> io::Result<Self> {
         let format = (wave.rate(), wave.channels());
         let warm = output_ready(format);
         let idle = IDLE_OUTPUT.with_borrow_mut(Option::take).filter(|_| warm);
         if let Some(idle) = idle {
-            if let Ok(playback) = Self::start_with_device(wave, source.clone(), format, idle.device)
+            if let Ok(playback) =
+                Self::start_with_device(wave, source.clone(), format, idle.device, volume)
             {
                 return Ok(playback);
             }
             release_idle_output();
         }
-        Self::start_with_device(wave, source, format, open_output(format)?)
+        Self::start_with_device(wave, source, format, open_output(format)?, volume)
     }
 
     fn start_with_device(
@@ -327,6 +328,7 @@ impl Playback {
         source: Range<usize>,
         format: OutputFormat,
         device: Device,
+        volume: u32,
     ) -> io::Result<Self> {
         let step = f64::from(wave.rate()) / f64::from(device.rate);
         let total = effects::converted_frames(source.len(), step);
@@ -340,18 +342,19 @@ impl Playback {
             total,
             played: 0,
         };
-        playback.submit(wave, STARTUP_BUFFERS)?;
+        playback.submit(wave, STARTUP_BUFFERS, volume)?;
         Ok(playback)
     }
 
-    pub fn pump(&mut self, wave: &Wave) -> io::Result<bool> {
-        self.submit(wave, usize::MAX)
+    pub fn pump(&mut self, wave: &Wave, volume: u32) -> io::Result<bool> {
+        self.submit(wave, usize::MAX, volume)
     }
 
-    fn submit(&mut self, wave: &Wave, slots: usize) -> io::Result<bool> {
+    fn submit(&mut self, wave: &Wave, slots: usize, volume: u32) -> io::Result<bool> {
         let device = self.device.as_mut().unwrap();
         let channels = wave.channels();
         let output_channels = device.channels;
+        let scale = f64::from(volume) / 100.0 * 32768.0;
         let input = wave
             .samples
             .slice(self.source.start * channels..self.source.end * channels);
@@ -382,7 +385,7 @@ impl Playback {
                             self.resampler.frame(input, channels, source_frame)
                         }
                     };
-                    let to_pcm = |sample: f64| (sample * 32768.0).round() as i16;
+                    let to_pcm = |sample: f64| (sample * scale).round() as i16;
                     header.data.add(frame * output_channels).write(to_pcm(left));
                     if output_channels == 2 {
                         header
@@ -633,14 +636,25 @@ mod tests {
             0..wave.frames(),
             format,
             Device::open(&MOCK, &[format])?,
+            50,
         )?;
         let block = 960;
         assert_eq!(playback.cursor, STARTUP_BUFFERS * block);
-        assert!(!playback.pump(&wave)?);
+        let first_sample = |playback: &Playback, index: usize| unsafe {
+            (*playback.device.as_ref().unwrap().buffers[index]
+                .header
+                .get())
+            .data
+            .read()
+        };
+        assert_eq!(first_sample(&playback, 0), 4096);
+        assert!(!playback.pump(&wave, 0)?);
+        assert_eq!(first_sample(&playback, STARTUP_BUFFERS), 0);
         assert_eq!(playback.cursor, OUTPUT.count * block);
         drop(playback);
         assert!(output_ready(format));
-        let playback = Playback::start(&wave, 120..240)?;
+        let playback = Playback::start(&wave, 120..240, 100)?;
+        assert_eq!(first_sample(&playback, 0), 8192);
         let device = playback.device.as_ref().unwrap();
         assert_eq!(device.handle, 1);
         assert_eq!(playback.cursor, 120);

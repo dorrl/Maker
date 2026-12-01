@@ -6,6 +6,7 @@ mod chrome;
 mod data_view;
 mod diagnostics;
 mod dock;
+mod editor_input;
 mod explorer;
 mod file_actions;
 mod git;
@@ -288,6 +289,7 @@ struct Document {
     git_diff: Option<(PathBuf, bool)>,
     syntax_errors: Option<(u64, Vec<Selection>)>,
     syntax_check: Option<(u64, mpsc::Receiver<Vec<Selection>>)>,
+    auto_pairs: Vec<editor_input::Pair>,
     archive_member: Option<(PathBuf, PathBuf)>,
     browser: Option<browser::Browser>,
     response: bool,
@@ -754,6 +756,16 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             with_app(|app| app.on_notify(notice));
             return 0;
         }
+        WM_HSCROLL
+            if lp != 0
+                && matches!(
+                    unsafe { GetDlgCtrlID(lp) } as usize,
+                    audio_view::FIRST_SLIDER..=audio_view::LAST_SLIDER
+                ) =>
+        {
+            with_app(|app| app.update_audio_parameter(lp, true));
+            return 0;
+        }
         WM_TIMER => {
             if wp == motion::TIMER {
                 motion::tick(window);
@@ -970,7 +982,8 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                     }
                     audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON
                     | audio_view::PITCH_LABEL
-                    | audio_view::SPEED_LABEL => {
+                    | audio_view::SPEED_LABEL
+                    | audio_view::GAIN_LABEL => {
                         audio_view::paint_control(item, palette);
                     }
                     id => {
@@ -1146,6 +1159,11 @@ impl App {
     }
 
     fn layout(&mut self) {
+        self.layout_children();
+        repaint(self.window);
+    }
+
+    fn layout_children(&mut self) {
         let visible: Vec<_> = self.visible_documents().collect();
         for index in visible {
             if let Err(error) = self.wake_tab(index) {
@@ -1159,7 +1177,6 @@ impl App {
         for group in self.editor_groups() {
             repaint(self.editor_panes[group].gutter);
         }
-        repaint(self.window);
     }
 
     fn layout_geometry(&mut self) {
@@ -1938,6 +1955,7 @@ impl App {
             git_diff: None,
             syntax_errors: None,
             syntax_check: None,
+            auto_pairs: Vec::new(),
             archive_member: None,
             browser: None,
             response: false,
@@ -2115,7 +2133,7 @@ impl App {
         let document = &self.documents[index];
         self.editor_panes[document.group].selected = Some(document.editor);
         self.active = Some(index);
-        self.layout();
+        self.layout_children();
         if self.documents[index].highlight_pending {
             self.queue_highlight();
         }
@@ -2365,12 +2383,22 @@ impl App {
             );
         }
         drop(range_color);
-        select(editor, saved_selection.start, saved_selection.end);
-        send(editor, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
+        // Resetting the selection can scroll the editor back to the caret.
+        if selection(editor) != saved_selection {
+            select(editor, saved_selection.start, saved_selection.end);
+        }
         send(editor, EM_SETMODIFY, usize::from(modified != 0), 0);
         drop(hold);
         if visible {
             painting(editor, true);
+        }
+        // Restore the viewport after Rich Edit has finished applying the formatting.
+        let mut current_scroll = Point::default();
+        send(editor, EM_GETSCROLLPOS, 0, &mut current_scroll as *mut _ as isize);
+        if current_scroll.x != scroll.x || current_scroll.y != scroll.y {
+            send(editor, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
+        }
+        if visible {
             repaint(editor);
         }
         document.highlighting = next;
@@ -2937,19 +2965,21 @@ impl App {
             let next = (old & 0xffff) | self.explorer_badge(item) as isize;
             if old >= 0 && next != old {
                 send(self.list, LB_SETITEMDATA, row, next);
+                if let Some(rect) = list_item_rect(self.list, row) {
+                    repaint_rect(self.list, rect);
+                }
             }
         }
-        repaint(self.list);
     }
 
-    fn remember_tree_focus(&mut self, row: usize, path: PathBuf) {
+    fn remember_tree_focus(&mut self, path: PathBuf) {
         self.explorer_selection = Some(path);
-        self.explorer_top = (send(self.list, LB_GETTOPINDEX, 0, 0).max(0) as usize).min(row);
+        self.explorer_top = send(self.list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
         self.queue_session_save();
     }
 
     fn toggle_folder(&mut self, row: usize, path: PathBuf) -> io::Result<()> {
-        self.remember_tree_focus(row, path.clone());
+        self.remember_tree_focus(path.clone());
         let open = !self.expanded.remove(&path);
         if open {
             fs::read_dir(&path)?;
@@ -3061,7 +3091,7 @@ impl App {
             ListItem::File(path, depth) => {
                 let path = path.clone();
                 if depth.is_some() {
-                    self.remember_tree_focus(row, path.clone());
+                    self.remember_tree_focus(path.clone());
                 }
                 if self.mode == Some(Mode::Quick) {
                     self.clear_mode();
@@ -3644,8 +3674,17 @@ impl App {
                 self.audio_command(sender, id)
             }
             (audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON, 6)
-            | (audio_view::PITCH | audio_view::SPEED, EN_SETFOCUS) => self.focus_audio(sender),
-            (audio_view::PITCH_LABEL | audio_view::SPEED_LABEL, 0) => {
+            | (
+                audio_view::FIRST_SLIDER..=audio_view::LAST_SLIDER
+                | audio_view::PITCH
+                | audio_view::SPEED
+                | audio_view::GAIN,
+                EN_SETFOCUS,
+            ) => self.focus_audio(sender),
+            (audio_view::PITCH | audio_view::SPEED | audio_view::GAIN, EN_CHANGE) => {
+                self.update_audio_parameter(sender, false)
+            }
+            (audio_view::PITCH_LABEL | audio_view::SPEED_LABEL | audio_view::GAIN_LABEL, 0) => {
                 self.focus_audio_field(sender)
             }
             (data_view::PRETTY_EDITOR, EN_CHANGE) => self.pretty_changed(sender),
@@ -4139,6 +4178,12 @@ impl App {
             }
             return true;
         }
+        if key == 9
+            && unsafe { GetKeyState(0x10) >= 0 && GetKeyState(0x11) >= 0 && GetKeyState(0x12) >= 0 }
+            && self.expand_html(target)
+        {
+            return true;
+        }
         if self.suggestion_editor() == Some(target) {
             let plain = unsafe { GetKeyState(0x11) >= 0 && GetKeyState(0x12) >= 0 };
             if key == 0x1b {
@@ -4324,6 +4369,16 @@ impl App {
             }
             return false;
         };
+        if !ctrl && !alt && !shift {
+            let deletion = match key {
+                8 => Some('\u{8}'),
+                0x2e => Some('\u{7f}'),
+                _ => None,
+            };
+            if deletion.is_some_and(|ch| self.pair_character(editor, ch)) {
+                return true;
+            }
+        }
         if key == 0x71 && !ctrl && !shift && !alt {
             if let Err(error) = self.start_symbol_rename(editor) {
                 self.report(&error.to_string());
@@ -4339,6 +4394,9 @@ impl App {
                 _ => 0,
             };
             if edit_message != 0 {
+                if matches!(edit_message, EM_UNDO | EM_REDO) {
+                    self.documents[self.active.unwrap()].auto_pairs.clear();
+                }
                 if key == 0x56 {
                     self.invalidate_editor_styles(editor);
                 }
@@ -4736,6 +4794,7 @@ mod tests {
         let line = send(editor, 0x00ce, 0, 0);
         assert!(line >= 6_000, "large viewport moved to line {line}");
         app.repaint_viewport();
+        assert_eq!(send(editor, EM_GETFIRSTVISIBLELINE, 0, 0), line);
         let start = send(editor, 0x00bb, line as usize, 0) as i32;
         let range = app.documents[app.active.unwrap()]
             .colored_view
@@ -4789,6 +4848,7 @@ mod tests {
         markdown_preview_keeps_unsaved_source(&mut app)?;
         image_tabs_keep_source_and_files(&mut app)?;
         app.verify_audio_editing()?;
+        app.verify_playback_slider()?;
         app.verify_audio_drag()?;
         app.verify_media_picker()?;
         tab_and_drop_motion_preserve_layout(&mut app)?;

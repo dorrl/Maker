@@ -37,6 +37,10 @@ pub(super) const PITCH: usize = 721;
 pub(super) const SPEED: usize = 722;
 pub(super) const PITCH_LABEL: usize = 723;
 pub(super) const SPEED_LABEL: usize = 724;
+pub(super) const GAIN: usize = 725;
+pub(super) const GAIN_LABEL: usize = 726;
+pub(super) const FIRST_SLIDER: usize = 727;
+pub(super) const LAST_SLIDER: usize = 729;
 pub(super) const TIMER: usize = 14;
 pub(super) const OUTPUT_TIMER: usize = 15;
 pub(super) const READY: u32 = 0x8053;
@@ -57,10 +61,68 @@ const BUTTONS: [(&str, Icon); 9] = [
 ];
 const APPLY_INDEX: usize = APPLY - FIRST_BUTTON;
 
-const PARAMETERS: [(usize, usize, &str, &str, i32); 2] = [
-    (PITCH_LABEL, PITCH, "audio.pitch", "0", 142),
-    (SPEED_LABEL, SPEED, "audio.speed", "1.0", 92),
+struct Parameter {
+    label: usize,
+    edit: usize,
+    key: &'static str,
+    error: &'static str,
+    initial: &'static str,
+    range: ui::SliderRange,
+    width: i32,
+    label_width: i32,
+}
+
+const PARAMETERS: [Parameter; 3] = [
+    Parameter {
+        label: GAIN_LABEL,
+        edit: GAIN,
+        key: "audio.gain",
+        error: "audio.gain.invalid",
+        initial: "100",
+        range: ui::SliderRange {
+            min: 0,
+            max: 2000,
+            decimals: 1,
+        },
+        width: 183,
+        label_width: 44,
+    },
+    Parameter {
+        label: SPEED_LABEL,
+        edit: SPEED,
+        key: "audio.speed",
+        error: "audio.speed.invalid",
+        initial: "1.0",
+        range: ui::SliderRange {
+            min: 50,
+            max: 200,
+            decimals: 2,
+        },
+        width: 183,
+        label_width: 44,
+    },
+    Parameter {
+        label: PITCH_LABEL,
+        edit: PITCH,
+        key: "audio.pitch",
+        error: "audio.pitch.invalid",
+        initial: "0",
+        range: ui::SliderRange {
+            min: -120,
+            max: 120,
+            decimals: 1,
+        },
+        width: 232,
+        label_width: 93,
+    },
 ];
+
+#[derive(Clone, Copy, Default)]
+struct EffectControls {
+    label: Handle,
+    slider: Handle,
+    edit: Handle,
+}
 
 #[derive(Clone)]
 pub(super) struct Clip {
@@ -142,7 +204,7 @@ pub(super) struct View {
     pub wave: Wave,
     pub cursor: Cursor,
     buttons: [Handle; BUTTONS.len()],
-    settings: [(Handle, Handle); 2],
+    settings: [EffectControls; PARAMETERS.len()],
     tips: Tooltips,
     peaks: Vec<[(f32, f32); 2]>,
     first: usize,
@@ -196,7 +258,7 @@ impl View {
             cursor: cursor.clamp(wave.frames()),
             wave,
             buttons: [0; BUTTONS.len()],
-            settings: [(0, 0); 2],
+            settings: [EffectControls::default(); PARAMETERS.len()],
             tips: Tooltips::new(parent),
             peaks: Vec::new(),
             first: 0,
@@ -222,23 +284,28 @@ impl View {
             )?;
             chrome::watch_control(*slot, true);
         }
-        for ((label, edit), (label_id, id, key, value, _)) in
-            view.settings.iter_mut().zip(PARAMETERS)
-        {
-            *label = child(
+        for (index, (controls, spec)) in view.settings.iter_mut().zip(PARAMETERS).enumerate() {
+            controls.label = child(
                 parent,
-                label_id,
+                spec.label,
                 "STATIC",
-                i18n::text(key),
+                i18n::text(spec.key),
                 SS_OWNERDRAW | SS_NOTIFY,
             )?;
-            *edit = ui::input(
+            controls.slider = spec.range.create(
                 parent,
-                id,
-                value,
+                FIRST_SLIDER + index,
+                i18n::text(spec.key),
+                spec.initial.parse().expect("numeric effect default"),
+                false,
+            )?;
+            controls.edit = ui::input(
+                parent,
+                spec.edit,
+                spec.initial,
                 WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | 1, // ES_CENTER
             )?;
-            send(*edit, 0x00c5, 12, 0); // EM_SETLIMITTEXT for a standard edit control.
+            send(controls.edit, 0x00c5, 12, 0); // EM_SETLIMITTEXT for a standard edit control.
         }
         view.rebuild_peaks();
         Ok(view)
@@ -338,7 +405,11 @@ impl View {
         self.buttons[..APPLY_INDEX]
             .iter()
             .copied()
-            .chain(self.settings.iter().map(|&(_, edit)| edit))
+            .chain(
+                self.settings
+                    .iter()
+                    .flat_map(|control| [control.slider, control.edit]),
+            )
             .chain([self.buttons[APPLY_INDEX], self.surface])
     }
 
@@ -350,7 +421,7 @@ impl View {
         let Some(area) = area.filter(|area| area.width() > 0 && area.height() > 0) else {
             for window in self
                 .keyboard_controls()
-                .chain(self.settings.iter().map(|&(label, _)| label))
+                .chain(self.settings.iter().map(|control| control.label))
             {
                 show(window, false);
             }
@@ -364,15 +435,15 @@ impl View {
         let mut x = left;
         let mut y = area.top + padding;
         let height = px(30);
-        let mut slot = |width: i32, group_width: i32, group_gap: bool| {
+        let slot = |x: &mut i32, y: &mut i32, width: i32, group_width: i32, group_gap: bool| {
             let width = width.min(right - left).max(1);
             let needed = group_width.min(right - left).max(width);
-            if x + needed > right && x > left {
-                x = left;
-                y += height + px(4);
+            if *x + needed > right && *x > left {
+                *x = left;
+                *y += height + px(4);
             }
-            let slot = Rect::from_size(x, y, width, height);
-            x += width + px(if group_gap { 11 } else { 4 });
+            let slot = Rect::from_size(*x, *y, width, height);
+            *x += width + px(if group_gap { 11 } else { 4 });
             slot
         };
         let place_control = |window, rect: Rect| {
@@ -393,39 +464,55 @@ impl View {
             place_control(
                 button,
                 slot(
+                    &mut x,
+                    &mut y,
                     height,
                     group_width,
                     matches!(id, RECORD | PASTE | INSERT | REDO),
                 ),
             );
         }
-        let effects_width = px(PARAMETERS[0].4) + px(PARAMETERS[1].4) + height + 2 * px(4);
-        for (index, (&(label, edit), (_, _, _, _, width))) in
-            self.settings.iter().zip(PARAMETERS).enumerate()
-        {
-            let group_width = if index == 0 {
-                effects_width
+        x = left;
+        y += height + px(4);
+        for (controls, spec) in self.settings.iter().zip(PARAMETERS) {
+            let width = px(spec.width);
+            let trailing = if spec.edit == PITCH {
+                height + px(4)
             } else {
-                px(width) + px(4) + height
+                0
             };
-            let rect = slot(px(width), group_width, false);
-            let edit_width = px(49).min(rect.width() / 2);
+            let rect = slot(&mut x, &mut y, width, width + trailing, true);
+            let edit_width = px(52).min(rect.width() / 3);
+            let label_width = px(spec.label_width).min(rect.width() / 2);
+            let split_left = rect.left + label_width;
+            let split_right = rect.right - edit_width;
             place_control(
-                label,
+                controls.label,
                 Rect {
-                    right: rect.right - edit_width,
+                    right: split_left,
                     ..rect
                 },
             );
             place_control(
-                edit,
+                controls.slider,
                 Rect {
-                    left: rect.right - edit_width,
+                    left: split_left,
+                    right: split_right,
+                    ..rect
+                },
+            );
+            place_control(
+                controls.edit,
+                Rect {
+                    left: split_right,
                     ..rect
                 },
             );
         }
-        place_control(self.buttons[APPLY_INDEX], slot(height, height, false));
+        place_control(
+            self.buttons[APPLY_INDEX],
+            slot(&mut x, &mut y, height, height, false),
+        );
         let top = (y + height + padding).min((area.bottom - px(30)).max(area.top));
         place(
             self.surface,
@@ -472,14 +559,17 @@ impl View {
             }
             self.tips.control(window, label);
         }
-        for (&(label, edit), (_, _, key, _, _)) in self.settings.iter().zip(PARAMETERS) {
-            let text = i18n::text(key);
-            if caption(label) != text {
-                title(label, text);
-                repaint(label);
+        for (controls, spec) in self.settings.iter().zip(PARAMETERS) {
+            let text = i18n::text(spec.key);
+            if caption(controls.label) != text {
+                title(controls.label, text);
+                title(controls.slider, text);
+                repaint(controls.label);
             }
-            self.tips.control(label, text);
-            self.tips.control(edit, text);
+            for handle in [controls.label, controls.slider, controls.edit] {
+                self.tips.control(handle, text);
+                enable_control(handle, !locked);
+            }
         }
         repaint(self.surface);
     }
@@ -630,7 +720,7 @@ impl Drop for View {
     fn drop(&mut self) {
         for window in self
             .keyboard_controls()
-            .chain(self.settings.iter().map(|&(label, _)| label))
+            .chain(self.settings.iter().map(|control| control.label))
             .filter(|&window| window != 0)
         {
             unsafe { DestroyWindow(window) };
@@ -647,11 +737,11 @@ pub(super) fn paint_control(item: &DrawItem, palette: Paint) {
     let id = item.id as usize;
     let px = |unit: i32| (unit * palette.dpi / 96).max(1);
     fill(item.dc, item.rect, palette.background);
-    if matches!(id, PITCH_LABEL | SPEED_LABEL) {
-        let (icon, unit) = if id == PITCH_LABEL {
-            (Icon::Pitch, i18n::text("audio.pitch.unit"))
-        } else {
-            (Icon::Speed, "×")
+    if matches!(id, PITCH_LABEL | SPEED_LABEL | GAIN_LABEL) {
+        let (icon, unit) = match id {
+            PITCH_LABEL => (Icon::Pitch, i18n::text("audio.pitch.unit")),
+            SPEED_LABEL => (Icon::Speed, "×"),
+            _ => (Icon::Volume, "%"),
         };
         let glyph = Rect {
             right: (item.rect.left + px(25)).min(item.rect.right),
@@ -765,19 +855,16 @@ impl View {
     }
 
     fn apply(&mut self, parent: Handle, range: Range<usize>) -> io::Result<()> {
-        let parameter = |index: usize, bounds: std::ops::RangeInclusive<f64>| {
-            caption(self.settings[index].1)
-                .trim()
-                .replace(',', ".")
-                .parse::<f64>()
-                .ok()
-                .filter(|value| bounds.contains(value))
+        let parameter = |index: usize| {
+            let spec = &PARAMETERS[index];
+            spec.range
+                .read(self.settings[index].edit)
+                .ok_or_else(|| io::Error::other(i18n::text(spec.error)))
         };
-        let semitones = parameter(0, -12.0..=12.0)
-            .ok_or_else(|| io::Error::other(i18n::text("audio.pitch.invalid")))?;
-        let speed = parameter(1, 0.5..=2.0)
-            .ok_or_else(|| io::Error::other(i18n::text("audio.speed.invalid")))?;
-        if semitones == 0.0 && speed == 1.0 {
+        let gain = parameter(0)? / 100.0;
+        let speed = parameter(1)?;
+        let semitones = parameter(2)?;
+        if semitones == 0.0 && speed == 1.0 && gain == 1.0 {
             return Ok(());
         }
         let channels = self.wave.channels();
@@ -795,7 +882,7 @@ impl View {
         thread::Builder::new()
             .name("maker-audio-effects".into())
             .spawn(move || {
-                let result = effects::apply(input, channels, rate, semitones, speed);
+                let result = effects::apply(input, channels, rate, semitones, speed, gain);
                 let _ = send.send(result);
                 unsafe { PostMessageW(parent, READY, surface as usize, 0) };
             })?;
@@ -901,11 +988,31 @@ impl App {
             .find_map(|view| {
                 view.settings
                     .iter()
-                    .find_map(|&(prefix, edit)| (prefix == label).then_some(edit))
+                    .find_map(|control| (control.label == label).then_some(control.edit))
             });
         if let Some(edit) = edit {
             self.focus_audio(edit);
             unsafe { SetFocus(edit) };
+        }
+    }
+
+    pub(super) fn update_audio_parameter(&self, handle: Handle, from_slider: bool) {
+        let Some(index) = self.audio_index(handle) else {
+            return;
+        };
+        let view = self.documents[index].audio.as_ref().unwrap();
+        if let Some((control, spec)) = view.settings.iter().zip(PARAMETERS).find(|(control, _)| {
+            if from_slider {
+                control.slider == handle
+            } else {
+                control.edit == handle
+            }
+        }) {
+            if from_slider {
+                spec.range.sync_from_slider(control.slider, control.edit);
+            } else {
+                spec.range.sync_from_input(control.edit, control.slider);
+            }
         }
     }
 
@@ -1008,7 +1115,11 @@ impl App {
                     range
                 };
                 if !range.is_empty() {
-                    view.playback = Some(device::Playback::start(&view.wave, range)?);
+                    view.playback = Some(device::Playback::start(
+                        &view.wave,
+                        range,
+                        Settings::playback_volume(),
+                    )?);
                 }
             }
             RECORD => {
@@ -1046,7 +1157,11 @@ impl App {
             return true;
         }
         let view = self.documents[index].audio.as_mut().unwrap();
-        if view.settings.iter().any(|&(_, edit)| edit == window) {
+        if view
+            .settings
+            .iter()
+            .any(|control| control.edit == window || control.slider == window)
+        {
             if key == 13 && !ctrl {
                 self.audio_command(window, APPLY);
                 return true;
@@ -1206,12 +1321,13 @@ impl App {
     pub(super) fn audio_tick(&mut self) {
         let mut running = false;
         let mut playback_finished = false;
+        let volume = Settings::playback_volume();
         for index in 0..self.documents.len() {
             let Some(view) = &mut self.documents[index].audio else {
                 continue;
             };
             if let Some(playback) = &mut view.playback {
-                let result = playback.pump(&view.wave);
+                let result = playback.pump(&view.wave, volume);
                 running |= matches!(result, Ok(false));
                 if matches!(result, Ok(false)) {
                     repaint(view.surface);
@@ -1355,7 +1471,7 @@ impl App {
             let controls: Vec<_> = view
                 .keyboard_controls()
                 .filter(|&control| control != surface)
-                .chain(view.settings.map(|(label, _)| label))
+                .chain(view.settings.map(|control| control.label))
                 .map(|control| relative_rect(control, self.window))
                 .collect();
             for (position, rect) in controls.iter().enumerate() {
@@ -1376,6 +1492,69 @@ impl App {
         };
         self.layout();
         self.audio_changed(index);
+        let controls = self.documents[index].audio.as_ref().unwrap().settings;
+        for (control, typed, position, moved) in [
+            (controls[0], "50", 500, "75.0"),
+            (controls[1], "1,25", 125, "1.50"),
+            (controls[2], "-2.5", -25, "-3.5"),
+        ] {
+            title(control.edit, typed);
+            self.update_audio_parameter(control.edit, false);
+            assert_eq!(send(control.slider, 0x0400, 0, 0), position);
+            send(
+                control.slider,
+                0x0405,
+                1,
+                match position {
+                    500 => 750,
+                    125 => 150,
+                    _ => -35,
+                },
+            );
+            self.update_audio_parameter(control.slider, true);
+            assert_eq!(caption(control.edit), moved);
+        }
+        for (control, value) in controls.into_iter().zip(["50", "1", "0"]) {
+            title(control.edit, value);
+            self.update_audio_parameter(control.edit, false);
+        }
+        self.audio_action(index, APPLY)?;
+        let started = std::time::Instant::now();
+        while self.documents[index]
+            .audio
+            .as_ref()
+            .unwrap()
+            .effect
+            .is_some()
+        {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "audio adjustment did not finish"
+            );
+            self.complete_audio(surface);
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            self.documents[index]
+                .audio
+                .as_ref()
+                .unwrap()
+                .wave
+                .samples
+                .values(),
+            [0.0, 0.125, 0.125, 0.1875, 0.25, 0.625, 0.75, 0.875]
+        );
+        assert!(self.keyboard_audio(surface, 0x5a, true, false, false));
+        assert_eq!(
+            self.documents[index]
+                .audio
+                .as_ref()
+                .unwrap()
+                .wave
+                .samples
+                .values(),
+            original.samples.values()
+        );
         assert!(self.keyboard_audio(surface, 0x58, true, false, false));
         assert!(self.documents[index].dirty);
         fn current(app: &App, index: usize) -> &View {
