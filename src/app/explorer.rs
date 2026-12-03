@@ -5,6 +5,19 @@ pub(super) const NEW_FOLDER: usize = 351;
 pub(super) const NAME: usize = 352;
 pub(super) const CANCEL_EDIT: u32 = 0x8051;
 
+const CONTEXT_OPEN: usize = 520;
+pub(super) const CONTEXT_OPEN_SIDE: usize = 521;
+const CONTEXT_REVEAL: usize = 522;
+const CONTEXT_TERMINAL: usize = 523;
+const CONTEXT_COPY: usize = 524;
+const CONTEXT_PASTE: usize = 525;
+const CONTEXT_COPY_PATH: usize = 526;
+const CONTEXT_COPY_RELATIVE_PATH: usize = 527;
+const CONTEXT_RENAME: usize = 528;
+const CONTEXT_DELETE: usize = 529;
+pub(super) const CONTEXT_FIRST: usize = CONTEXT_OPEN;
+pub(super) const CONTEXT_LAST: usize = CONTEXT_DELETE;
+
 enum Edit {
     Create { parent: PathBuf, folder: bool },
     Rename { path: PathBuf },
@@ -74,6 +87,179 @@ pub(super) fn paint_button(item: &DrawItem, palette: Paint) {
 }
 
 impl App {
+    pub(super) fn explorer_context_available(&self) -> bool {
+        self.sidebar && self.is_tree() && self.root.is_some()
+    }
+
+    pub(super) fn open_explorer_context(&mut self, click: Option<Point>) {
+        self.cancel_explorer_edit(false);
+        let list = self.list;
+        let viewport = bounds(list);
+        let (row, anchor) = if let Some(point) = click {
+            if !viewport.has(point) {
+                return;
+            }
+            let packed = (point.x as u16 as isize) | ((point.y as u16 as isize) << 16);
+            (list_at(list, packed), point)
+        } else {
+            let selected = list_selection(list);
+            let row = list_caret(list)
+                .filter(|&row| {
+                    row < self.list_items.len() && (selected.is_empty() || selected.contains(&row))
+                })
+                .or_else(|| selected.first().copied());
+            let y = row
+                .and_then(|row| {
+                    reveal_list_row(list, row);
+                    list_item_rect(list, row)
+                })
+                .map_or(self.px(8), |rect| rect.bottom.min(viewport.bottom));
+            (row, Point { x: self.px(16), y })
+        };
+        if let Some(row) = row {
+            if self.list_items.get(row).and_then(row_path).is_none() {
+                return;
+            }
+            if list_selection(list).contains(&row) {
+                list_set_caret(list, row);
+            } else {
+                chrome::select_file_row(list, row);
+            }
+        } else {
+            send(list, LB_SETSEL, 0, -1);
+        }
+        self.track_explorer_selection();
+        self.sync_scrollbars();
+        self.dismiss_completion();
+        self.close_menu(false);
+        unsafe {
+            SetFocus(list);
+        }
+
+        let tr = i18n::text;
+        let empty = row.is_none();
+        let single = list_selection(list).len() == 1;
+        let item = row.and_then(|row| self.list_items.get(row));
+        let folder = single && matches!(item, Some(ListItem::Folder { .. }));
+        let executable = item
+            .and_then(row_path)
+            .is_some_and(file_actions::executable);
+        let mut rows = Vec::new();
+        if single {
+            rows.push((
+                CONTEXT_OPEN,
+                tr(if executable { "ui.run" } else { "ui.open" }),
+            ));
+            if !executable && !matches!(item, Some(ListItem::Archive { .. })) {
+                rows.push((CONTEXT_OPEN_SIDE, tr("explorer.context.open_side")));
+            }
+            rows.push((CONTEXT_REVEAL, tr("explorer.context.reveal")));
+        }
+        if single || empty {
+            rows.push((CONTEXT_TERMINAL, tr("explorer.context.terminal")));
+        }
+        if folder || empty {
+            rows.extend([
+                (0, ""),
+                (NEW_FILE, tr("ui.new.file")),
+                (NEW_FOLDER, tr("ui.new.folder")),
+            ]);
+        }
+        if !rows.is_empty() {
+            rows.push((0, ""));
+        }
+        if !empty {
+            rows.push((CONTEXT_COPY, tr("explorer.context.copy")));
+        }
+        if folder || empty {
+            rows.push((CONTEXT_PASTE, tr("explorer.context.paste")));
+        }
+        if !empty {
+            rows.extend([
+                (0, ""),
+                (CONTEXT_COPY_PATH, tr("explorer.context.copy_path")),
+                (
+                    CONTEXT_COPY_RELATIVE_PATH,
+                    tr("explorer.context.copy_relative_path"),
+                ),
+                (0, ""),
+            ]);
+            if single {
+                rows.push((CONTEXT_RENAME, tr("explorer.context.rename")));
+            }
+            rows.push((CONTEXT_DELETE, tr("explorer.context.delete")));
+        }
+        self.open_context_menu(&rows, map_point(list, self.window, anchor), click.is_none());
+    }
+
+    pub(super) fn explorer_context_command(&mut self, id: usize) -> io::Result<()> {
+        if !self.explorer_context_available() {
+            return Ok(());
+        }
+        self.track_explorer_selection();
+        let path = self
+            .explorer_selection
+            .clone()
+            .filter(|_| list_selection(self.list).len() == 1);
+        match (id, path) {
+            (CONTEXT_OPEN, Some(path)) if file_actions::executable(&path) => {
+                self.run_executable(&path)?;
+            }
+            (CONTEXT_OPEN, Some(path)) => {
+                self.browse_path(&path)?;
+                if let Some(index) = self.find_open_path(&path) {
+                    self.pin_tab(index);
+                }
+            }
+            (CONTEXT_OPEN_SIDE, Some(path))
+                if path.is_dir()
+                    || !archive::supported(&path) && !file_actions::executable(&path) =>
+            {
+                if let Some(index) = self.find_open_path(&path) {
+                    self.pin_tab(index);
+                }
+                self.drop_path(path, dock::Destination::Right, Some(self.active_group()))?;
+            }
+            (CONTEXT_REVEAL, Some(path)) => reveal_in_explorer(&path)?,
+            (CONTEXT_TERMINAL, path) => {
+                let directory = path
+                    .as_deref()
+                    .and_then(|path| {
+                        if path.is_dir() {
+                            Some(path)
+                        } else {
+                            path.parent()
+                        }
+                    })
+                    .or(self.root.as_deref());
+                if let Some(directory) = directory {
+                    self.open_terminal_at(directory.to_owned())?;
+                }
+            }
+            (CONTEXT_COPY, _) => self.file_clipboard(file_actions::COPY, self.list)?,
+            (CONTEXT_PASTE, _) => self.file_clipboard(file_actions::PASTE, self.list)?,
+            (CONTEXT_COPY_PATH | CONTEXT_COPY_RELATIVE_PATH, _) => {
+                let root = self
+                    .root
+                    .as_deref()
+                    .filter(|_| id == CONTEXT_COPY_RELATIVE_PATH);
+                let paths: Vec<_> = self
+                    .explorer
+                    .selected
+                    .iter()
+                    .map(|path| relative(path, root))
+                    .collect();
+                if !paths.is_empty() {
+                    copy_text(self.window, &paths.join("\r\n"));
+                }
+            }
+            (CONTEXT_RENAME, _) => self.rename_explorer_item(),
+            (CONTEXT_DELETE, _) => self.delete_explorer_items()?,
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn explorer_editing(&self) -> bool {
         self.explorer.edit.is_some()
     }
@@ -152,7 +338,7 @@ impl App {
         let cue: Vec<u16> = hint.encode_utf16().chain([0]).collect();
         send(self.explorer.input, 0x1501, 1, cue.as_ptr() as isize);
         title(self.explorer.input, name);
-        self.reveal_explorer_row(row);
+        reveal_list_row(self.list, row);
         self.sync_scrollbars();
         self.layout_explorer_edit();
         if self.explorer_edit_rect().is_none() {
@@ -164,21 +350,6 @@ impl App {
             SetFocus(self.explorer.input);
         }
         send(self.explorer.input, 0x00b1, 0, select_length);
-    }
-
-    fn reveal_explorer_row(&self, row: usize) {
-        let height = bounds(self.list).height();
-        if let Some(item) = list_item_rect(self.list, row)
-            && (item.top < 0 || item.bottom > height)
-        {
-            let visible = (height / item.height().max(1)).max(1) as usize;
-            let top = if item.top < 0 {
-                row
-            } else {
-                (row + 1).saturating_sub(visible)
-            };
-            send(self.list, LB_SETTOPINDEX, top, 0);
-        }
     }
 
     pub(super) fn cancel_explorer_edit(&mut self, focus: bool) {
@@ -326,8 +497,15 @@ impl App {
                 let before = path.clone();
                 let target = path.with_file_name(&name);
                 if before.as_os_str() != target.as_os_str() {
-                    move_path(&before, &target)?;
-                    self.rebase_explorer_paths(&before, &target);
+                    let released = self.release_video_files(std::slice::from_ref(&before));
+                    let moved = move_path(&before, &target);
+                    if moved.is_ok() {
+                        self.rebase_explorer_paths(&before, &target);
+                    }
+                    if released {
+                        self.layout_videos();
+                    }
+                    moved?;
                 }
                 (target, false)
             }
@@ -354,7 +532,7 @@ impl App {
             .iter()
             .position(|item| row_path(item) == Some(target.as_path()))
         {
-            self.reveal_explorer_row(row);
+            reveal_list_row(self.list, row);
             self.redraw_scroll_position(self.list);
             self.remember_tree_focus(target.clone());
         }
@@ -453,6 +631,7 @@ impl App {
         if ui::prompt(self.window, &prompt, MB_OKCANCEL | MB_ICONWARNING) != 1 {
             return Ok(());
         }
+        let released_video = self.release_video_files(&paths);
         let result = recycle_paths(self.window, &paths);
         paths.retain(|path| {
             fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
@@ -496,6 +675,8 @@ impl App {
             unsafe {
                 SetFocus(self.list);
             }
+        } else if released_video {
+            self.layout_videos();
         }
         let completed = result?;
         let deleted = paths.len();
@@ -534,7 +715,7 @@ impl App {
             else {
                 continue;
             };
-            let language = if doc.audio.is_some() {
+            let language = if doc.audio.is_some() || doc.video.is_some() || doc.pdf().is_some() {
                 Language::Plain
             } else {
                 Language::from_path(&path)
@@ -545,7 +726,7 @@ impl App {
             } else if !data_view::supports(language, Some(&path)) {
                 doc.data_view = None;
             }
-            if !doc.is_raster() && !image_view::is_svg(&path) {
+            if !doc.is_raster() && doc.pdf().is_none() && !image_view::is_svg(&path) {
                 doc.image = None;
             }
             doc.label = file_name(&path).into_owned();

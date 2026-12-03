@@ -1,7 +1,53 @@
 use super::*;
 
 pub(super) const READY: u32 = 0x8056;
-const MAX_SYNTAX_UNITS: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Version {
+    revision: u64,
+    language: Language,
+    jsx: bool,
+}
+
+impl Version {
+    fn of(doc: &Document) -> Option<Self> {
+        if doc.is_preview()
+            || matches!(
+                doc.language,
+                Language::Plain | Language::Diff | Language::Markdown | Language::Html
+            )
+        {
+            return None;
+        }
+        let extension = doc.path.as_deref().and_then(Path::extension);
+        let is = |name| extension.is_some_and(|ext| ext.eq_ignore_ascii_case(name));
+        if doc.language == Language::Json && is("jsonc") {
+            return None;
+        }
+        Some(Self {
+            revision: doc.revision,
+            language: doc.language,
+            jsx: is("jsx") || is("tsx"),
+        })
+    }
+}
+
+struct Mark {
+    range: Selection,
+    line: usize,
+}
+
+#[derive(Default)]
+struct Report {
+    marks: Vec<Mark>,
+    last_line: usize,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    report: Option<(Version, Report)>,
+    pending: Option<(Version, mpsc::Receiver<Report>)>,
+}
 
 fn byte_position(source: &str, line: usize, column: usize, bytes: bool) -> usize {
     let start = if line > 1 {
@@ -27,22 +73,18 @@ fn byte_position(source: &str, line: usize, column: usize, bytes: bool) -> usize
     start + column
 }
 
-fn inspect(source: &str, language: Language, path: Option<&Path>) -> Vec<Selection> {
+fn inspect(source: &str, language: Language, jsx: bool) -> Report {
     if source.trim().is_empty() {
-        return Vec::new();
+        return Report::default();
     }
-    let extension = |name| {
-        path.and_then(Path::extension)
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(name))
-    };
-    if language == Language::Json && extension("jsonc") {
-        return Vec::new();
-    }
-    let mut bytes: Vec<_> =
-        text::brackets_with_jsx(source, language, extension("jsx") || extension("tsx"))
+    let mut bytes: Vec<_> = if language == Language::Xml {
+        Vec::new()
+    } else {
+        text::brackets_with_jsx(source, language, jsx)
             .into_iter()
             .map(|(at, _)| at)
-            .collect();
+            .collect()
+    };
     if bytes.is_empty() {
         let parse_error = match language {
             Language::Rust => syn::parse_file(source).err().map(|error| {
@@ -75,9 +117,11 @@ fn inspect(source: &str, language: Language, path: Option<&Path>) -> Vec<Selecti
         };
         bytes.extend(parse_error);
     }
-    bytes.sort_unstable();
-    bytes.dedup();
-    bytes
+    if bytes.is_empty() {
+        return Report::default();
+    }
+    let (mut previous, mut position, mut line) = (0, 0, 0);
+    let marks = bytes
         .into_iter()
         .map(|at| {
             let start = if at == source.len() {
@@ -89,66 +133,69 @@ fn inspect(source: &str, language: Language, path: Option<&Path>) -> Vec<Selecti
             } else {
                 at
             };
-            let position = text::wide_offset(source, start);
+            for ch in source[previous..start].chars() {
+                position += ch.len_utf16() as i32;
+                line += usize::from(ch == '\n');
+            }
+            previous = start;
             let len = source[start..].chars().next().map_or(1, |c| c.len_utf16()) as i32;
-            Selection {
-                start: position,
-                end: position + len,
+            Mark {
+                range: Selection {
+                    start: position,
+                    end: position + len,
+                },
+                line,
             }
         })
-        .collect()
+        .collect();
+    Report {
+        marks,
+        last_line: line + source[previous..].bytes().filter(|&ch| ch == b'\n').count(),
+    }
 }
 
 impl App {
-    pub(super) fn refresh_syntax_errors(&mut self, index: usize, full: bool) {
+    pub(super) fn refresh_syntax_errors(&mut self, index: usize) {
         let doc = &mut self.documents[index];
+        let editor = doc.editor;
+        let Some(version) = Version::of(doc) else {
+            if doc.diagnostics.report.take().is_some() {
+                repaint(editor);
+                self.repaint_error_track(editor);
+            }
+            return;
+        };
         if doc.cached_text.is_some()
-            || !full
-                && (doc.syntax_check.is_some()
-                    || doc
-                        .syntax_errors
-                        .as_ref()
-                        .is_some_and(|(revision, _)| *revision == doc.revision))
+            || doc.diagnostics.pending.is_some()
+            || doc
+                .diagnostics
+                .report
+                .as_ref()
+                .is_some_and(|(checked, _)| *checked == version)
         {
             return;
         }
-        let editor = doc.editor;
         let size = editor_size(editor);
-        doc.syntax_check = None;
-        let marks = if doc.is_preview()
-            || matches!(
-                doc.language,
-                Language::Plain | Language::Diff | Language::Markdown | Language::Html
-            )
-            || size > MAX_SYNTAX_UNITS
-        {
-            Vec::new()
-        } else {
-            let source = editor_text(editor);
-            let language = doc.language;
-            if size > HIGHLIGHT_LIMIT {
-                let (send, receive) = mpsc::channel();
-                let path = doc.path.clone();
-                let window = self.window;
-                if thread::Builder::new()
-                    .name("maker-syntax-check".into())
-                    .spawn(move || {
-                        let marks = inspect(&source, language, path.as_deref());
-                        if send.send(marks).is_ok() {
-                            unsafe { PostMessageW(window, READY, editor as usize, 0) };
-                        }
-                    })
-                    .is_ok()
-                {
-                    doc.syntax_check = Some((doc.revision, receive));
-                    return;
-                }
-                Vec::new()
-            } else {
-                inspect(&source, language, doc.path.as_deref())
+        let source = editor_text(editor);
+        if size > HIGHLIGHT_LIMIT {
+            let (send, receive) = mpsc::channel();
+            let window = self.window;
+            if thread::Builder::new()
+                .name("maker-syntax-check".into())
+                .spawn(move || {
+                    let report = inspect(&source, version.language, version.jsx);
+                    if send.send(report).is_ok() {
+                        unsafe { PostMessageW(window, READY, editor as usize, 0) };
+                    }
+                })
+                .is_ok()
+            {
+                doc.diagnostics.pending = Some((version, receive));
             }
-        };
-        self.update_syntax_errors(index, marks);
+            return;
+        }
+        let report = inspect(&source, version.language, version.jsx);
+        self.update_syntax_errors(index, version, report);
     }
 
     pub(super) fn complete_syntax_check(&mut self, editor: Handle) {
@@ -156,74 +203,93 @@ impl App {
             return;
         };
         let doc = &mut self.documents[index];
-        let Some((revision, receive)) = &doc.syntax_check else {
+        let Some((version, receive)) = &doc.diagnostics.pending else {
             return;
         };
-        let Ok(marks) = receive.try_recv() else {
+        let Ok(report) = receive.try_recv() else {
             return;
         };
-        let current = *revision == doc.revision;
-        doc.syntax_check = None;
-        if current {
-            self.update_syntax_errors(index, marks);
+        let version = *version;
+        doc.diagnostics.pending = None;
+        if Version::of(doc) == Some(version) {
+            self.update_syntax_errors(index, version, report);
         } else {
-            self.refresh_syntax_errors(index, false);
+            self.refresh_syntax_errors(index);
         }
     }
 
-    fn update_syntax_errors(&mut self, index: usize, marks: Vec<Selection>) {
+    fn update_syntax_errors(&mut self, index: usize, version: Version, report: Report) {
         let doc = &mut self.documents[index];
         let editor = doc.editor;
-        let repaint_needed = !marks.is_empty()
+        let repaint_needed = !report.marks.is_empty()
             || doc
-                .syntax_errors
+                .diagnostics
+                .report
                 .as_ref()
-                .is_some_and(|(_, old)| !old.is_empty());
-        doc.syntax_errors = Some((doc.revision, marks));
+                .is_some_and(|(_, old)| !old.marks.is_empty());
+        doc.diagnostics.report = Some((version, report));
         if repaint_needed {
             repaint(editor);
             self.repaint_error_track(editor);
         }
     }
 
-    fn errors(&self, editor: Handle) -> &[Selection] {
-        self.documents
-            .iter()
-            .find(|doc| doc.editor == editor && !doc.is_preview())
-            .and_then(|doc| {
-                doc.syntax_errors
-                    .as_ref()
-                    .filter(|(revision, _)| *revision == doc.revision)
-            })
-            .map_or(&[], |(_, marks)| marks)
+    fn syntax_report(&self, editor: Handle) -> Option<&Report> {
+        let doc = self.documents.iter().find(|doc| doc.editor == editor)?;
+        let version = Version::of(doc)?;
+        let (checked, report) = doc.diagnostics.report.as_ref()?;
+        (*checked == version && doc.cached_text.is_none()).then_some(report)
     }
 
     pub(super) fn paint_syntax_errors(&self, editor: Handle, dc: Handle) {
         let Some(palette) = PAINT.get() else {
             return;
         };
-        let errors = self.errors(editor);
-        if errors.is_empty() {
+        let Some(report) = self
+            .syntax_report(editor)
+            .filter(|report| !report.marks.is_empty())
+        else {
             return;
-        }
+        };
         let mut view = Rect::default();
         send(editor, EM_GETRECT, 0, &mut view as *mut _ as isize);
+        if view.width() == 0 || view.height() == 0 {
+            return;
+        }
+        let first_line = send(editor, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+        let first = send(editor, EM_LINEINDEX, first_line, 0).max(0) as i32;
+        let last = editor_character_at(
+            editor,
+            Point {
+                x: view.right - 1,
+                y: view.bottom - 1,
+            },
+        )
+        .max(first);
+        let at = report.marks.partition_point(|mark| mark.range.end <= first);
         let color = palette.highlight(Color::UnmatchedBracket);
         with_clip(dc, view, || {
-            for mark in errors {
-                let Some(start) = swatches::position(editor, mark.start) else {
+            for mark in &report.marks[at..] {
+                if mark.range.start > last {
+                    break;
+                }
+                let Some(start) = swatches::position(editor, mark.range.start) else {
                     continue;
                 };
                 let y = start.y + palette.gutter_height - self.px(2).max(1);
                 if y < view.top || y >= view.bottom || start.x >= view.right {
                     continue;
                 }
-                let end = swatches::position(editor, mark.end)
+                let end = swatches::position(editor, mark.range.end)
                     .filter(|end| end.y == start.y)
                     .map_or(start.x + palette.gutter_cell_width, |end| end.x)
-                    .max(start.x + 3);
+                    .max(start.x + 3)
+                    .min(view.right);
                 let step = self.px(2).max(1);
-                let mut from = Point { x: start.x, y };
+                let mut from = Point {
+                    x: start.x.max(view.left),
+                    y,
+                };
                 let mut low = false;
                 while from.x < end {
                     let to = Point {
@@ -245,26 +311,28 @@ impl App {
         area: Rect,
         palette: Paint,
     ) {
-        let errors = self.errors(editor);
-        if errors.is_empty() || area.height() <= 2 {
+        let Some(report) = self.syntax_report(editor) else {
+            return;
+        };
+        let height = self.px(2).max(2);
+        if area.height() <= height {
             return;
         }
-        let last = (send(editor, EM_GETLINECOUNT, 0, 0) - 1).max(1);
-        let height = self.px(2).max(2);
         let color = palette.highlight(Color::UnmatchedBracket);
-        for mark in errors {
-            let line = send(editor, EM_EXLINEFROMCHAR, 0, mark.start as isize).max(0);
-            let offset = (line.min(last) * (area.height() - height) as isize / last) as i32;
+        let pixel = |mark: &Mark| {
+            let offset =
+                mark.line as u64 * (area.height() - height) as u64 / report.last_line.max(1) as u64;
+            area.top + offset as i32
+        };
+        let mut marks = report.marks.as_slice();
+        while let Some(mark) = marks.first() {
+            let y = pixel(mark);
             fill_color(
                 dc,
-                Rect::from_size(
-                    area.left,
-                    area.top + offset,
-                    area.width().min(self.px(5)),
-                    height,
-                ),
+                Rect::from_size(area.left, y, area.width().min(self.px(5)), height),
                 color,
             );
+            marks = &marks[marks.partition_point(|mark| pixel(mark) == y)..];
         }
     }
 }
@@ -290,7 +358,7 @@ mod tests {
         )?;
         let index = app.active.unwrap();
         let editor = app.documents[index].editor;
-        let mark = app.errors(editor)[0];
+        let mark = app.syntax_report(editor).unwrap().marks[0].range;
         let palette = PAINT.get().unwrap();
         let color = palette.highlight(Color::UnmatchedBracket);
         let start = swatches::position(editor, mark.start).unwrap();
@@ -314,7 +382,7 @@ mod tests {
         select(editor, mark.start, mark.end);
         app.insert(editor, "()");
         app.format(index, false);
-        assert!(app.errors(editor).is_empty());
+        assert!(app.syntax_report(editor).unwrap().marks.is_empty());
         assert_ne!(
             rendered_pixel(tick, |dc| app.paint_syntax_track(editor, dc, rail, palette))?,
             color
@@ -324,9 +392,77 @@ mod tests {
     }
 
     #[test]
+    fn a_large_file_reports_errors_on_the_entire_scroll_track() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerFullFileDiagnosticsTest";
+        setup(class, window_proc)?;
+        chrome::register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        let mut source = "function test() {\n".to_owned();
+        source.push_str(&")\n".repeat(200));
+        source.push_str(
+            &"// Padding with bracket-looking text [}] to check the whole file.\n".repeat(17_000),
+        );
+        source.push_str("}\n]");
+        assert!(source.len() > 1024 * 1024);
+        app.add_document(
+            Some(PathBuf::from("all-errors.js")),
+            "all-errors.js".into(),
+            &source,
+            Encoding::default(),
+        )?;
+        let index = app.active.unwrap();
+        let editor = app.documents[index].editor;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while app.syntax_report(editor).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "full file inspection timed out"
+            );
+            app.complete_syntax_check(editor);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let report = app.syntax_report(editor).unwrap();
+        assert_eq!(report.marks.len(), 201);
+        assert_eq!(report.marks.first().unwrap().line, 1);
+        let mark = report.marks.last().unwrap();
+        assert_eq!(mark.line, report.last_line);
+        assert_eq!(mark.range.start as usize, source.len() - 1);
+        assert_eq!(send(editor, EM_GETFIRSTVISIBLELINE, 0, 0), 0);
+
+        let palette = PAINT.get().unwrap();
+        let rail = Rect::from_size(0, 0, 12, 102);
+        let tail = Point {
+            x: 0,
+            y: rail.bottom - 1,
+        };
+        assert_eq!(
+            rendered_pixel(tail, |dc| app.paint_syntax_track(editor, dc, rail, palette))?,
+            palette.highlight(Color::UnmatchedBracket)
+        );
+        let open = source.find('{').unwrap() as i32;
+        select(editor, open, open + 1);
+        assert_ne!(
+            selection_foreground(editor),
+            palette.highlight(Color::UnmatchedBracket)
+        );
+        unsafe { DestroyWindow(window) };
+        Ok(())
+    }
+
+    #[test]
     fn marks_unmatched_brackets_and_parser_errors_in_source_coordinates() {
+        let ranges = |source, language, jsx| {
+            inspect(source, language, jsx)
+                .marks
+                .into_iter()
+                .map(|mark| mark.range)
+                .collect::<Vec<_>>()
+        };
         let rust = "fn main() { let café = ; }";
-        let marks = inspect(rust, Language::Rust, Some(Path::new("test.rs")));
+        let marks = ranges(rust, Language::Rust, false);
         let at = rust.find(';').unwrap();
         let start = text::wide_offset(rust, at);
         assert_eq!(
@@ -336,23 +472,23 @@ mod tests {
                 end: start + 1
             }]
         );
-        assert!(inspect("fn main() { let café = 1; }", Language::Rust, None).is_empty());
+        assert!(ranges("fn main() { let café = 1; }", Language::Rust, false).is_empty());
 
         let json = "{\"값😀\": }";
         let at = text::wide_offset(json, json.find('}').unwrap());
         assert_eq!(
-            inspect(json, Language::Json, None),
+            ranges(json, Language::Json, false),
             [Selection {
                 start: at,
                 end: at + 1
             }]
         );
-        assert!(inspect("<html><item></html>", Language::Xml, None).len() == 1);
+        assert_eq!(ranges("<html><item></html>", Language::Xml, false).len(), 1);
 
         let jsx = "const view = <Card>{ready && <Item />}</Card>; (";
         let at = text::wide_offset(jsx, jsx.len() - 1);
         assert_eq!(
-            inspect(jsx, Language::TypeScript, Some(Path::new("test.tsx"))),
+            ranges(jsx, Language::TypeScript, true),
             [Selection {
                 start: at,
                 end: at + 1

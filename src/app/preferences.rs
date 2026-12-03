@@ -30,6 +30,9 @@ const DROPDOWN_LIST: usize = 1;
 const FONT_CHOICE: usize = 2;
 const FONT_LIST: usize = 3;
 const REPAINT_FONT_FRAME: u32 = 0x8000;
+const GET_CHECK: u32 = 0x00f0;
+const SET_CHECK: u32 = 0x00f1;
+const AUTO_CHECKBOX: u32 = 0x0003;
 
 thread_local! {
     static FONT_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -72,7 +75,7 @@ pub(super) fn keyboard(window: Handle, key: i32) -> bool {
     let id = unsafe { GetDlgCtrlID(focus) };
     if matches!(
         id,
-        THEME_ROW | WRAP_ROW | INDENT_ROW | SIDEBAR_ROW | LANGUAGE_ROW | FONT_ROW
+        THEME_ROW | INDENT_ROW | SIDEBAR_ROW | LANGUAGE_ROW | FONT_ROW
     ) && send(focus, DROPDOWN_OPEN, 0, 0) != 0
     {
         return false;
@@ -346,6 +349,65 @@ fn choice_colors(dc: Handle, paint: Paint) -> Handle {
     paint.control
 }
 
+extern "system" fn checkbox_proc(
+    window: Handle,
+    message: u32,
+    wp: usize,
+    lp: isize,
+    _: usize,
+    _: usize,
+) -> isize {
+    let paint = |dc, area: Rect, palette: Paint| {
+        let px = |n| n * palette.dpi / 96;
+        fill(dc, area, palette.panel);
+        let checked = send(window, GET_CHECK, 0, 0) != 0;
+        let focused = unsafe { GetFocus() } == window;
+        let side = px(17);
+        let mark = Rect::from_size(px(2), (area.height() - side) / 2, side, side);
+        let border = if checked || focused {
+            palette.accent
+        } else {
+            palette.border_rgb
+        };
+        fill_rounded(dc, mark, px(3), border);
+        fill_rounded(
+            dc,
+            Rect::from_size(mark.left + 1, mark.top + 1, side - 2, side - 2),
+            px(2),
+            if checked {
+                palette.selected_rgb
+            } else {
+                palette.control_rgb
+            },
+        );
+        if checked {
+            draw_label(dc, mark, "✓", palette.font, palette.accent, true);
+        }
+    };
+    if let Some(palette) = PAINT.get() {
+        match message {
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                buffered_paint(window, |dc, area| paint(dc, area, palette));
+                return 0;
+            }
+            WM_PRINTCLIENT => {
+                paint(wp as Handle, bounds(window), palette);
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    let result = unsafe { DefSubclassProc(window, message, wp, lp) };
+    if matches!(
+        message,
+        SET_CHECK | WM_SETFOCUS | WM_KILLFOCUS | WM_LBUTTONUP | WM_KEYUP
+    ) {
+        repaint(window);
+    }
+    result
+}
+
 extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize) -> isize {
     match message {
         WM_ERASEBKGND => return 1,
@@ -515,7 +577,7 @@ fn update_font_choices(control: Handle, value: &str, filtering: bool) {
 
 impl App {
     #[cfg(test)]
-    pub(super) fn verify_playback_slider(&self) -> io::Result<()> {
+    pub(super) fn verify_preferences_controls(&self) -> io::Result<()> {
         register()?;
         let window = tool_window(
             CLASS,
@@ -528,6 +590,12 @@ impl App {
         )?;
         let result = (|| {
             self.build_preferences(window)?;
+            self.refresh_preferences(window);
+            let wrap = field(window, WRAP_ROW);
+            let checked = usize::from(self.settings.wrap);
+            assert_eq!(send(wrap, GET_CHECK, 0, 0), checked as isize);
+            send(wrap, 0x00f5, 0, 0); // BM_CLICK
+            assert_eq!(send(wrap, GET_CHECK, 0, 0), (1 - checked) as isize);
             let edit = field(window, VOLUME_ENTRY);
             let track = field(window, VOLUME_SLIDER);
             title(edit, "37");
@@ -611,6 +679,10 @@ impl App {
                     Rect::from_size(284, y + 2, 238, 23),
                 )?;
                 send(control, 0x00c5, 2, 0);
+            } else if id == WRAP_ROW {
+                let control = add(id, "BUTTON", AUTO_CHECKBOX, Rect::from_size(284, y, 31, 28))?;
+                title(control, i18n::text("settings.wrap"));
+                subclass(control, checkbox_proc, 0);
             } else {
                 let editable = id == FONT_ROW;
                 const WS_CLIPCHILDREN: u32 = 0x02000000;
@@ -648,7 +720,7 @@ impl App {
             VOLUME_SLIDER as usize,
             i18n::text("settings.playback_volume"),
             f64::from(Settings::playback_volume()),
-            true,
+            ui::SliderBackground::Panel,
         )?;
         place(track, self.px(284), self.px(500), self.px(157), self.px(27));
         show(track, true);
@@ -703,11 +775,9 @@ impl App {
             .position(|&theme| theme == self.settings.theme)
             .unwrap_or(0);
         set_combo(field(window, THEME_ROW), &themes, current);
-        set_combo(
-            field(window, WRAP_ROW),
-            &[i18n::text("settings.off"), i18n::text("settings.on")],
-            usize::from(self.settings.wrap),
-        );
+        let wrap = field(window, WRAP_ROW);
+        title(wrap, i18n::text("settings.wrap"));
+        send(wrap, SET_CHECK, usize::from(self.settings.wrap), 0);
         set_combo(
             field(window, SIDEBAR_ROW),
             &[i18n::text("settings.left"), i18n::text("settings.right")],
@@ -764,14 +834,18 @@ impl App {
             .get(selected(THEME_ROW).max(0) as usize)
             .copied()
             .unwrap_or_default();
-        settings.wrap = selected(WRAP_ROW) == 1;
+        settings.wrap = send(field(window, WRAP_ROW), GET_CHECK, 0, 0) == 1;
         settings.spaces = selected(INDENT_ROW).clamp(0, 8) as usize;
         settings.sidebar_right = selected(SIDEBAR_ROW) == 1;
-        settings.save_with_playback_volume((volume != DISPLAYED_VOLUME.get()).then_some(volume))?;
+        let volume_changed = volume != DISPLAYED_VOLUME.get();
+        settings.save_with_playback_volume(volume_changed.then_some(volume))?;
         self.settings = settings;
         i18n::select(self.settings.locale);
         self.refresh_locale_labels();
         self.apply_preferences();
+        if volume_changed {
+            dock::notify_other_windows(self.window, media_volume::CHANGED);
+        }
         self.refresh_preferences(window);
         Ok(())
     }

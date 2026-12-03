@@ -11,6 +11,8 @@ const HISTORY_BYTES: usize = 64 * 1024 * 1024;
 const DRAFT_PREFIX: &str = "\0Maker image PNG\n";
 const DEFAULT_WIDTH: u32 = 1024;
 const DEFAULT_HEIGHT: u32 = 768;
+const RASTER_MAX_SIDE: u32 = 16_384;
+const RASTER_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Tool {
@@ -19,12 +21,14 @@ pub(super) enum Tool {
     Brush,
     Dots,
     Line,
+    Curve,
     Rectangle,
     Ellipse,
     Fill,
     Eraser,
     Pick,
     Insert,
+    Text,
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +50,26 @@ impl Default for Style {
 
 pub(super) type Position = (f64, f64);
 
+pub(super) fn curve_segments(points: &[Position]) -> impl Iterator<Item = [Position; 3]> + '_ {
+    points.windows(2).enumerate().map(|(index, pair)| {
+        let (start, end) = (pair[0], pair[1]);
+        let previous = points[index.saturating_sub(1)];
+        let next = points.get(index + 2).copied().unwrap_or(end);
+        // Convert the tangents of a Catmull–Rom spline into cubic Bézier handles.
+        [
+            (
+                start.0 + (end.0 - previous.0) / 6.0,
+                start.1 + (end.1 - previous.1) / 6.0,
+            ),
+            (
+                end.0 - (next.0 - start.0) / 6.0,
+                end.1 - (next.1 - start.1) / 6.0,
+            ),
+            end,
+        ]
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Region {
     pub low: Position,
@@ -53,6 +77,31 @@ pub(super) struct Region {
 }
 
 impl Region {
+    pub fn size(self) -> Position {
+        (self.high.0 - self.low.0, self.high.1 - self.low.1)
+    }
+
+    pub fn encloses(self, other: Self) -> bool {
+        self.low.0 <= other.low.0
+            && self.low.1 <= other.low.1
+            && self.high.0 >= other.high.0
+            && self.high.1 >= other.high.1
+    }
+
+    pub fn transform_to(self, other: Self) -> Transform {
+        let (from_w, from_h) = self.size();
+        let (to_w, to_h) = other.size();
+        let (sx, sy) = (to_w / from_w, to_h / from_h);
+        Transform::from_row(
+            sx as f32,
+            0.0,
+            0.0,
+            sy as f32,
+            (other.low.0 - sx * self.low.0) as f32,
+            (other.low.1 - sy * self.low.1) as f32,
+        )
+    }
+
     pub fn between(a: Position, b: Position) -> Option<Self> {
         let low = (a.0.min(b.0), a.1.min(b.1));
         let high = (a.0.max(b.0), a.1.max(b.1));
@@ -193,6 +242,15 @@ impl Gesture {
                 }
                 false
             }
+            Tool::Curve => {
+                path.move_to(x1 as f32, y1 as f32);
+                for [(ax, ay), (bx, by), (x, y)] in curve_segments(&self.points) {
+                    path.cubic_to(
+                        ax as f32, ay as f32, bx as f32, by as f32, x as f32, y as f32,
+                    );
+                }
+                false
+            }
             _ => return,
         };
         if let Some(path) = path.finish() {
@@ -206,8 +264,7 @@ impl Gesture {
 }
 
 struct Patch {
-    x: u32,
-    y: u32,
+    origin: Option<(u32, u32)>,
     data: RgbaImage,
     revision: u64,
 }
@@ -223,6 +280,43 @@ fn read_cached_pixels(mut file: &fs::File, (width, height): (u32, u32)) -> io::R
     let mut pixels = RgbaImage::new(width, height);
     file.read_exact(pixels.as_mut())?;
     Ok(pixels)
+}
+
+pub(in crate::app) fn valid_raster_size(width: u32, height: u32) -> bool {
+    (1..=RASTER_MAX_SIDE).contains(&width)
+        && (1..=RASTER_MAX_SIDE).contains(&height)
+        && u64::from(width) * u64::from(height) * 4 <= RASTER_MAX_BYTES
+}
+
+fn resize_pixels(pixels: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+    let (original_w, original_h) = pixels.dimensions();
+    // Resize the axis that produces the smaller intermediate buffer first.
+    let transpose =
+        u64::from(original_w) * u64::from(height) > u64::from(original_h) * u64::from(width);
+    let axes = |x, y| if transpose { (y, x) } else { (x, y) };
+    let (input_w, input_h) = axes(original_w, original_h);
+    let (output_w, output_h) = axes(width, height);
+    let premultiplied = image::ImageBuffer::from_fn(input_w, input_h, |x, y| {
+        let (x, y) = axes(x, y);
+        let [r, g, b, a] = pixels.get_pixel(x, y).0.map(u16::from);
+        Rgba([r * a, g * a, b * a, a * 255])
+    });
+    let resized = image::imageops::resize(
+        &premultiplied,
+        output_w,
+        output_h,
+        image::imageops::FilterType::Triangle,
+    );
+    RgbaImage::from_fn(width, height, |x, y| {
+        let (x, y) = axes(x, y);
+        let [r, g, b, a] = resized.get_pixel(x, y).0.map(u32::from);
+        let alpha = ((a + 127) / 255) as u8;
+        if alpha == 0 {
+            return Rgba([0; 4]);
+        }
+        let unpremultiply = |value: u32| ((value * 255 + a / 2) / a).min(255) as u8;
+        Rgba([unpremultiply(r), unpremultiply(g), unpremultiply(b), alpha])
+    })
 }
 
 pub(in crate::app) struct Raster {
@@ -335,8 +429,7 @@ impl Raster {
     fn patch(&self, x: u32, y: u32, w: u32, h: u32) -> Patch {
         let data = image::imageops::crop_imm(&self.pixels, x, y, w, h).to_image();
         Patch {
-            x,
-            y,
+            origin: Some((x, y)),
             data,
             revision: self.revision,
         }
@@ -351,8 +444,12 @@ impl Raster {
         let Some(mut patch) = patch else {
             return false;
         };
-        for (x, y, pixel) in patch.data.enumerate_pixels_mut() {
-            std::mem::swap(self.pixels.get_pixel_mut(patch.x + x, patch.y + y), pixel);
+        if let Some((left, top)) = patch.origin {
+            for (x, y, pixel) in patch.data.enumerate_pixels_mut() {
+                std::mem::swap(self.pixels.get_pixel_mut(left + x, top + y), pixel);
+            }
+        } else {
+            std::mem::swap(&mut self.pixels, &mut patch.data);
         }
         std::mem::swap(&mut self.revision, &mut patch.revision);
         if redo {
@@ -370,6 +467,20 @@ impl Raster {
         })
     }
 
+    pub(super) fn resize(&mut self, width: u32, height: u32) -> bool {
+        if self.pixels.dimensions() == (width, height) || !valid_raster_size(width, height) {
+            return false;
+        }
+        let resized = resize_pixels(&self.pixels, width, height);
+        let original = std::mem::replace(&mut self.pixels, resized);
+        self.record(Patch {
+            origin: None,
+            data: original,
+            revision: self.revision,
+        });
+        true
+    }
+
     pub(super) fn draw(&mut self, gesture: &Gesture, selection: Option<Region>) -> bool {
         let (mut left, mut top, mut right, mut bottom) = (
             f64::INFINITY,
@@ -377,7 +488,13 @@ impl Raster {
             f64::NEG_INFINITY,
             f64::NEG_INFINITY,
         );
-        for &(x, y) in &gesture.points {
+        let segments = (gesture.tool == Tool::Curve).then(|| curve_segments(&gesture.points));
+        for (x, y) in gesture
+            .points
+            .iter()
+            .copied()
+            .chain(segments.into_iter().flatten().flatten())
+        {
             left = left.min(x);
             top = top.min(y);
             right = right.max(x);
@@ -554,11 +671,47 @@ impl Raster {
     }
 
     pub(super) fn edit_region(&mut self, region: Region, destination: Option<Region>) -> bool {
+        self.transform_region(region, destination, false)
+    }
+
+    pub(super) fn resize_region(&mut self, region: Region, destination: Region) -> bool {
+        self.transform_region(region, Some(destination), true)
+    }
+
+    pub(super) fn region_thumbnail(&self, region: Region) -> RgbaImage {
+        let rect = self.clip(Some(region));
+        let crop = image::imageops::crop_imm(
+            &self.pixels,
+            rect.left as u32,
+            rect.top as u32,
+            rect.width() as u32,
+            rect.height() as u32,
+        );
+        let scale = (768.0 / f64::from(rect.width().max(rect.height()))).min(1.0);
+        let side = |pixels| (f64::from(pixels) * scale).round().max(1.0) as u32;
+        image::imageops::thumbnail(&*crop, side(rect.width()), side(rect.height()))
+    }
+
+    fn transform_region(
+        &mut self,
+        region: Region,
+        destination: Option<Region>,
+        resize: bool,
+    ) -> bool {
         let from = self.clip(Some(region));
         if from.width() == 0 || from.height() == 0 {
             return false;
         }
+        let destination = destination.map(Region::pixel_aligned);
         let to = destination.map(|region| self.clip(Some(region)));
+        if resize
+            && !destination.is_some_and(|destination| {
+                let (width, height) = destination.size();
+                valid_raster_size(width as u32, height as u32)
+            })
+        {
+            return false;
+        }
         if to == Some(from)
             || !(from.top..from.bottom).any(|y| {
                 (from.left..from.right).any(|x| self.pixels.get_pixel(x as u32, y as u32)[3] != 0)
@@ -578,31 +731,31 @@ impl Raster {
             affected.width() as u32,
             affected.height() as u32,
         );
-        let moved = to.map(|to| {
-            (
-                to,
-                image::imageops::crop_imm(
-                    &self.pixels,
-                    from.left as u32,
-                    from.top as u32,
-                    from.width() as u32,
-                    from.height() as u32,
-                )
-                .to_image(),
+        let moved = destination.map(|destination| {
+            let crop = image::imageops::crop_imm(
+                &self.pixels,
+                from.left as u32,
+                from.top as u32,
+                from.width() as u32,
+                from.height() as u32,
             )
+            .to_image();
+            let (width, height) = destination.size();
+            let size = (width as u32, height as u32);
+            let pixels = if resize && crop.dimensions() != size {
+                resize_pixels(&crop, size.0, size.1)
+            } else {
+                crop
+            };
+            (destination.low, pixels)
         });
         for y in from.top..from.bottom {
             for x in from.left..from.right {
                 self.pixels.put_pixel(x as u32, y as u32, Rgba([0; 4]));
             }
         }
-        if let Some((to, pixels)) = moved {
-            image::imageops::overlay(
-                &mut self.pixels,
-                &pixels,
-                i64::from(to.left),
-                i64::from(to.top),
-            );
+        if let Some(((left, top), pixels)) = moved {
+            image::imageops::overlay(&mut self.pixels, &pixels, left as i64, top as i64);
         }
         self.record(patch);
         true
@@ -702,9 +855,9 @@ pub(super) fn read_raster<R: Read + std::io::BufRead + std::io::Seek>(
     mut reader: image::ImageReader<R>,
 ) -> io::Result<RgbaImage> {
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(RASTER_MAX_SIDE);
+    limits.max_image_height = Some(RASTER_MAX_SIDE);
+    limits.max_alloc = Some(RASTER_MAX_BYTES);
     reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().map_err(io::Error::other)?;
     let (width, height) = decoder.dimensions();
@@ -730,6 +883,81 @@ pub(super) fn load_raster(path: &Path) -> io::Result<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_selected_pixels_preserves_canvas_alpha_and_undo() {
+        let color = Rgba([29, 90, 160, 120]);
+        let mut image = RgbaImage::new(12, 10);
+        for y in 2..6 {
+            for x in 3..7 {
+                image.put_pixel(x, y, color);
+            }
+        }
+        image.put_pixel(1, 7, Rgba([9, 8, 7, 255]));
+        let mut raster = Raster::new(image.clone(), false);
+        let from = Region::between((3.0, 2.0), (7.0, 6.0)).unwrap();
+        let to = Region::between((3.0, 2.0), (11.0, 5.0)).unwrap();
+        assert!(raster.resize_region(from, to));
+        let resized = raster.pixels.clone();
+        assert_eq!(resized.dimensions(), (12, 10));
+        assert_eq!(resized.get_pixel(10, 4), &color);
+        assert_eq!(resized.get_pixel(4, 5)[3], 0);
+        assert_eq!(resized.get_pixel(1, 7), image.get_pixel(1, 7));
+        assert!(raster.history(false));
+        assert_eq!(raster.pixels, image);
+        assert!(raster.history(true));
+        assert_eq!(raster.pixels, resized);
+    }
+
+    #[test]
+    fn selection_padding_can_cross_a_canvas_edge_without_shifting_the_content() {
+        let color = Rgba([15, 25, 30, 255]);
+        let mut pixels = RgbaImage::new(12, 6);
+        for x in 3..6 {
+            pixels.put_pixel(x, 3, color);
+        }
+        let mut raster = Raster::new(pixels.clone(), false);
+        let from = Region::between((1.0, 1.0), (7.0, 5.0)).unwrap();
+        let to = Region::between((-2.0, 1.0), (4.0, 5.0)).unwrap();
+        assert!(raster.edit_region(from, Some(to)));
+        assert_eq!(raster.pixels.get_pixel(0, 3), &color);
+        assert_eq!(raster.pixels.get_pixel(2, 3), &color);
+        assert_eq!(raster.pixels.get_pixel(3, 3)[3], 0);
+        assert!(raster.history(false));
+        assert_eq!(raster.pixels, pixels);
+    }
+
+    #[test]
+    fn resizing_resamples_alpha_and_keeps_history_across_dimensions() -> io::Result<()> {
+        let original = RgbaImage::from_fn(256, 128, |x, _| {
+            if x % 2 == 0 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 255, 0])
+            }
+        });
+        let mut raster = Raster::new(original.clone(), false);
+        assert!(!raster.resize(0, 1));
+        assert!(raster.resize(1, 1));
+        let resized = raster.pixels.clone();
+        assert_eq!(&resized.get_pixel(0, 0).0[..3], &[255, 0, 0]);
+        assert!((126..=129).contains(&resized.get_pixel(0, 0)[3]));
+        assert_eq!(read_draft(&raster.draft()?)?.pixels, resized);
+        assert!(raster.fill(0, 0, Rgba([4, 12, 25, 255]), None));
+        raster.suspend()?;
+        assert!(raster.pixels.is_empty());
+        raster.wake()?;
+        assert!(raster.history(false));
+        assert_eq!(raster.pixels, resized);
+        assert!(raster.history(false));
+        assert_eq!(raster.pixels, original);
+        assert!(!raster.dirty());
+        assert!(raster.history(true));
+        assert_eq!(raster.pixels, resized);
+        assert!(raster.history(true));
+        assert_eq!(raster.pixels.get_pixel(0, 0), &Rgba([4, 12, 25, 255]));
+        Ok(())
+    }
 
     #[test]
     fn cached_raster_preserves_transparency_and_history() -> io::Result<()> {

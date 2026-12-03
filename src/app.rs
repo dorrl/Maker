@@ -10,11 +10,13 @@ mod editor_input;
 mod explorer;
 mod file_actions;
 mod git;
+mod guide;
 mod gutter;
 mod highlight;
 mod icons;
 mod image_view;
 mod media_picker;
+mod media_volume;
 mod motion;
 mod panes;
 mod preferences;
@@ -23,6 +25,7 @@ mod swatches;
 mod tab_cache;
 mod terminal;
 mod ui;
+mod video_view;
 
 use crate::{
     i18n,
@@ -116,13 +119,19 @@ const WELCOME: usize = 370;
 const WELCOME_OPEN: usize = 371;
 const WELCOME_FOLDER: usize = 372;
 const WELCOME_NEW: usize = 373;
+const WELCOME_TERMINAL: usize = 395;
 const NEW_WINDOW: usize = 374;
 const OPEN_ANYTHING: usize = 355;
 const EXPLORER_OPEN_ROOT: usize = 356;
-const WELCOME_ACTIONS: [(usize, &str, &str); 3] = [
-    (WELCOME_FOLDER, "ui.open.folder.action", "Ctrl+K Ctrl+O"),
-    (WELCOME_OPEN, "ui.open.file", "Ctrl+O"),
-    (WELCOME_NEW, "ui.new.file", "Ctrl+N"),
+const WELCOME_ACTIONS: [(usize, &str, Option<&str>); 4] = [
+    (
+        WELCOME_FOLDER,
+        "ui.open.folder.action",
+        Some("Ctrl+K Ctrl+O"),
+    ),
+    (WELCOME_OPEN, "ui.open.file", Some("Ctrl+O")),
+    (WELCOME_NEW, "ui.new.file", Some("Ctrl+N")),
+    (WELCOME_TERMINAL, "terminal.open", None),
 ];
 
 #[derive(Clone, Copy)]
@@ -144,6 +153,7 @@ struct Paint {
     preview_font: Handle,
     gutter_font: Handle,
     gutter_cell_width: i32,
+    editor_space_points: f32,
     gutter_width: i32,
     gutter_height: i32,
     large_font: Handle,
@@ -206,6 +216,10 @@ impl Paint {
             preview_font: italic_font(13 * dpi / 96),
             gutter_font,
             gutter_cell_width: gutter_cell.x,
+            editor_space_points: editor_space_width(window, &settings.font, settings.points)
+                .unwrap_or(gutter_cell.x.max(1) as f32)
+                * 72.0
+                / dpi as f32,
             gutter_width: gutter_cell.x * 8 + 14 * dpi / 96,
             gutter_height: gutter_cell.y.max(1),
             large_font: font(22 * dpi / 96),
@@ -256,6 +270,24 @@ thread_local! {
     static PAINT: Cell<Option<Paint>> = const { Cell::new(None) };
 }
 
+#[derive(Clone, Copy, Default)]
+struct KeyModifiers {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+}
+
+impl KeyModifiers {
+    fn current() -> Self {
+        let down = |key| unsafe { GetKeyState(key) < 0 };
+        Self {
+            ctrl: down(0x11),
+            shift: down(0x10),
+            alt: down(0x12),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Find,
@@ -272,6 +304,12 @@ impl Mode {
     }
 }
 
+enum DocumentMedia {
+    Image(image_view::View),
+    Audio(audio_view::View),
+    Video(Box<video_view::View>),
+}
+
 struct Document {
     editor: Handle,
     group: usize,
@@ -281,14 +319,15 @@ struct Document {
     encoding: Encoding,
     language: Language,
     dirty: bool,
+    saved_text: Option<tab_cache::SavedText>,
+    indent: Option<editor_input::Indentation>,
     transient: bool,
     cached_text: Option<tab_cache::Text>,
     highlighting: Option<highlight::Highlighting>,
     highlight_pending: bool,
     colored_view: Option<Selection>,
     git_diff: Option<(PathBuf, bool)>,
-    syntax_errors: Option<(u64, Vec<Selection>)>,
-    syntax_check: Option<(u64, mpsc::Receiver<Vec<Selection>>)>,
+    diagnostics: diagnostics::State,
     auto_pairs: Vec<editor_input::Pair>,
     archive_member: Option<(PathBuf, PathBuf)>,
     browser: Option<browser::Browser>,
@@ -297,10 +336,55 @@ struct Document {
     data_view: Option<data_view::View>,
     image: Option<image_view::View>,
     audio: Option<audio_view::View>,
+    video: Option<Box<video_view::View>>,
+    terminal: Option<terminal::Tab>,
+    terminal_move: Option<dock::MovingTerminal>,
     build_buttons: build::Buttons,
 }
 
 impl Document {
+    fn new(
+        editor: Handle,
+        group: usize,
+        path: Option<PathBuf>,
+        label: String,
+        encoding: Encoding,
+        language: Language,
+        build_buttons: build::Buttons,
+    ) -> Self {
+        Self {
+            editor,
+            group,
+            path,
+            label,
+            encoding,
+            language,
+            build_buttons,
+            revision: 0,
+            dirty: false,
+            saved_text: None,
+            indent: None,
+            transient: false,
+            cached_text: None,
+            highlighting: None,
+            highlight_pending: false,
+            colored_view: None,
+            git_diff: None,
+            diagnostics: diagnostics::State::default(),
+            auto_pairs: Vec::new(),
+            archive_member: None,
+            browser: None,
+            response: false,
+            response_url: None,
+            data_view: None,
+            image: None,
+            audio: None,
+            video: None,
+            terminal: None,
+            terminal_move: None,
+        }
+    }
+
     fn data_mode(&self) -> data_view::ViewMode {
         if self.image.as_ref().is_some_and(|view| view.svg) {
             return data_view::ViewMode::Image;
@@ -314,23 +398,64 @@ impl Document {
         self.browser.is_none()
             && self.image.is_none()
             && self.audio.is_none()
+            && self.video.is_none()
+            && !self.is_terminal()
             && self.data_mode() == data_view::ViewMode::Raw
     }
 
+    fn is_terminal(&self) -> bool {
+        self.terminal.is_some() || self.terminal_move.is_some()
+    }
+
     fn is_raster(&self) -> bool {
-        self.image.as_ref().is_some_and(|view| !view.svg)
+        self.image
+            .as_ref()
+            .is_some_and(|view| !view.svg && view.pdf.is_none())
+    }
+
+    fn pdf(&self) -> Option<&image_view::pdf::Document> {
+        self.image.as_ref()?.pdf.as_ref()
     }
 
     fn modified(&self) -> bool {
-        if let Some(view) = &self.audio {
+        if self.is_terminal() || self.video.is_some() {
+            false
+        } else if let Some(view) = &self.audio {
             view.dirty()
+        } else if let Some(pdf) = self.pdf() {
+            pdf.dirty()
         } else if self.is_raster() {
             self.image
                 .as_ref()
                 .and_then(|view| view.raster.as_ref())
                 .is_some_and(image_view::Raster::dirty)
         } else {
-            self.content_editor() != self.editor || send(self.editor, EM_GETMODIFY, 0, 0) != 0
+            let content = self.content_editor();
+            if content == self.editor {
+                send(self.editor, EM_GETMODIFY, 0, 0) != 0
+            } else {
+                self.source_differs(content)
+            }
+        }
+    }
+
+    fn source_differs(&self, editor: Handle) -> bool {
+        self.saved_text
+            .as_ref()
+            .is_none_or(|saved| !saved.matches(editor))
+    }
+
+    fn sync_source_modified(&self) {
+        if !self.is_preview()
+            && !self.is_raster()
+            && self.pdf().is_none()
+            && self.audio.is_none()
+            && self.video.is_none()
+        {
+            let dirty = self.source_differs(self.editor);
+            if (send(self.editor, EM_GETMODIFY, 0, 0) != 0) != dirty {
+                send(self.editor, EM_SETMODIFY, usize::from(dirty), 0);
+            }
         }
     }
 
@@ -396,7 +521,7 @@ struct EditorPane {
     gutter: Handle,
     gutter_scroll: (Handle, isize, i32),
     data_buttons: [Handle; data_view::BUTTON_LABELS.len()],
-    build_buttons: [Handle; 2],
+    build_buttons: [Handle; build::LABELS.len()],
 }
 
 impl EditorPane {
@@ -438,7 +563,7 @@ struct App {
     mode_label: Handle,
     editor_tools: Handle,
     welcome: Handle,
-    welcome_actions: [Handle; 3],
+    welcome_actions: [Handle; WELCOME_ACTIONS.len()],
     query: Handle,
     replacement: Handle,
     action: Handle,
@@ -458,6 +583,7 @@ struct App {
     explorer_top: usize,
     list_items: Vec<ListItem>,
     sidebar: bool,
+    layout_resizing: bool,
     showing_issues: bool,
     mode: Option<Mode>,
     symbol_rename: Option<(Handle, text::symbols::Rename)>,
@@ -468,6 +594,7 @@ struct App {
     pending_chord: bool,
     fresh_window: bool,
     fullscreen: Option<SavedWindow>,
+    video_timer_running: bool,
     preferences_window: Handle,
     recent_file_list: Handle,
     dpi: i32,
@@ -499,7 +626,6 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
     let window = app.window;
     let _registration = app.dock.register(window);
     let restore_fullscreen = app.fullscreen.is_some();
-    let terminal_only = app.detached && app.terminal.visible && app.documents.is_empty();
     app.layout();
     APP.with_borrow_mut(|slot| *slot = Some(app));
     show_main_window(window, maximized);
@@ -509,13 +635,7 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
     unsafe {
         UpdateWindow(window);
     }
-    with_app(|app| {
-        if terminal_only {
-            app.focus_terminal();
-        } else {
-            app.focus_editor();
-        }
-    });
+    with_app(|app| app.focus_editor());
     let mut message: Msg = unsafe { zeroed() };
     loop {
         match unsafe { GetMessageW(&mut message, 0, 0, 0) } {
@@ -528,7 +648,7 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
             if unsafe {
                 matches!(
                     GetDlgCtrlID(hovered) as usize,
-                    image_view::SURFACE | audio_view::SURFACE
+                    image_view::SURFACE | audio_view::SURFACE | terminal::BODY
                 ) && GetParent(hovered) == window
             } {
                 message.window = hovered;
@@ -542,15 +662,21 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
         }
         if matches!(
             message.message,
-            WM_LBUTTONDOWN | WM_MBUTTONDOWN | 0x0204 | 0x00a1
+            WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN
         ) {
+            with_app(|app| {
+                if message.window != app.terminal.rename {
+                    app.finish_terminal_rename(false, false);
+                }
+            });
             with_app(|app| {
                 if app.menu_owner().is_some()
                     && message.window != app.chrome.popup
-                    && !app
-                        .toolbar
-                        .iter()
-                        .any(|&(handle, _)| handle == message.window)
+                    && (app.context_menu_open()
+                        || !app
+                            .toolbar
+                            .iter()
+                            .any(|&(handle, _)| handle == message.window))
                 {
                     app.close_menu(true);
                 }
@@ -581,7 +707,11 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
                         if preferences::has_focus(app.preferences_window, message.window) {
                             preferences::keyboard(app.preferences_window, message.wparam as i32)
                         } else {
-                            app.keyboard(message.window, message.wparam as i32)
+                            app.keyboard(
+                                message.window,
+                                message.wparam as i32,
+                                KeyModifiers::current(),
+                            )
                         }
                     })
                     .unwrap_or(false)
@@ -594,9 +724,11 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            if matches!(message.message, WM_LBUTTONUP | WM_MBUTTONDOWN | 0x0204)
-                && with_app(|app| message.window == app.list && app.explorer_editing())
-                    .unwrap_or(false)
+            if matches!(
+                message.message,
+                WM_LBUTTONUP | WM_MBUTTONDOWN | WM_RBUTTONDOWN
+            ) && with_app(|app| message.window == app.list && app.explorer_editing())
+                .unwrap_or(false)
             {
                 unsafe { PostMessageW(window, explorer::CANCEL_EDIT, 0, 0) };
             }
@@ -640,6 +772,14 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
         }
         audio_view::READY => {
             with_app(|app| app.complete_audio(wp as Handle));
+            return 0;
+        }
+        video_view::READY => {
+            with_app(|app| app.video_event(wp, lp as i32));
+            return 0;
+        }
+        media_volume::CHANGED => {
+            with_app(|app| app.refresh_media_volumes());
             return 0;
         }
         data_view::TOGGLE => {
@@ -713,10 +853,24 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
         WM_SIZE => {
             with_app(|app| {
                 if wp != 1 {
-                    app.layout();
+                    if app.layout_resizing {
+                        app.layout_geometry();
+                    } else {
+                        app.layout();
+                    }
                 }
-                app.queue_session_save();
+                if !app.layout_resizing {
+                    app.queue_session_save();
+                }
             });
+            return 0;
+        }
+        WM_ENTERSIZEMOVE => {
+            with_app(|app| app.layout_resizing = true);
+            return 0;
+        }
+        WM_EXITSIZEMOVE => {
+            with_app(App::finish_layout_resize);
             return 0;
         }
         WM_MOVE => {
@@ -760,10 +914,16 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             if lp != 0
                 && matches!(
                     unsafe { GetDlgCtrlID(lp) } as usize,
-                    audio_view::FIRST_SLIDER..=audio_view::LAST_SLIDER
+                    audio_view::FIRST_SLIDER..=audio_view::LAST_SLIDER | audio_view::VOLUME_SLIDER
                 ) =>
         {
-            with_app(|app| app.update_audio_parameter(lp, true));
+            with_app(|app| {
+                if unsafe { GetDlgCtrlID(lp) } as usize == audio_view::VOLUME_SLIDER {
+                    app.audio_volume_from_slider(lp);
+                } else {
+                    app.update_audio_parameter(lp, true);
+                }
+            });
             return 0;
         }
         WM_TIMER => {
@@ -777,14 +937,17 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             with_app(|app| match wp {
                 COLOR_TIMER => app.repaint_editor(),
                 VIEWPORT_TIMER => app.repaint_viewport(),
-                chrome::SIDEBAR_RESIZE_TIMER => app.flush_sidebar_resize(),
-                terminal::RESIZE_TIMER => app.flush_terminal_resize(),
+                chrome::LAYOUT_RESIZE_TIMER => {
+                    app.flush_sidebar_resize();
+                    app.flush_splitter_resize();
+                }
                 COMPLETION_TIMER => app.tick_completion(),
                 SEARCH_TIMER => app.check_search(),
                 browser::TIMER => app.start_browser_searches(),
                 terminal::TIMER => app.terminal_tick(),
                 audio_view::TIMER => app.audio_tick(),
                 audio_view::OUTPUT_TIMER => app.audio_output_tick(),
+                video_view::TIMER => app.video_tick(),
                 archive::TIMER => app.archive_tick(),
                 session::TIMER => {
                     if !app.audio_is_playing() {
@@ -973,7 +1136,7 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                     }
                     LIST => chrome::paint_file_row(item, palette, palette.dpi),
                     OPEN_ANYTHING | EXPLORER_OPEN_ROOT | WELCOME_FOLDER | WELCOME_OPEN
-                    | WELCOME_NEW => {
+                    | WELCOME_NEW | WELCOME_TERMINAL => {
                         chrome::paint_workbench_action(item, palette);
                     }
                     git::GRAPH_LIST => {
@@ -983,7 +1146,8 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                     audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON
                     | audio_view::PITCH_LABEL
                     | audio_view::SPEED_LABEL
-                    | audio_view::GAIN_LABEL => {
+                    | audio_view::GAIN_LABEL
+                    | audio_view::VOLUME_BUTTON => {
                         audio_view::paint_control(item, palette);
                     }
                     id => {
@@ -1008,7 +1172,10 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                         let tint = chrome::button_tint(item, palette, base, active);
                         if matches!(
                             id,
-                            browser::WORK_FOLDER | browser::OPEN_FILE | browser::RECENT_FILE
+                            browser::WORK_FOLDER
+                                | browser::OPEN_FILE
+                                | browser::RECENT_FILE
+                                | browser::OPEN_TERMINAL
                         ) {
                             fill(item.dc, item.rect, palette.background);
                             fill_rounded(item.dc, item.rect, (5 * palette.dpi / 96).max(1), tint);
@@ -1070,7 +1237,7 @@ impl App {
             .iter()
             .map(|&(id, label, size)| Ok((button(id, i18n::text(label))?, size)))
             .collect::<io::Result<Vec<_>>>()?;
-        let [folder, open, new] = WELCOME_ACTIONS;
+        let [folder, open, new, terminal] = WELCOME_ACTIONS;
         let mut app = Self {
             window,
             toolbar,
@@ -1111,6 +1278,7 @@ impl App {
                 button(folder.0, i18n::text(folder.1))?,
                 button(open.0, i18n::text(open.1))?,
                 button(new.0, i18n::text(new.1))?,
+                button(terminal.0, i18n::text(terminal.1))?,
             ],
             query: input(QUERY)?,
             replacement: input(REPLACEMENT)?,
@@ -1131,6 +1299,7 @@ impl App {
             explorer_top: 0,
             list_items: Vec::new(),
             sidebar: true,
+            layout_resizing: false,
             showing_issues: false,
             mode: None,
             symbol_rename: None,
@@ -1141,6 +1310,7 @@ impl App {
             pending_chord: false,
             fresh_window: false,
             fullscreen: None,
+            video_timer_running: false,
             preferences_window: 0,
             recent_file_list: 0,
             dpi: unsafe { GetDpiForWindow(window) }.max(96) as i32,
@@ -1182,16 +1352,33 @@ impl App {
     fn layout_geometry(&mut self) {
         let rect = bounds(self.window);
         batch_child_layout(self.window, || self.layout_primary_geometry(rect));
+        self.layout_videos();
         self.clamp_tab_scroll();
-        self.update_terminal_geometry();
+        if !self.layout_resizing {
+            self.update_terminal_geometry();
+        }
 
         // These overlays use the actual client coordinates of their anchors.
         batch_child_layout(self.window, || {
             self.sync_scrollbars();
             self.layout_explorer_edit();
+            self.layout_tree_edits(None);
+            self.layout_terminal_rename();
             self.layout_input(rect.width(), self.px(34) + self.px(6));
             self.position_menu();
         });
+    }
+
+    fn finish_layout_resize(&mut self) {
+        self.layout_resizing = false;
+        self.layout_geometry();
+        self.update_image_status();
+        for index in self.visible_documents() {
+            let doc = &self.documents[index];
+            self.schedule_viewport_highlight(doc.editor);
+            repaint(self.editor_panes[doc.group].gutter);
+        }
+        self.queue_session_save();
     }
 
     fn layout_primary_geometry(&mut self, rect: Rect) {
@@ -1255,7 +1442,6 @@ impl App {
         let changes_bottom = self.layout_git_graph(sidebar_content, list_top);
         self.dock.sidebar_area =
             Rect::from_size(content_left, list_top, content_width, bottom - list_top);
-        self.dock.terminal_sidebar = Rect::from_size(side_left, top, side, bottom - top);
         let sidebar_middle = list_top + (bottom - list_top) * self.dock.sidebar_ratio / 100;
         let can_split_sidebar = self.sidebar && !self.git.open && bottom - list_top >= self.px(120);
         self.dock.sidebar = if can_split_sidebar {
@@ -1317,13 +1503,7 @@ impl App {
             show(self.chrome.divider, false);
         }
 
-        let editor_area = self.terminal_layout(Rect::from_size(
-            editor_left,
-            top,
-            editor_width,
-            bottom - top,
-        ));
-        self.dock.area = editor_area;
+        self.dock.area = Rect::from_size(editor_left, top, editor_width, bottom - top);
         self.dock.layout_editor(step);
         for group in 0..self.editor_panes.len() {
             let tabs = self.chrome.tab_handle(group);
@@ -1388,6 +1568,9 @@ impl App {
             show(gutter, has_editor && inset(pane) > 0 && pane.height() > 0);
         }
         for (index, document) in self.documents.iter().enumerate() {
+            if document.is_terminal() {
+                continue;
+            }
             let pane = self.pane_content(document.group);
             let visible = Some(index) == self.group_document(document.group)
                 && document.source_visible()
@@ -1409,6 +1592,7 @@ impl App {
         self.layout_data_panels();
         self.layout_images();
         self.layout_audio();
+        self.layout_terminal_bodies();
         let location_width = self.px(335).min(width / 2);
         let margin = self.px(10);
         place(
@@ -1517,7 +1701,8 @@ impl App {
         let left = area.left + (area.width() - width) / 2;
         let row = self.px(33);
         let gap = self.px(6);
-        let actions_height = 3 * row + 2 * gap;
+        let count = WELCOME_ACTIONS.len() as i32;
+        let actions_height = count * row + (count - 1) * gap;
         let heading = if area.height() >= actions_height + self.px(85) {
             self.px(76)
         } else {
@@ -1738,7 +1923,7 @@ impl App {
     }
 
     fn apply_preferences(&mut self) {
-        self.terminal.font(self.dpi);
+        self.terminal.set_font(&self.settings, self.dpi);
         let paint = Paint::new(&self.settings, self.dpi, self.window);
         title_theme(
             self.window,
@@ -1749,6 +1934,7 @@ impl App {
         send(self.list, LB_SETITEMHEIGHT, 0, self.px(22) as isize);
         let previous = PAINT.replace(Some(paint));
         self.chrome.tips.colors(paint.menu_rgb, paint.foreground);
+        self.apply_video_preferences(paint);
         image_view::refresh_picker();
         media_picker::refresh();
         for control in self
@@ -1772,6 +1958,7 @@ impl App {
             self.open_workspace,
             self.sidebar_title,
             self.explorer.input,
+            self.terminal.rename,
             self.list,
             self.status,
             self.location,
@@ -1803,6 +1990,7 @@ impl App {
             view.apply_font();
         }
         self.layout();
+        self.redraw_terminal();
         redraw(self.window);
     }
 
@@ -1830,10 +2018,16 @@ impl App {
             .or_else(|| {
                 self.active.and_then(|index| {
                     let doc = &self.documents[index];
+                    if doc.is_terminal() {
+                        return Some(doc.editor);
+                    }
                     if let Some(view) = &doc.image {
                         return Some(view.surface);
                     }
                     if let Some(view) = &doc.audio {
+                        return Some(view.surface);
+                    }
+                    if let Some(view) = &doc.video {
                         return Some(view.surface);
                     }
                     let mode = doc.data_mode();
@@ -1862,7 +2056,14 @@ impl App {
 
     fn new_document(&mut self) -> io::Result<()> {
         let label = self.blank_name();
-        self.add_document(None, label, "", Encoding::default())
+        self.add_document_with_media(
+            None,
+            label,
+            "",
+            Encoding::default(),
+            None,
+            self.active_new_tab(),
+        )
     }
 
     fn add_document(
@@ -1883,7 +2084,14 @@ impl App {
         encoding: Encoding,
         image: Option<image_view::View>,
     ) -> io::Result<()> {
-        self.add_document_with_media(path, label, code, encoding, image, None)
+        self.add_document_with_media(
+            path,
+            label,
+            code,
+            encoding,
+            image.map(DocumentMedia::Image),
+            None,
+        )
     }
 
     fn add_document_with_media(
@@ -1892,9 +2100,15 @@ impl App {
         label: String,
         code: &str,
         encoding: Encoding,
-        image: Option<image_view::View>,
-        audio: Option<audio_view::View>,
+        media: Option<DocumentMedia>,
+        replace: Option<usize>,
     ) -> io::Result<()> {
+        let (image, audio, video) = match media {
+            Some(DocumentMedia::Image(view)) => (Some(view), None, None),
+            Some(DocumentMedia::Audio(view)) => (None, Some(view), None),
+            Some(DocumentMedia::Video(view)) => (None, None, Some(view)),
+            None => (None, None, None),
+        };
         let editor = child(
             self.window,
             EDITOR,
@@ -1917,7 +2131,7 @@ impl App {
         set_editor_text(editor, code);
         send(editor, EM_EMPTYUNDOBUFFER, 0, 0);
         send(editor, EM_SETMODIFY, 0, 0);
-        if audio.is_some() || image.as_ref().is_some_and(|view| !view.svg) {
+        if audio.is_some() || video.is_some() || image.as_ref().is_some_and(|view| !view.svg) {
             send(editor, EM_SETREADONLY, 1, 0);
         }
         send(
@@ -1928,54 +2142,71 @@ impl App {
         );
         let language = path
             .as_deref()
-            .filter(|_| audio.is_none())
+            .filter(|_| audio.is_none() && video.is_none())
             .map(Language::from_path)
             .unwrap_or(Language::Plain);
-        let index = self.documents.len();
         let build_buttons = self.build_tools.buttons(path.as_deref());
         let dirty = audio.as_ref().is_some_and(audio_view::View::dirty)
             || image
                 .as_ref()
+                .and_then(|view| view.pdf.as_ref())
+                .is_some_and(image_view::pdf::Document::dirty)
+            || image
+                .as_ref()
                 .and_then(|view| view.raster.as_ref())
                 .is_some_and(image_view::Raster::dirty);
-        self.documents.push(Document {
+        let mut doc = Document::new(
             editor,
-            group: self.active_group(),
-            revision: 0,
+            self.active_group(),
             path,
             label,
             encoding,
             language,
-            dirty,
-            transient: false,
-            cached_text: None,
-            highlighting: None,
-            highlight_pending: false,
-            colored_view: None,
-            git_diff: None,
-            syntax_errors: None,
-            syntax_check: None,
-            auto_pairs: Vec::new(),
-            archive_member: None,
-            browser: None,
-            response: false,
-            response_url: None,
-            data_view: None,
-            image,
-            audio,
             build_buttons,
-        });
+        );
+        doc.dirty = dirty;
+        if audio.is_none() && video.is_none() && image.as_ref().is_none_or(|view| view.svg) {
+            doc.saved_text = Some(tab_cache::SavedText::capture(editor));
+            doc.indent = editor_input::Indentation::detect(code, self.settings.spaces);
+        }
+        doc.image = image;
+        doc.audio = audio;
+        doc.video = video;
+        let index = self.install_document(doc, replace);
         self.format(index, true);
         self.activate(index, true);
-        self.animate_editor_tab_open(index);
+        if replace.is_none() {
+            self.animate_editor_tab_open(index);
+        }
         Ok(())
     }
 
+    fn install_document(&mut self, mut doc: Document, replace: Option<usize>) -> usize {
+        if let Some(index) = replace {
+            let group = self.documents[index].group;
+            doc.group = group;
+            if self.editor_panes[group].selected == Some(self.documents[index].editor) {
+                self.editor_panes[group].selected = Some(doc.editor);
+            }
+            self.clear_tab_motion();
+            let old = std::mem::replace(&mut self.documents[index], doc);
+            self.dispose_document(old, false);
+            index
+        } else {
+            let index = self.documents.len();
+            self.documents.push(doc);
+            index
+        }
+    }
+
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
-        self.open_path_with_svg_preview(path, true)
+        self.open_path_with_svg_preview(path, true, None)
     }
 
     fn preview_path(&mut self, path: &Path, svg: bool) -> io::Result<()> {
+        if let Some(index) = self.active_new_tab() {
+            return self.open_path_with_svg_preview(path, svg, Some(index));
+        }
         let path = std::path::absolute(path)?;
         let group = self.active_group();
         let previous = self
@@ -1984,7 +2215,7 @@ impl App {
             .find(|doc| doc.group == group && doc.transient)
             .map(|doc| doc.editor);
         let already_open = self.find_open_path(&path).is_some();
-        self.open_path_with_svg_preview(&path, svg)?;
+        self.open_path_with_svg_preview(&path, svg, None)?;
         let Some(index) = self.active.filter(|&index| {
             self.documents[index].group == group
                 && self.documents[index]
@@ -2020,16 +2251,28 @@ impl App {
         }
     }
 
-    fn open_path_with_svg_preview(&mut self, path: &Path, svg_preview: bool) -> io::Result<()> {
+    fn open_path_with_svg_preview(
+        &mut self,
+        path: &Path,
+        svg_preview: bool,
+        replace: Option<usize>,
+    ) -> io::Result<()> {
         let path = std::path::absolute(path)?;
         if archive::supported(&path) {
             return self.archive_extract(path);
         }
         if let Some(index) = self.find_open_path(&path) {
             if !svg_preview && self.documents[index].data_mode() == data_view::ViewMode::Image {
-                return self.change_document_data_mode(index, data_view::ViewMode::Raw);
+                self.change_document_data_mode(index, data_view::ViewMode::Raw)?;
+            } else {
+                self.activate(index, true);
             }
-            self.activate(index, true);
+            if let Some(replace) = replace
+                && self.active == Some(index)
+            {
+                self.pin_tab(index);
+                self.remove_document(replace, false);
+            }
             return Ok(());
         }
         let label = path
@@ -2037,8 +2280,12 @@ impl App {
             .unwrap_or(path.as_os_str())
             .to_string_lossy()
             .into_owned();
+        if image_view::is_pdf(&path) {
+            let bytes = fs::read(&path)?;
+            return self.add_pdf_document(Some(path), label, bytes, false, 0, replace);
+        }
         if image_view::is_raster(&path) {
-            return self.add_raster_document(path, label);
+            return self.add_raster_document(path, label, replace);
         }
         if audio_view::supported(&path) {
             let wave = audio_view::open(&path)?;
@@ -2047,8 +2294,12 @@ impl App {
                 label,
                 wave,
                 false,
-                audio_view::Cursor::default(),
+                audio_view::TabState::default(),
+                replace,
             );
+        }
+        if video_view::supported(&path) {
+            return self.add_video_document(path, label, video_view::Playback::default(), replace);
         }
         let (code, encoding) = text::read(&path)?;
         if code.len() > 64 * 1024 * 1024 {
@@ -2061,7 +2312,14 @@ impl App {
         } else {
             None
         };
-        self.add_document_with_image(Some(path), label, &code, encoding, image)
+        self.add_document_with_media(
+            Some(path),
+            label,
+            &code,
+            encoding,
+            image.map(DocumentMedia::Image),
+            replace,
+        )
     }
 
     fn find_open_path(&self, path: &Path) -> Option<usize> {
@@ -2073,7 +2331,32 @@ impl App {
         })
     }
 
-    fn add_raster_document(&mut self, path: PathBuf, label: String) -> io::Result<()> {
+    fn add_pdf_document(
+        &mut self,
+        path: Option<PathBuf>,
+        label: String,
+        bytes: Vec<u8>,
+        dirty: bool,
+        page: i32,
+        replace: Option<usize>,
+    ) -> io::Result<()> {
+        let image = image_view::View::pdf(self.window, bytes, dirty, page)?;
+        self.add_document_with_media(
+            path,
+            label,
+            "",
+            Encoding::default(),
+            Some(DocumentMedia::Image(image)),
+            replace,
+        )
+    }
+
+    fn add_raster_document(
+        &mut self,
+        path: PathBuf,
+        label: String,
+        replace: Option<usize>,
+    ) -> io::Result<()> {
         if !fs::metadata(&path)?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2081,7 +2364,14 @@ impl App {
             ));
         }
         let image = image_view::View::raster(self.window)?;
-        self.add_document_with_image(Some(path), label, "", Encoding::default(), Some(image))
+        self.add_document_with_media(
+            Some(path),
+            label,
+            "",
+            Encoding::default(),
+            Some(DocumentMedia::Image(image)),
+            replace,
+        )
     }
 
     fn add_raster_draft(
@@ -2098,16 +2388,23 @@ impl App {
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
         let single = paths.len() == 1;
         for path in paths {
-            let result = if path.is_dir() {
-                self.load_folder(path)
-            } else if single {
+            if path.is_dir() {
+                match self.load_folder(path) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => self.show_error(error),
+                }
+                continue;
+            }
+            let result = if single {
                 self.preview_path(&path, true)
             } else {
-                self.open_path(&path).map(|()| {
-                    if let Some(index) = self.active {
-                        self.pin_tab(index);
-                    }
-                })
+                self.open_path_with_svg_preview(&path, true, self.active_new_tab())
+                    .map(|()| {
+                        if let Some(index) = self.active {
+                            self.pin_tab(index);
+                        }
+                    })
             };
             if let Err(error) = result {
                 self.show_error(error);
@@ -2159,12 +2456,16 @@ impl App {
 
     fn update_status(&self) {
         let label = if let Some(document) = self.active.map(|index| &self.documents[index]) {
-            if let Some(view) = &document.browser {
+            if let Some(tab) = &document.terminal {
+                title(self.location, &tab.directory().display().to_string());
+            } else if let Some(view) = &document.browser {
                 title(self.location, &view.base().display().to_string());
             } else if let Some(view) = &document.image {
                 title(self.location, &view.status(self.dpi));
             } else if document.audio.is_some() {
                 self.update_audio_status();
+            } else if document.video.is_some() {
+                self.update_video_status();
             } else if document.data_mode() != data_view::ViewMode::Raw {
                 let mode = match document.data_mode() {
                     data_view::ViewMode::Markdown => i18n::text("image.preview"),
@@ -2226,7 +2527,13 @@ impl App {
     }
 
     fn format(&mut self, index: usize, full: bool) {
-        self.refresh_syntax_errors(index, full);
+        if self.documents[index].is_terminal() {
+            return;
+        }
+        self.refresh_syntax_errors(index);
+        if full {
+            self.repaint_error_track(self.documents[index].editor);
+        }
         let document = &mut self.documents[index];
         let editor = document.editor;
         if full {
@@ -2350,6 +2657,12 @@ impl App {
             painting(editor, false);
         }
         let palette = PAINT.get().expect("paint has been initialized");
+        if full {
+            hold.set_tab_width(
+                palette.editor_space_points
+                    * document.indentation(self.settings.spaces).width as f32,
+            );
+        }
         let base = palette.foreground;
         let background = (document.language == Language::Diff).then_some(palette.editor_rgb);
         let range_color = hold.range_color();
@@ -2367,6 +2680,17 @@ impl App {
             char_format(editor, 4, base, background, font);
             char_format(editor, 0, base, background, font);
         } else if reset && let Some(range) = region {
+            if let Some(old) = current_view {
+                let old_end = old.end.min(size as i32);
+                let before = old_end.min(range.start);
+                let after = old.start.max(range.end);
+                if old.start < before {
+                    set_color(old.start, before, base, background);
+                }
+                if after < old_end {
+                    set_color(after, old_end, base, background);
+                }
+            }
             set_color(range.start, range.end, base, background);
         }
         for (range, color) in runs {
@@ -2378,7 +2702,9 @@ impl App {
             set_color(
                 offset + range.start,
                 offset + range.end,
-                color.map_or(base, |color| palette.highlight(color)),
+                color
+                    .filter(|&color| !viewport || color != Color::UnmatchedBracket)
+                    .map_or(base, |color| palette.highlight(color)),
                 run_background,
             );
         }
@@ -2394,7 +2720,12 @@ impl App {
         }
         // Restore the viewport after Rich Edit has finished applying the formatting.
         let mut current_scroll = Point::default();
-        send(editor, EM_GETSCROLLPOS, 0, &mut current_scroll as *mut _ as isize);
+        send(
+            editor,
+            EM_GETSCROLLPOS,
+            0,
+            &mut current_scroll as *mut _ as isize,
+        );
         if current_scroll.x != scroll.x || current_scroll.y != scroll.y {
             send(editor, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
         }
@@ -2431,6 +2762,9 @@ impl App {
         unsafe {
             KillTimer(self.window, VIEWPORT_TIMER);
         }
+        if self.layout_resizing {
+            return;
+        }
         let indices: Vec<_> = self.visible_documents().collect();
         for index in indices {
             if self.documents[index].colored_view.is_some() {
@@ -2439,11 +2773,78 @@ impl App {
         }
     }
 
+    fn save_pdf(&mut self, index: usize, save_as: bool) -> io::Result<bool> {
+        let document = &self.documents[index];
+        let pdf = document.pdf().expect("PDF document");
+        let path = if let Some(path) = document.path.as_ref().filter(|_| !save_as) {
+            if !pdf.dirty() {
+                return Ok(true);
+            }
+            path.clone()
+        } else {
+            let suggestion = document
+                .path
+                .as_deref()
+                .and_then(Path::file_name)
+                .unwrap_or(std::ffi::OsStr::new("untitled.pdf"));
+            let Some(mut path) = file_dialog(self.window, true, suggestion)?
+                .into_iter()
+                .next()
+            else {
+                return Ok(false);
+            };
+            if path.extension().is_none() {
+                path.set_extension("pdf");
+            }
+            if !image_view::is_pdf(&path) {
+                return Err(io::Error::other(i18n::text("pdf.extension")));
+            }
+            path
+        };
+        if self.find_open_path(&path).is_some_and(|open| open != index) {
+            return Err(io::Error::other(i18n::text(
+                "ui.this.file.is.already.open.in.another",
+            )));
+        }
+        let bytes = pdf.bytes()?;
+        text::write_atomically(&path, |file| std::io::Write::write_all(file, &bytes))?;
+        let document = &mut self.documents[index];
+        document.label = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        document.path = Some(path);
+        document
+            .image
+            .as_mut()
+            .and_then(|view| view.pdf.as_mut())
+            .unwrap()
+            .saved();
+        self.update_document_dirty(index);
+        self.refresh_tab();
+        self.update_status();
+        self.report(i18n::text("ui.saved"));
+        self.queue_session_save();
+        self.request_git_refresh();
+        Ok(true)
+    }
+
     fn save_document(&mut self, index: usize, save_as: bool) -> io::Result<bool> {
+        if self.documents[index].is_terminal() {
+            return Ok(false);
+        }
+        if self.documents[index].video.is_some() {
+            self.report(i18n::text("ui.preview.tabs.are.read.only"));
+            return Ok(false);
+        }
         self.wake_tab(index)?;
         self.pin_tab(index);
         if self.documents[index].audio.is_some() {
             return self.save_audio(index, save_as);
+        }
+        if self.documents[index].pdf().is_some() {
+            return self.save_pdf(index, save_as);
         }
         self.commit_tree_edit(index)?;
         self.sync_pretty_to_source(index);
@@ -2574,6 +2975,17 @@ impl App {
         }
         document.path = Some(path);
         document.dirty = false;
+        if !document.is_raster() {
+            document.saved_text = Some(tab_cache::SavedText::capture(editor));
+            send(editor, EM_STOPGROUPTYPING, 0, 0);
+            if let Some(pretty) = document
+                .data_view
+                .as_ref()
+                .and_then(data_view::View::pretty_editor)
+            {
+                send(pretty, EM_STOPGROUPTYPING, 0, 0);
+            }
+        }
         send(editor, EM_SETMODIFY, 0, 0);
         if changed_path {
             self.format(index, true);
@@ -2617,7 +3029,7 @@ impl App {
         }
     }
 
-    fn confirm_exit(&mut self) -> bool {
+    fn confirm_all_documents(&mut self) -> bool {
         (0..self.documents.len()).all(|index| self.confirm_document(index))
     }
 
@@ -2638,21 +3050,11 @@ impl App {
         let strip = self.chrome.tab_handle(self.documents[index].group);
         let closing_cell = self.tab_cell(index);
         self.clear_tab_motion();
-        let mut document = self.documents.remove(index);
-        media_picker::close_for(document.editor);
-        let audio_closed = document.audio.take().is_some();
-        self.dock.forget_window_move(document.editor);
-        if remember && let Some(path) = document.path {
-            self.recently_closed.push(path);
-        }
-        unsafe {
-            DestroyWindow(document.editor);
-        }
+        let document = self.documents.remove(index);
+        let (group, editor) = (document.group, document.editor);
+        let audio_closed = self.dispose_document(document, remember);
         let adjust = |old: usize| if old > index { old - 1 } else { old };
-        let replacement = self
-            .documents
-            .iter()
-            .rposition(|doc| doc.group == document.group);
+        let replacement = self.documents.iter().rposition(|doc| doc.group == group);
         self.active = self.active.and_then(|old| {
             if old == index {
                 replacement
@@ -2660,12 +3062,11 @@ impl App {
                 Some(adjust(old))
             }
         });
-        if self.editor_panes[document.group].selected == Some(document.editor) {
-            self.editor_panes[document.group].selected =
-                replacement.map(|i| self.documents[i].editor);
+        if self.editor_panes[group].selected == Some(editor) {
+            self.editor_panes[group].selected = replacement.map(|i| self.documents[i].editor);
         }
         if replacement.is_none() {
-            self.dock.tree.remove(document.group);
+            self.dock.tree.remove(group);
         }
         if self.documents.is_empty() {
             self.layout();
@@ -2688,9 +3089,53 @@ impl App {
         }
     }
 
-    fn load_folder(&mut self, path: PathBuf) -> io::Result<()> {
+    fn dispose_document(&mut self, mut document: Document, remember: bool) -> bool {
+        media_picker::close_for(document.editor);
+        let audio_closed = document.audio.take().is_some();
+        self.dock.forget_window_move(document.editor);
+        if remember && let Some(path) = document.path {
+            self.recently_closed.push(path);
+        }
+        unsafe { DestroyWindow(document.editor) };
+        audio_closed
+    }
+
+    fn close_workspace_tabs(&mut self) -> bool {
+        if !self.confirm_all_documents() {
+            return false;
+        }
+        self.dismiss_completion();
+        self.finish_terminal_rename(false, false);
+        self.clear_tab_motion();
+        self.active = None;
+        for pane in &mut self.editor_panes {
+            pane.selected = None;
+        }
+        self.dock.tree = panes::PaneTree::new(0);
+        self.terminal.lower_group = None;
+        let mut audio_closed = false;
+        for document in std::mem::take(&mut self.documents) {
+            audio_closed |= self.dispose_document(document, true);
+        }
+        if audio_closed {
+            self.queue_audio_output();
+        }
+        self.update_status();
+        self.report("");
+        true
+    }
+
+    fn load_folder(&mut self, path: PathBuf) -> io::Result<bool> {
         let path = std::path::absolute(path)?;
         let files = text::files(&path)?;
+        if self
+            .root
+            .as_deref()
+            .is_some_and(|root| !same_path(root, &path))
+            && !self.close_workspace_tabs()
+        {
+            return Ok(false);
+        }
         if self.root.as_ref() != Some(&path) {
             self.expanded.clear();
             self.explorer_selection = None;
@@ -2704,7 +3149,8 @@ impl App {
         self.sidebar = true;
         self.clear_mode();
         self.request_git_refresh();
-        Ok(())
+        self.queue_session_save();
+        Ok(true)
     }
 
     fn show_files(&mut self, query: &str) {
@@ -3514,6 +3960,10 @@ impl App {
             return;
         }
         let lang = document.language;
+        if let Some(suggestions) = self.html_suggestions(editor) {
+            self.show_suggestions(suggestions);
+            return;
+        }
         if selected.start != selected.end
             || editor_size(editor) > HIGHLIGHT_LIMIT
             || !manual && lang == Language::Plain
@@ -3523,11 +3973,7 @@ impl App {
         }
         let code = editor_text(editor);
         let cursor = text::byte_offset(&code, selected.end);
-        let indent = if self.settings.spaces == 0 {
-            "\t"
-        } else {
-            &"        "[..self.settings.spaces]
-        };
+        let indent = document.indentation(self.settings.spaces).unit();
         let Some(suggestions) = text::completion::suggest(&code, cursor, lang, manual, indent)
         else {
             self.dismiss_completion();
@@ -3629,7 +4075,7 @@ impl App {
             return;
         };
         self.documents[index].data_view = None;
-        if !self.documents[index].is_raster() {
+        if !self.documents[index].is_raster() && self.documents[index].pdf().is_none() {
             self.documents[index].image = None;
         }
         self.record_text_edit(index);
@@ -3651,6 +4097,7 @@ impl App {
         self.documents[index].revision = self.documents[index].revision.wrapping_add(1);
         let syntax = self.documents[index].language != Language::Plain;
         self.documents[index].highlight_pending = syntax;
+        self.documents[index].sync_source_modified();
         self.update_document_dirty(index);
         if self.showing_issues {
             self.show_files("");
@@ -3658,6 +4105,7 @@ impl App {
         repaint(self.editor_panes[self.documents[index].group].gutter);
         self.queue_session_save();
         if syntax {
+            self.repaint_error_track(self.documents[index].editor);
             self.queue_highlight();
         }
     }
@@ -3670,15 +4118,17 @@ impl App {
 
     fn on_command(&mut self, id: usize, event: u16, sender: Handle) {
         match (id, event) {
+            (audio_view::VOLUME_BUTTON, 0) => self.toggle_audio_mute(sender),
             (audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON, 0) => {
                 self.audio_command(sender, id)
             }
-            (audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON, 6)
+            (audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON | audio_view::VOLUME_BUTTON, 6)
             | (
                 audio_view::FIRST_SLIDER..=audio_view::LAST_SLIDER
                 | audio_view::PITCH
                 | audio_view::SPEED
-                | audio_view::GAIN,
+                | audio_view::GAIN
+                | audio_view::VOLUME_SLIDER,
                 EN_SETFOCUS,
             ) => self.focus_audio(sender),
             (audio_view::PITCH | audio_view::SPEED | audio_view::GAIN, EN_CHANGE) => {
@@ -3688,6 +4138,7 @@ impl App {
                 self.focus_audio_field(sender)
             }
             (data_view::PRETTY_EDITOR, EN_CHANGE) => self.pretty_changed(sender),
+            (data_view::TREE_INPUT, EN_CHANGE) => self.layout_tree_edits(Some(sender)),
             (data_view::EDIT_VALUE, 0) => self.edit_selected_tree_value(sender),
             (data_view::TREE, 4)
             | (data_view::PRETTY_EDITOR | data_view::TREE_INPUT, EN_SETFOCUS) => {
@@ -3696,11 +4147,18 @@ impl App {
             (data_view::EXPAND_ALL | data_view::COLLAPSE_ALL, 0) => {
                 self.expand_data_view(sender, id == data_view::EXPAND_ALL);
             }
-            (browser::WORK_FOLDER | browser::OPEN_FILE | browser::RECENT_FILE, 0) => {
+            (
+                browser::WORK_FOLDER
+                | browser::OPEN_FILE
+                | browser::RECENT_FILE
+                | browser::OPEN_TERMINAL,
+                0,
+            ) => {
                 if let Err(error) = self.browser_action(id, sender) {
                     self.show_error(error);
                 }
             }
+            (terminal::RENAME, 0x0200) => self.finish_terminal_rename(false, false),
             (browser::QUERY_ID, 0x0200) => self.browser_focus_outline(sender),
             (browser::QUERY_ID, EN_CHANGE) => self.browse_input(sender),
             (LIST, 4) => self.recent_file_list = sender,
@@ -3715,7 +4173,8 @@ impl App {
                 self.changed(sender);
                 if self.editor() == Some(sender)
                     && unsafe { GetFocus() } == sender
-                    && !chrome::deleting_text(sender)
+                    && (!chrome::deleting_text(sender)
+                        || self.documents[self.active.unwrap()].language == Language::Html)
                     && self.documents[self.active.unwrap()].language != Language::Plain
                 {
                     self.completion_pending = Some(sender);
@@ -3815,19 +4274,17 @@ impl App {
             | git::REF_PICK_START..=git::REF_PICK_END => self.git_action(id)?,
             explorer::NEW_FILE => self.new_explorer_item(false)?,
             explorer::NEW_FOLDER => self.new_explorer_item(true)?,
+            explorer::CONTEXT_FIRST..=explorer::CONTEXT_LAST => {
+                self.explorer_context_command(id)?
+            }
             terminal::TOGGLE
             | terminal::NEW
             | terminal::NEW_CMD
-            | terminal::DOCK_BOTTOM
-            | terminal::DOCK_LEFT
-            | terminal::DOCK_RIGHT
-            | terminal::DOCK_SIDEBAR
-            | terminal::SPLIT_TAB
-            | terminal::CLOSE_SPLIT
+            | terminal::IN_PANE
             | terminal::CLOSE_TAB => self.terminal_command(id)?,
-            NEW => self.new_document()?,
+            WELCOME_TERMINAL => self.terminal_command(terminal::IN_PANE)?,
+            NEW | WELCOME_NEW => self.new_document()?,
             audio_view::NEW_AUDIO => self.new_audio()?,
-            WELCOME_NEW => self.new_document()?,
             NEW_WINDOW => {
                 self.new_window_sender()?
                     .send(dock::Transfer::Empty)
@@ -3869,7 +4326,7 @@ impl App {
             CLOSE => self.close_tab(),
             REOPEN => {
                 if let Some(path) = self.recently_closed.pop() {
-                    self.open_path(&path)?;
+                    self.open_path_with_svg_preview(&path, true, self.active_new_tab())?;
                 }
             }
             FIND => self.show_mode(Mode::Find),
@@ -3892,6 +4349,9 @@ impl App {
                 }
             }
             CLOSE_FOLDER => {
+                if self.root.is_none() || !self.close_workspace_tabs() {
+                    return Ok(());
+                }
                 self.root = None;
                 self.files.clear();
                 self.files_stale = false;
@@ -3902,6 +4362,7 @@ impl App {
                 self.explorer_top = 0;
                 self.clear_mode();
                 self.request_git_refresh();
+                self.queue_session_save();
             }
             PROBLEMS => self.show_problems(),
             FONT => self.open_font_preferences()?,
@@ -4043,44 +4504,15 @@ impl App {
                 (SPLIT, i18n::text("ui.split.editor")),
                 (SPLIT_BELOW, i18n::text("ui.split.editor.below")),
                 (CLOSE_EDITOR_PANE, i18n::text("ui.close.editor.pane")),
-                (terminal::TOGGLE, crate::i18n::text("ui.toggle.terminal")),
+                (terminal::TOGGLE, i18n::text("terminal.open_below")),
             ],
             terminal::MENU => &[
-                (terminal::NEW, crate::i18n::text("ui.new.powershell.tab")),
-                (
-                    terminal::NEW_CMD,
-                    crate::i18n::text("ui.new.command.prompt.tab"),
-                ),
-                (terminal::SPLIT_TAB, i18n::text("terminal.split")),
-                (terminal::CLOSE_SPLIT, i18n::text("terminal.close_split")),
+                (terminal::NEW, i18n::text("terminal.powershell_below")),
+                (terminal::NEW_CMD, i18n::text("terminal.cmd_below")),
+                (terminal::IN_PANE, i18n::text("terminal.open_here")),
                 (
                     terminal::CLOSE_TAB,
                     crate::i18n::text("ui.close.current.terminal.tab"),
-                ),
-                (
-                    terminal::TOGGLE,
-                    if self.terminal.visible {
-                        crate::i18n::text("ui.hide.terminal")
-                    } else {
-                        crate::i18n::text("ui.show.terminal")
-                    },
-                ),
-                (0, ""),
-                (
-                    terminal::DOCK_BOTTOM,
-                    crate::i18n::text("ui.dock.at.bottom"),
-                ),
-                (
-                    terminal::DOCK_LEFT,
-                    crate::i18n::text("ui.dock.on.the.left"),
-                ),
-                (
-                    terminal::DOCK_RIGHT,
-                    crate::i18n::text("ui.dock.on.the.right"),
-                ),
-                (
-                    terminal::DOCK_SIDEBAR,
-                    crate::i18n::text("terminal.dock_sidebar"),
                 ),
             ],
             _ => &[],
@@ -4115,15 +4547,16 @@ impl App {
         }
     }
 
-    fn keyboard(&mut self, target: Handle, key: i32) -> bool {
-        if key == 0x7a && unsafe { GetKeyState(0x11) >= 0 && GetKeyState(0x12) >= 0 } {
+    fn keyboard(&mut self, target: Handle, key: i32, modifiers: KeyModifiers) -> bool {
+        if self.keyboard_video(target, key, modifiers) {
+            return true;
+        }
+        let KeyModifiers { ctrl, shift, alt } = modifiers;
+        if key == 0x7a && !ctrl && !alt {
             self.command(FULLSCREEN);
             return true;
         }
-        if matches!(key, 0x43 | 0x56)
-            && self.workspace_list(target)
-            && unsafe { GetKeyState(0x11) < 0 && GetKeyState(0x12) >= 0 }
-        {
+        if matches!(key, 0x43 | 0x56) && self.workspace_list(target) && ctrl && !alt {
             if let Err(error) = self.file_clipboard(
                 if key == 0x43 {
                     file_actions::COPY
@@ -4136,7 +4569,7 @@ impl App {
             }
             return true;
         }
-        if self.keyboard_data_view(target, key) || self.browser_key(target, key) {
+        if self.keyboard_data_view(target, key, modifiers) || self.browser_key(target, key, ctrl) {
             return true;
         }
         if target == self.git.message && key == 13 {
@@ -4166,12 +4599,23 @@ impl App {
             self.cancel_explorer_edit(true);
             return true;
         }
+        if target == self.list && self.explorer_context_available() {
+            if key == 0x5d || key == 0x79 && shift && !ctrl && !alt {
+                self.open_explorer_context(None);
+                return true;
+            }
+            if key == 13 && ctrl && !shift && !alt {
+                self.command(explorer::CONTEXT_OPEN_SIDE);
+                return true;
+            }
+        }
         if target == self.list && key == 0x71 {
             self.rename_explorer_item();
             return true;
         }
         if target == self.list && key == 0x2e && self.is_tree() {
-            if !unsafe { GetKeyState(0x11) < 0 || GetKeyState(0x12) < 0 }
+            if !ctrl
+                && !alt
                 && let Err(error) = self.delete_explorer_items()
             {
                 self.show_error(error);
@@ -4179,13 +4623,15 @@ impl App {
             return true;
         }
         if key == 9
-            && unsafe { GetKeyState(0x10) >= 0 && GetKeyState(0x11) >= 0 && GetKeyState(0x12) >= 0 }
-            && self.expand_html(target)
+            && !shift
+            && !ctrl
+            && !alt
+            && (self.skip_auto_pair(target) || self.expand_html(target))
         {
             return true;
         }
         if self.suggestion_editor() == Some(target) {
-            let plain = unsafe { GetKeyState(0x11) >= 0 && GetKeyState(0x12) >= 0 };
+            let plain = !ctrl && !alt;
             if key == 0x1b {
                 self.dismiss_completion();
                 return true;
@@ -4194,7 +4640,9 @@ impl App {
                 if self.completion_pending == Some(target) {
                     self.complete(false);
                 }
-                if self.menu_key(key) {
+                if key == 13 && self.emmet_suggestion() {
+                    self.dismiss_completion();
+                } else if self.menu_key(key) {
                     return true;
                 }
             } else if !plain || matches!(key, 0x20 | 0x21..=0x25 | 0x27 | 0x2d | 0x70..=0x7b) {
@@ -4203,11 +4651,8 @@ impl App {
         } else if self.menu_owner().is_some() && self.menu_key(key) {
             return true;
         }
-        if self.terminal_key(target, key) {
-            return true;
-        }
-        if target == self.terminal.body() {
-            return false;
+        if let Some(handled) = self.terminal_key(target, key, modifiers) {
+            return handled;
         }
         if target == self.list && self.tree_key(key) {
             return true;
@@ -4231,10 +4676,6 @@ impl App {
             }
             return true;
         }
-        let down = |vk| unsafe { GetKeyState(vk) < 0 };
-        let ctrl = down(0x11);
-        let shift = down(0x10);
-        let alt = down(0x12);
         if self.keyboard_image(target, key, ctrl, shift, alt) {
             return true;
         }
@@ -4317,7 +4758,19 @@ impl App {
         }
         match key {
             0x70 if !ctrl && !alt => {
-                self.command(TOOLS);
+                if !shift
+                    && self.editor() == Some(target)
+                    && let Some(index) = self.active.filter(|&index| {
+                        let doc = &self.documents[index];
+                        guide::supported(doc.language) && !doc.is_preview()
+                    })
+                {
+                    if let Err(error) = self.show_language_guide(index) {
+                        self.show_error(error);
+                    }
+                } else {
+                    self.command(TOOLS);
+                }
                 return true;
             }
             0x72 if !ctrl && !alt => {
@@ -4422,15 +4875,8 @@ impl App {
                 _ => {}
             }
         }
-        if key == 9 && !ctrl && !alt && !shift {
-            let spaces = "        ";
-            let indent = if self.settings.spaces == 0 {
-                "\t"
-            } else {
-                &spaces[..self.settings.spaces]
-            };
-            self.insert(editor, indent);
-            return true;
+        if !ctrl && !alt && (key == 9 || key == 13 && !shift) {
+            return self.indent_key(editor, key == 13, shift);
         }
         false
     }
@@ -4475,9 +4921,6 @@ impl App {
                 ]);
             }
         }
-        if self.terminal.visible {
-            controls.extend(self.terminal.pane_bodies());
-        }
         for group in self.editor_groups() {
             controls.push(self.chrome.tab_handle(group));
             controls.extend(self.editor_panes[group].buttons());
@@ -4487,6 +4930,8 @@ impl App {
                 } else if let Some(view) = &doc.image {
                     controls.push(view.surface);
                 } else if let Some(view) = &doc.audio {
+                    controls.extend(view.keyboard_controls());
+                } else if let Some(view) = &doc.video {
                     controls.extend(view.keyboard_controls());
                 } else if doc.data_mode() != data_view::ViewMode::Raw {
                     if let Some(view) = doc.data_view.as_ref() {
@@ -4622,6 +5067,116 @@ fn caret_position(editor: Handle, wrapped: bool) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_and_redo_clear_changes_only_at_the_saved_text() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerSavePointTest";
+        setup(class, window_proc)?;
+        chrome::register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        let path =
+            std::env::temp_dir().join(format!("maker-save-point-{}.txt", std::process::id()));
+        fs::write(&path, "\u{feff}한😀\r\nA")?;
+        app.open_path(&path)?;
+        let index = app.active.unwrap();
+        let editor = app.editor().unwrap();
+        let end = editor_size(editor) as i32;
+        select(editor, end - 1, end);
+        app.insert(editor, "B");
+        assert!(app.documents[index].dirty);
+        assert!(app.save_document(index, false)?);
+        assert!(!app.documents[index].dirty);
+        select(editor, end - 1, end);
+        app.insert(editor, "C");
+        assert!(app.documents[index].dirty);
+
+        for (message, last, dirty) in [
+            (EM_UNDO, 'B', false),
+            (EM_UNDO, 'A', true),
+            (EM_REDO, 'B', false),
+            (EM_REDO, 'C', true),
+        ] {
+            assert_ne!(send(editor, message, 0, 0), 0);
+            app.changed(editor);
+            assert!(editor_text(editor).ends_with(last));
+            assert_eq!(app.documents[index].dirty, dirty);
+            assert_eq!(app.documents[index].modified(), dirty);
+            if !dirty {
+                assert!(app.confirm_document(index));
+            }
+        }
+        assert_eq!(fs::read_to_string(&path)?, "\u{feff}한😀\r\nB");
+        unsafe { DestroyWindow(window) };
+        fs::remove_file(path)
+    }
+
+    #[test]
+    fn opening_files_uses_the_new_tabs_position_in_its_pane() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerOpenInNewTabTest";
+        setup(class, window_proc)?;
+        chrome::register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        let prefix = format!("maker-open-in-tab-{}", std::process::id());
+        let first = std::env::temp_dir().join(format!("{prefix}-first.txt"));
+        let second = std::env::temp_dir().join(format!("{prefix}-second.txt"));
+        fs::write(&first, "first")?;
+        fs::write(&second, "second")?;
+
+        app.new_document()?;
+        let left = app.active_group();
+        app.split_active(Some(dock::Destination::Right));
+        let right = app.active_group();
+        assert_ne!(left, right);
+        let left_tab = app.group_document(left).unwrap();
+        let left_editor = app.documents[left_tab].editor;
+        app.new_browser()?;
+        let slot = app.active.unwrap();
+        let placeholder = app.documents[slot].editor;
+        app.add_document(None, "After".into(), "", Encoding::default())?;
+        let after = app.documents[slot + 1].editor;
+        let before_open = app.documents.len();
+        app.activate(slot, false);
+        assert!(
+            app.preview_path(&first.with_extension("missing"), true)
+                .is_err()
+        );
+        assert_eq!(app.documents[slot].editor, placeholder);
+
+        app.open_paths(vec![first.clone(), second.clone()]);
+        assert_eq!(app.documents.len(), before_open + 1);
+        assert_eq!(app.documents[slot].path.as_ref(), Some(&first));
+        assert_eq!(app.documents[slot].group, right);
+        assert_eq!(app.documents[slot + 1].editor, after);
+        assert_eq!(app.documents[left_tab].editor, left_editor);
+        let first_editor = app.documents[slot].editor;
+        assert_eq!(
+            app.documents[app.active.unwrap()].path.as_ref(),
+            Some(&second)
+        );
+
+        app.new_browser()?;
+        app.open_paths(vec![first.clone()]);
+        assert_eq!(app.documents.len(), before_open + 1);
+        assert_eq!(app.documents[app.active.unwrap()].editor, first_editor);
+
+        app.new_browser()?;
+        let slot = app.active.unwrap();
+        app.perform(NEW)?;
+        assert_eq!(app.documents.len(), before_open + 2);
+        assert_eq!(app.active, Some(slot));
+        assert!(app.documents[slot].browser.is_none());
+        assert_eq!(app.documents[slot].group, right);
+
+        unsafe { DestroyWindow(window) };
+        fs::remove_file(first)?;
+        fs::remove_file(second)
+    }
 
     #[test]
     fn clean_file_previews_replace_each_other_and_keep_pinned_tabs() -> io::Result<()> {
@@ -4848,15 +5403,13 @@ mod tests {
         markdown_preview_keeps_unsaved_source(&mut app)?;
         image_tabs_keep_source_and_files(&mut app)?;
         app.verify_audio_editing()?;
-        app.verify_playback_slider()?;
+        app.verify_preferences_controls()?;
         app.verify_audio_drag()?;
         app.verify_media_picker()?;
         tab_and_drop_motion_preserve_layout(&mut app)?;
         app.verify_editor_tab_drag()?;
         app.verify_terminal_file_links()?;
-        app.verify_terminal_tab_drag()?;
         python_run_prints_output(&mut app)?;
-        terminal_split_keeps_all_tabs(&mut app)?;
         editor_split_keeps_all_tabs(&mut app);
 
         unsafe {
@@ -4872,13 +5425,24 @@ mod tests {
         restored.restore_split_test_session(svg.clone())?;
         assert_eq!(restored.editor_groups(), [0, 2, 1, 3]);
         assert_eq!(restored.active_group(), 2);
-        assert_eq!(restored.documents.len(), 4);
+        assert_eq!(restored.documents.len(), 8);
         assert_eq!(
             restored.documents[restored.active.unwrap()].data_mode(),
             data_view::ViewMode::Image
         );
-        assert_eq!(restored.terminal.saved().panes, [0, 3, 1, 2]);
-        assert_eq!(restored.terminal.pane_bodies().count(), 4);
+        assert_eq!(
+            restored
+                .documents
+                .iter()
+                .filter(|doc| doc.is_terminal())
+                .count(),
+            4
+        );
+        assert!(
+            restored.documents[4..]
+                .iter()
+                .all(|doc| doc.group == 2 && !is_shown(doc.editor))
+        );
         fs::remove_file(svg)?;
         unsafe {
             DestroyWindow(restored_window);
@@ -4918,9 +5482,9 @@ mod tests {
         assert!(is_shown(app.open_anything));
         assert!(header_size(app, compact) < wide);
         app.layout();
-        let [folder, open, new] = app.welcome_actions;
+        let [folder, open, new, terminal] = app.welcome_actions;
         let row = |window| relative_rect(window, app.window).top;
-        assert!(row(folder) < row(open) && row(open) < row(new));
+        assert!(row(folder) < row(open) && row(open) < row(new) && row(new) < row(terminal));
         app.perform(WELCOME_NEW)?;
         assert!(app.editor().is_some());
         assert!(is_shown(app.open_workspace));
@@ -5027,6 +5591,11 @@ mod tests {
         assert!(app.keyboard_image(surface, 0x5a, true, false, false));
         assert!(!app.documents[raster].modified());
 
+        assert!(app.image_down(surface, start, false)?);
+        app.image_move(surface, end);
+        app.image_up(surface)?;
+        app.verify_selection_resize(surface)?;
+
         let attachment = image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 40, 80, 160]));
         app.begin_image_insert(raster, attachment.clone())?;
         assert!(!app.image_down(surface, from, false)?);
@@ -5039,6 +5608,21 @@ mod tests {
         app.begin_image_insert(raster, attachment.clone())?;
         assert!(!app.image_down(surface, from, false)?);
         assert!(!app.documents[raster].modified());
+        assert!(!app.image_down(surface, to, false)?);
+        assert!(app.documents[raster].modified());
+        assert!(app.keyboard_image(surface, 0x5a, true, false, false));
+        assert!(!app.documents[raster].modified());
+
+        let image_text = || ui::ImageText {
+            value: "Maker & 한글".to_owned(),
+            family: "Arial".to_owned(),
+            size: 20,
+            weight: 700,
+        };
+        app.begin_image_text(raster, image_text())?;
+        assert!(app.keyboard_image(surface, 0x1b, false, false, false));
+        assert!(!app.documents[raster].modified());
+        app.begin_image_text(raster, image_text())?;
         assert!(!app.image_down(surface, to, false)?);
         assert!(app.documents[raster].modified());
         assert!(app.keyboard_image(surface, 0x5a, true, false, false));
@@ -5061,6 +5645,7 @@ mod tests {
         assert!(app.editor().is_none());
         let initial_svg = wait_for_image(app, index, "64 × 40");
         assert!(app.keyboard_image(initial_svg, 0x45, false, false, false));
+        app.verify_image_shape_menu(initial_svg)?;
         let area = bounds(initial_svg);
         let start = Point {
             x: area.width() / 2,
@@ -5078,8 +5663,45 @@ mod tests {
         let svg_editor = app.documents[index].editor;
         assert!(editor_text(svg_editor).contains("<path d="));
         assert!(app.documents[index].modified());
+        let drawn = editor_text(svg_editor);
+        assert!(app.keyboard_image(initial_svg, 0x4d, false, false, false));
+        assert!(app.image_down(initial_svg, start, false)?);
+        app.image_up(initial_svg)?;
+        assert!(app.keyboard_image(initial_svg, 0x22, false, false, false));
+        let behind = editor_text(svg_editor);
+        assert!(behind.find("<path").unwrap() < behind.find("<rect").unwrap());
+        assert!(app.keyboard_image(initial_svg, 0x21, false, false, false));
+        assert_eq!(editor_text(svg_editor), drawn);
+        assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
+        assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
         assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
         assert_eq!(editor_text(svg_editor), source);
+        assert!(app.keyboard_image(initial_svg, 0x4d, false, false, false));
+        assert!(app.image_down(initial_svg, start, false)?);
+        app.image_up(initial_svg)?;
+        assert_eq!(editor_text(svg_editor), source);
+        assert!(app.keyboard_image(initial_svg, 0x27, false, false, false));
+        assert!(editor_text(svg_editor).contains("translate(1.000000 0.000000)"));
+        assert!(app.keyboard_image(initial_svg, 0x2e, false, false, false));
+        assert!(!editor_text(svg_editor).contains("<rect"));
+        assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
+        assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
+        assert_eq!(editor_text(svg_editor), source);
+        assert!(app.image_down(initial_svg, start, false)?);
+        app.image_move(
+            initial_svg,
+            Point {
+                x: start.x + 22,
+                y: start.y - 25,
+            },
+        );
+        app.image_up(initial_svg)?;
+        assert!(editor_text(svg_editor).contains("transform="));
+        assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
+        assert_eq!(editor_text(svg_editor), source);
+        assert!(app.image_down(initial_svg, start, false)?);
+        app.image_up(initial_svg)?;
+        app.verify_selection_resize(initial_svg)?;
 
         app.begin_image_insert(index, attachment)?;
         assert!(!app.image_down(initial_svg, start, false)?);
@@ -5093,6 +5715,41 @@ mod tests {
             false,
         )?);
         assert!(editor_text(svg_editor).contains("<image "));
+        assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
+        assert_eq!(editor_text(svg_editor), source);
+
+        assert!(app.keyboard_image(initial_svg, 0x56, false, false, false));
+        let points = [
+            start,
+            Point {
+                x: start.x + 15,
+                y: start.y - 10,
+            },
+            Point {
+                x: start.x + 30,
+                y: start.y + 5,
+            },
+        ];
+        for point in points {
+            assert!(!app.image_down(initial_svg, point, false)?);
+            app.image_up(initial_svg)?;
+        }
+        assert_eq!(editor_text(svg_editor), source);
+        assert!(app.keyboard_image(initial_svg, 0x08, false, false, false));
+        assert!(!app.image_down(initial_svg, points[2], false)?);
+        assert!(app.keyboard_image(initial_svg, 0x0d, false, false, false));
+        let drawn = editor_text(svg_editor);
+        assert_eq!(drawn.matches(" C").count(), 2);
+        assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
+        assert_eq!(editor_text(svg_editor), source);
+        assert!(!app.image_down(initial_svg, start, false)?);
+        assert!(app.keyboard_image(initial_svg, 0x1b, false, false, false));
+        assert_eq!(editor_text(svg_editor), source);
+        app.begin_image_text(index, image_text())?;
+        assert_eq!(editor_text(svg_editor), source);
+        assert!(!app.image_down(initial_svg, start, false)?);
+        assert!(editor_text(svg_editor).contains("font-weight=\"700\""));
+        assert!(editor_text(svg_editor).contains("Maker &amp; 한글"));
         assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
         assert_eq!(editor_text(svg_editor), source);
         assert!(app.save_document(index, false)?);
@@ -5124,7 +5781,7 @@ mod tests {
         app.open_path(&svg)?;
         assert_eq!(app.editor(), Some(editor));
         app.change_data_mode(preview_id)?;
-        app.open_path_with_svg_preview(&svg, false)?;
+        app.open_path_with_svg_preview(&svg, false, None)?;
         assert_eq!(app.editor(), Some(editor));
 
         app.activate(raster, false);
@@ -5194,12 +5851,14 @@ mod tests {
     }
 
     fn web_preview_keeps_tabs_and_terminal(app: &mut App) -> io::Result<()> {
-        app.terminal.visible = true;
         app.simulate_http_response("<!doctype html><html><body><p>Preview</p></body></html>")?;
         let index = app.active.unwrap();
         assert!(app.documents[index].response);
-        let terminal_header = unsafe { GetDlgItem(app.window, terminal::HEADER as i32) };
-        let terminal_body = unsafe { GetDlgItem(app.window, terminal::BODY as i32) };
+        app.terminal_command(terminal::NEW)?;
+        let terminal_index = app.active.unwrap();
+        let terminal_header = app.chrome.tab_handle(app.active_group());
+        let terminal_body = app.documents[terminal_index].editor;
+        app.activate(index, false);
         let tabs = app.chrome.tab_handle(app.documents[index].group);
         let chrome = [tabs, terminal_header, terminal_body];
         let original = chrome.map(|window| relative_rect(window, app.window));
@@ -5233,12 +5892,9 @@ mod tests {
         assert!(editor_text(pretty).contains("<p>Preview</p>"));
         assert_chrome(app);
 
-        for (kind, header) in [
-            (dock::TabKind::File, original[0]),
-            (dock::TabKind::Terminal, original[1]),
-        ] {
+        for header in [original[0], original[1]] {
             app.receive_tab_preview(
-                kind as usize,
+                dock::TabKind::File as usize,
                 Point {
                     x: header.left,
                     y: header.top,
@@ -5258,6 +5914,7 @@ mod tests {
         app.receive_tab_preview(0, Point::default());
         assert!(!is_shown(app.dock.guide));
         assert_chrome(app);
+        app.close_document(terminal_index);
         Ok(())
     }
 
@@ -5297,41 +5954,8 @@ mod tests {
         Ok(())
     }
 
-    fn terminal_split_keeps_all_tabs(app: &mut App) -> io::Result<()> {
-        motion::set_enabled(app.window, true);
-        for expected in 2..=5 {
-            app.terminal_command(terminal::SPLIT_TAB)?;
-            assert_eq!(app.terminal.pane_bodies().count(), expected);
-        }
-        let header = unsafe { GetDlgItem(app.window, terminal::HEADER as i32) };
-        assert!(motion::active(motion::Key::item(
-            header,
-            4,
-            motion::Effect::TabOpen
-        )));
-        let bodies: Vec<_> = app.terminal.pane_bodies().collect();
-        assert_eq!(app.terminal.saved().tabs.len(), 5);
-        assert_eq!(app.terminal.body(), bodies[4]);
-        assert!(bodies.iter().copied().all(is_shown));
-        let rectangles: Vec<_> = bodies
-            .iter()
-            .map(|&body| relative_rect(body, app.window))
-            .collect();
-        assert_disjoint(&rectangles);
-        app.terminal_command(terminal::CLOSE_SPLIT)?;
-        assert_eq!(app.terminal.pane_bodies().count(), 4);
-        assert_eq!(app.terminal.saved().tabs.len(), 5);
-        assert!(!is_shown(bodies[4]));
-        app.terminal_command(terminal::CLOSE_TAB)?;
-        assert_eq!(app.terminal.saved().tabs.len(), 4);
-        assert!(motion::closing_tab(header).is_some());
-        motion::refresh(app.window);
-        Ok(())
-    }
-
     fn editor_split_keeps_all_tabs(app: &mut App) {
         app.sidebar = false;
-        app.terminal.visible = false;
         app.layout();
         for _ in 0..3 {
             app.split_active(None);
@@ -5398,7 +6022,11 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        assert_eq!(app.terminal.saved().tabs.len(), 1);
+        assert_eq!(
+            app.documents.iter().filter(|doc| doc.is_terminal()).count(),
+            1
+        );
+        app.close_tab();
         fs::remove_file(path)
     }
 }

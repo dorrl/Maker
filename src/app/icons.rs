@@ -12,12 +12,17 @@ pub(super) enum Icon {
     Brush,
     Dots,
     Line,
+    Curve,
     Rectangle,
     Ellipse,
     Fill,
     Eraser,
     Pick,
     Insert,
+    Text,
+    Resize,
+    BringForward,
+    SendBackward,
     Minus,
     Plus,
     Outline,
@@ -25,7 +30,10 @@ pub(super) enum Icon {
     Undo,
     Redo,
     Chevron,
+    PreviousPage,
+    NextPage,
     Play,
+    Pause,
     Stop,
     Record,
     Cut,
@@ -35,6 +43,9 @@ pub(super) enum Icon {
     Speed,
     AudioInsert,
     Volume,
+    Muted,
+    Fullscreen,
+    ExitFullscreen,
     Component,
 }
 
@@ -138,6 +149,37 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             }
         }
         Icon::Line => lines(&[(5., 19.), (19., 5.)]),
+        Icon::Text => {
+            lines(&[(4., 8.), (4., 4.), (20., 4.), (20., 8.)]);
+            lines(&[(12., 4.), (12., 20.)]);
+            lines(&[(8., 20.), (16., 20.)]);
+        }
+        Icon::Curve => {
+            path.move_to(4., 18.);
+            path.cubic_to(10., 18., 9., 6., 15., 6.);
+            path.cubic_to(18., 6., 18., 10., 21., 10.);
+            path.push_circle(4., 18., 1.2);
+            path.push_circle(15., 6., 1.2);
+            path.push_circle(21., 10., 1.2);
+        }
+        Icon::Resize => {
+            lines(&[(4., 4.), (4., 20.), (20., 20.), (20., 4.), (4., 4.)]);
+            lines(&[(8., 16.), (16., 8.)]);
+            lines(&[(12., 8.), (16., 8.), (16., 12.)]);
+            lines(&[(8., 12.), (8., 16.), (12., 16.)]);
+        }
+        Icon::BringForward | Icon::SendBackward => {
+            lines(&[(3., 5.), (14., 5.), (14., 16.), (3., 16.), (3., 5.)]);
+            lines(&[(7., 16.), (7., 20.), (18., 20.), (18., 13.)]);
+            lines(&[(14., 9.), (18., 9.)]);
+            if icon == Icon::BringForward {
+                lines(&[(19., 12.), (19., 3.)]);
+                lines(&[(16., 6.), (19., 3.), (22., 6.)]);
+            } else {
+                lines(&[(19., 3.), (19., 12.)]);
+                lines(&[(16., 9.), (19., 12.), (22., 9.)]);
+            }
+        }
         Icon::Rectangle | Icon::Outline | Icon::Solid => {
             filled = matches!(icon, Icon::Solid);
             if let Some(rect) = tiny_skia::Rect::from_xywh(4., 6., 16., 12.) {
@@ -207,6 +249,8 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             path.cubic_to(x(21.), 10., x(22.), 19., x(15.), 19.);
         }
         Icon::Chevron => lines(&[(4., 9.), (12., 17.), (20., 9.)]),
+        Icon::PreviousPage => lines(&[(15., 4.), (7., 12.), (15., 20.)]),
+        Icon::NextPage => lines(&[(9., 4.), (17., 12.), (9., 20.)]),
         Icon::Play => {
             filled = true;
             lines(&[(7., 4.), (20., 12.), (7., 20.)]);
@@ -215,6 +259,12 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
         Icon::Stop => {
             filled = true;
             path.push_rect(tiny_skia::Rect::from_xywh(5., 5., 14., 14.)?);
+        }
+        Icon::Pause => {
+            filled = true;
+            for x in [6., 14.] {
+                path.push_rect(tiny_skia::Rect::from_xywh(x, 5., 4., 14.)?);
+            }
         }
         Icon::Record => {
             filled = true;
@@ -261,7 +311,7 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             lines(&[(18., 8.), (18., 16.)]);
             lines(&[(14., 12.), (22., 12.)]);
         }
-        Icon::Volume => {
+        Icon::Volume | Icon::Muted => {
             lines(&[
                 (3., 9.),
                 (7., 9.),
@@ -271,10 +321,31 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
                 (3., 15.),
                 (3., 9.),
             ]);
-            path.move_to(15., 8.);
-            path.quad_to(19., 12., 15., 16.);
-            path.move_to(18., 5.);
-            path.quad_to(25., 12., 18., 19.);
+            if icon == Icon::Muted {
+                lines(&[(16., 9.), (22., 15.)]);
+                lines(&[(22., 9.), (16., 15.)]);
+            } else {
+                path.move_to(15., 8.);
+                path.quad_to(19., 12., 15., 16.);
+                path.move_to(18., 5.);
+                path.quad_to(25., 12., 18., 19.);
+            }
+        }
+        Icon::Fullscreen | Icon::ExitFullscreen => {
+            let (outer, inner) = if icon == Icon::Fullscreen {
+                (4., 9.)
+            } else {
+                (9., 4.)
+            };
+            for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
+                let x = |v| if flip_x { 24. - v } else { v };
+                let y = |v| if flip_y { 24. - v } else { v };
+                lines(&[
+                    (x(inner), y(outer)),
+                    (x(outer), y(outer)),
+                    (x(outer), y(inner)),
+                ]);
+            }
         }
         Icon::Component => {
             lines(&[(7., 6.), (2., 12.), (7., 18.)]);

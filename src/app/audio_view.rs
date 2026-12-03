@@ -41,6 +41,8 @@ pub(super) const GAIN: usize = 725;
 pub(super) const GAIN_LABEL: usize = 726;
 pub(super) const FIRST_SLIDER: usize = 727;
 pub(super) const LAST_SLIDER: usize = 729;
+pub(super) const VOLUME_SLIDER: usize = 730;
+pub(super) const VOLUME_BUTTON: usize = 731;
 pub(super) const TIMER: usize = 14;
 pub(super) const OUTPUT_TIMER: usize = 15;
 pub(super) const READY: u32 = 0x8053;
@@ -199,11 +201,20 @@ struct CachedAudio {
     redo: Vec<usize>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct TabState {
+    pub cursor: Cursor,
+    pub volume: media_volume::Volume,
+}
+
 pub(super) struct View {
     pub surface: Handle,
     pub wave: Wave,
     pub cursor: Cursor,
     buttons: [Handle; BUTTONS.len()],
+    volume_button: Handle,
+    volume_slider: Handle,
+    volume: media_volume::Volume,
     settings: [EffectControls; PARAMETERS.len()],
     tips: Tooltips,
     peaks: Vec<[(f32, f32); 2]>,
@@ -240,7 +251,7 @@ pub(super) fn blank_file(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 impl View {
-    fn new(parent: Handle, wave: Wave, dirty: bool, cursor: Cursor) -> io::Result<Self> {
+    fn new(parent: Handle, wave: Wave, dirty: bool, state: TabState) -> io::Result<Self> {
         const CLASS: &str = "MakerAudioWaveform";
         static REGISTERED: LazyLock<io::Result<()>> =
             LazyLock::new(|| register_class(CLASS, surface_proc));
@@ -255,9 +266,12 @@ impl View {
                 i18n::text("audio.waveform"),
                 WS_TABSTOP,
             )?,
-            cursor: cursor.clamp(wave.frames()),
+            cursor: state.cursor.clamp(wave.frames()),
             wave,
             buttons: [0; BUTTONS.len()],
+            volume_button: 0,
+            volume_slider: 0,
+            volume: state.volume,
             settings: [EffectControls::default(); PARAMETERS.len()],
             tips: Tooltips::new(parent),
             peaks: Vec::new(),
@@ -284,6 +298,22 @@ impl View {
             )?;
             chrome::watch_control(*slot, true);
         }
+        view.volume_button = child(
+            parent,
+            VOLUME_BUTTON,
+            "BUTTON",
+            i18n::text("media.mute"),
+            BS_OWNERDRAW | WS_TABSTOP | BS_NOTIFY,
+        )?;
+        chrome::watch_control(view.volume_button, true);
+        view.volume_slider = media_volume::RANGE.create(
+            parent,
+            VOLUME_SLIDER,
+            i18n::text("media.playback_volume"),
+            f64::from(view.volume.output()),
+            ui::SliderBackground::Editor,
+        )?;
+        view.refresh_volume_controls();
         for (index, (controls, spec)) in view.settings.iter_mut().zip(PARAMETERS).enumerate() {
             controls.label = child(
                 parent,
@@ -297,7 +327,7 @@ impl View {
                 FIRST_SLIDER + index,
                 i18n::text(spec.key),
                 spec.initial.parse().expect("numeric effect default"),
-                false,
+                ui::SliderBackground::Editor,
             )?;
             controls.edit = ui::input(
                 parent,
@@ -308,6 +338,7 @@ impl View {
             send(controls.edit, 0x00c5, 12, 0); // EM_SETLIMITTEXT for a standard edit control.
         }
         view.rebuild_peaks();
+        let _ = view.wave.samples.page();
         Ok(view)
     }
 
@@ -319,14 +350,35 @@ impl View {
         self.effect.is_some() || self.recording.is_some()
     }
 
+    pub(super) fn page_samples(&mut self) -> io::Result<()> {
+        if self.cache.is_none() && !self.busy() && self.playback.is_none() {
+            self.wave.samples.page()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn suspend(&mut self) -> io::Result<()> {
-        let bytes = self.wave.samples.byte_capacity()
+        let bytes = self.wave.samples.len() * self.wave.samples.precision().bytes()
             + (self.undo.samples + self.redo.samples) * size_of::<f64>();
         if self.cache.is_some()
             || self.busy()
             || self.playback.is_some()
             || bytes < tab_cache::MIN_BYTES
         {
+            return Ok(());
+        }
+        if !self.undo.available()
+            && !self.redo.available()
+            && let Some(file) = self.wave.samples.backing_file()?
+        {
+            self.cache = Some(CachedAudio {
+                file,
+                samples: self.wave.samples.len(),
+                precision: self.wave.samples.precision(),
+                undo: Vec::new(),
+                redo: Vec::new(),
+            });
+            self.wave.samples = Samples::Single(Vec::new());
             return Ok(());
         }
         let mut file = tab_cache::file()?;
@@ -366,8 +418,10 @@ impl View {
             return Ok(());
         };
         let mut file = &cache.file;
-        file.seek(SeekFrom::Start(0))?;
-        let samples = Samples::read_cache(file, cache.samples, cache.precision)?;
+        let samples = Samples::map(cache.file.try_clone()?, cache.samples, cache.precision)?;
+        file.seek(SeekFrom::Start(
+            (cache.samples * cache.precision.bytes()) as u64,
+        ))?;
         let load = |lengths: &[usize]| -> io::Result<Vec<Vec<f64>>> {
             lengths
                 .iter()
@@ -389,11 +443,9 @@ impl View {
 
     pub(super) fn session_draft(&self) -> io::Result<String> {
         if let Some(cache) = &self.cache {
-            let mut file = &cache.file;
-            file.seek(SeekFrom::Start(0))?;
             Wave {
                 format: self.wave.format,
-                samples: Samples::read_cache(file, cache.samples, cache.precision)?,
+                samples: Samples::map(cache.file.try_clone()?, cache.samples, cache.precision)?,
             }
             .draft()
         } else {
@@ -402,9 +454,11 @@ impl View {
     }
 
     pub fn keyboard_controls(&self) -> impl Iterator<Item = Handle> + '_ {
-        self.buttons[..APPLY_INDEX]
+        self.buttons[..2]
             .iter()
             .copied()
+            .chain([self.volume_button, self.volume_slider])
+            .chain(self.buttons[2..APPLY_INDEX].iter().copied())
             .chain(
                 self.settings
                     .iter()
@@ -415,6 +469,22 @@ impl View {
 
     fn contains(&self, window: Handle) -> bool {
         self.keyboard_controls().any(|child| child == window)
+    }
+
+    pub(super) fn tab_state(&self) -> TabState {
+        TabState {
+            cursor: self.cursor,
+            volume: self.volume,
+        }
+    }
+
+    pub(super) fn refresh_volume_controls(&self) {
+        media_volume::refresh_controls(
+            self.volume,
+            self.volume_button,
+            self.volume_slider,
+            &self.tips,
+        );
     }
 
     fn layout(&mut self, area: Option<Rect>, palette: Paint) {
@@ -447,7 +517,9 @@ impl View {
             slot
         };
         let place_control = |window, rect: Rect| {
-            set_font(window, palette.font);
+            if send(window, 0x0031, 0, 0) != palette.font {
+                set_font(window, palette.font);
+            }
             place(window, rect.left, rect.top, rect.width(), rect.height());
             show(
                 window,
@@ -456,6 +528,24 @@ impl View {
         };
         for (index, &button) in self.buttons[..APPLY_INDEX].iter().enumerate() {
             let id = FIRST_BUTTON + index;
+            if id == CUT {
+                let volume = slot(&mut x, &mut y, px(148), px(148), true);
+                let split = volume.left + px(64).min(volume.width());
+                place_control(
+                    self.volume_button,
+                    Rect {
+                        right: split,
+                        ..volume
+                    },
+                );
+                place_control(
+                    self.volume_slider,
+                    Rect {
+                        left: split,
+                        ..volume
+                    },
+                );
+            }
             let group_width = match id {
                 PLAY | UNDO => height * 2 + px(4),
                 CUT => height * 3 + px(8),
@@ -523,6 +613,7 @@ impl View {
         );
         show(self.surface, true);
         self.tips.colors(palette.menu_rgb, palette.foreground);
+        self.refresh_volume_controls();
         self.refresh();
     }
 
@@ -735,6 +826,10 @@ fn timestamp(frame: usize, rate: u32) -> String {
 
 pub(super) fn paint_control(item: &DrawItem, palette: Paint) {
     let id = item.id as usize;
+    if id == VOLUME_BUTTON {
+        media_volume::paint_button(item, palette, palette.background);
+        return;
+    }
     let px = |unit: i32| (unit * palette.dpi / 96).max(1);
     fill(item.dc, item.rect, palette.background);
     if matches!(id, PITCH_LABEL | SPEED_LABEL | GAIN_LABEL) {
@@ -951,7 +1046,14 @@ impl App {
 
     pub(super) fn new_audio(&mut self) -> io::Result<()> {
         let label = format!("{}.wav", self.blank_name());
-        self.add_audio_document(None, label, Wave::blank(), true, Cursor::default())
+        self.add_audio_document(
+            None,
+            label,
+            Wave::blank(),
+            true,
+            TabState::default(),
+            self.active_new_tab(),
+        )
     }
 
     pub(super) fn add_audio_document(
@@ -960,16 +1062,55 @@ impl App {
         label: String,
         wave: Wave,
         dirty: bool,
-        cursor: Cursor,
+        state: TabState,
+        replace: Option<usize>,
     ) -> io::Result<()> {
-        let audio = View::new(self.window, wave, dirty, cursor)?;
-        self.add_document_with_media(path, label, "", Encoding::default(), None, Some(audio))
+        let audio = View::new(self.window, wave, dirty, state)?;
+        self.add_document_with_media(
+            path,
+            label,
+            "",
+            Encoding::default(),
+            Some(DocumentMedia::Audio(audio)),
+            replace,
+        )
     }
 
     fn audio_index(&self, window: Handle) -> Option<usize> {
         self.documents
             .iter()
             .position(|doc| doc.audio.as_ref().is_some_and(|view| view.contains(window)))
+    }
+
+    pub(super) fn audio_volume_from_slider(&mut self, slider: Handle) {
+        if let Some(index) = self.audio_index(slider) {
+            let level = media_volume::RANGE.position(slider) as u32;
+            self.change_audio_volume(index, |volume| {
+                if volume.output() != level {
+                    volume.set(level);
+                }
+            });
+        }
+    }
+
+    pub(super) fn toggle_audio_mute(&mut self, button: Handle) {
+        if let Some(index) = self.audio_index(button) {
+            self.change_audio_volume(index, media_volume::Volume::toggle_mute);
+        }
+    }
+
+    fn change_audio_volume(
+        &mut self,
+        index: usize,
+        change: impl FnOnce(&mut media_volume::Volume),
+    ) {
+        let view = self.documents[index].audio.as_mut().unwrap();
+        let previous = view.volume;
+        change(&mut view.volume);
+        view.refresh_volume_controls();
+        if previous != view.volume {
+            self.queue_session_save();
+        }
     }
 
     pub(super) fn focus_audio(&mut self, window: Handle) {
@@ -1118,7 +1259,7 @@ impl App {
                     view.playback = Some(device::Playback::start(
                         &view.wave,
                         range,
-                        Settings::playback_volume(),
+                        view.volume.output(),
                     )?);
                 }
             }
@@ -1157,6 +1298,24 @@ impl App {
             return true;
         }
         let view = self.documents[index].audio.as_mut().unwrap();
+        if !ctrl && (window == view.surface || window == view.volume_button) {
+            match key {
+                0x26 | 0x28 => {
+                    let step = if key == 0x26 { 5 } else { -5 };
+                    self.change_audio_volume(index, |volume| volume.adjust(step));
+                    return true;
+                }
+                0x4d => {
+                    self.change_audio_volume(index, media_volume::Volume::toggle_mute);
+                    return true;
+                }
+                13 if window == view.volume_button => {
+                    self.change_audio_volume(index, media_volume::Volume::toggle_mute);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if view
             .settings
             .iter()
@@ -1258,6 +1417,7 @@ impl App {
         self.update_audio_status();
         self.queue_audio_output();
         self.queue_session_save();
+        self.schedule_tab_cache();
     }
 
     pub(super) fn complete_audio(&mut self, window: Handle) {
@@ -1321,13 +1481,12 @@ impl App {
     pub(super) fn audio_tick(&mut self) {
         let mut running = false;
         let mut playback_finished = false;
-        let volume = Settings::playback_volume();
         for index in 0..self.documents.len() {
             let Some(view) = &mut self.documents[index].audio else {
                 continue;
             };
             if let Some(playback) = &mut view.playback {
-                let result = playback.pump(&view.wave, volume);
+                let result = playback.pump(&view.wave, view.volume.output());
                 running |= matches!(result, Ok(false));
                 if matches!(result, Ok(false)) {
                     repaint(view.surface);
@@ -1358,6 +1517,9 @@ impl App {
         }
         if playback_finished && device::has_idle_output() {
             self.queue_audio_output();
+        }
+        if playback_finished {
+            self.schedule_tab_cache();
         }
     }
 
@@ -1425,7 +1587,7 @@ impl App {
         if FileFormat::writable(&path).is_none() {
             return Err(io::Error::other(i18n::text("audio.save.format")));
         }
-        let view = View::new(self.window, Wave::blank(), true, Cursor::default())?;
+        let view = View::new(self.window, Wave::blank(), true, TabState::default())?;
         let doc = &mut self.documents[index];
         doc.path = Some(path);
         doc.audio = Some(view);
@@ -1490,6 +1652,20 @@ impl App {
             anchor: 5,
             frame: 2,
         };
+        let volume_slider = view.volume_slider;
+        let default_volume = Settings::playback_volume();
+        assert_eq!(
+            media_volume::RANGE.position(volume_slider),
+            f64::from(default_volume)
+        );
+        let local_volume = if default_volume == 37 { 73 } else { 37 };
+        media_volume::RANGE.set_position(volume_slider, f64::from(local_volume));
+        self.audio_volume_from_slider(volume_slider);
+        let view = self.documents[index].audio.as_ref().unwrap();
+        assert_eq!(view.volume.output(), local_volume);
+        assert_eq!(view.wave.samples.values(), original.samples.values());
+        assert!(!view.dirty());
+        assert_eq!(Settings::playback_volume(), default_volume);
         self.layout();
         self.audio_changed(index);
         let controls = self.documents[index].audio.as_ref().unwrap().settings;
@@ -1575,6 +1751,8 @@ impl App {
 
         self.perform(NEW_AUDIO)?;
         let pasted = self.active.unwrap();
+        assert_eq!(current(self, pasted).volume.output(), default_volume);
+        assert_eq!(current(self, index).volume.output(), local_volume);
         let target = self.documents[pasted].audio.as_ref().unwrap().surface;
         assert!(self.keyboard_audio(target, 0x56, true, false, false));
         assert_eq!(
@@ -1622,14 +1800,13 @@ fn cached_audio_preserves_samples_and_undo_history() -> io::Result<()> {
     let mut wave = Wave::blank();
     let original = vec![0.25, -0.5, 0.125, 0.0].repeat(10_000);
     wave.samples = Samples::Single(original.iter().map(|&value| value as f32).collect());
-    let mut view = View::new(window, wave, false, Cursor::default())?;
+    let mut view = View::new(window, wave, false, TabState::default())?;
+    assert_eq!(view.wave.samples.byte_capacity(), 0);
+    assert_eq!(view.wave.samples.values(), original);
     view.suspend()?;
     assert!(view.wave.samples.is_empty() && view.cache.is_some());
     view.wake()?;
-    assert_eq!(
-        view.wave.samples.byte_capacity(),
-        original.len() * size_of::<f32>()
-    );
+    assert_eq!(view.wave.samples.byte_capacity(), 0);
     assert_eq!(view.wave.samples.values(), original);
     view.replace(1..4, vec![0.75, -0.125, 0.5]);
     let edited = view.wave.samples.values();

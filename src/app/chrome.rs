@@ -80,7 +80,7 @@ pub(super) fn paint_workbench_action(item: &DrawItem, palette: Paint) {
         WELCOME_ACTIONS
             .iter()
             .find(|(action, _, _)| *action == id)
-            .map(|(_, _, key)| *key)
+            .and_then(|&(_, _, key)| key)
     };
     if let Some(shortcut) = shortcut.filter(|_| rect.width() >= px(if search { 270 } else { 238 }))
     {
@@ -144,7 +144,7 @@ pub(super) fn paint_closed_tab(
 pub(super) const SURFACE: &str = "MakerSurface";
 pub(super) const DIVIDER: usize = 310;
 pub(super) const POPUP: usize = 311;
-pub(super) const SIDEBAR_RESIZE_TIMER: usize = 12;
+pub(super) const LAYOUT_RESIZE_TIMER: usize = 12;
 const FILE_SCROLL: usize = 320;
 const GRAPH_SCROLL: usize = 325;
 const TABS_FIRST: usize = 1000;
@@ -329,11 +329,21 @@ enum Drag {
 
 pub(super) struct Menu {
     owner: usize,
+    anchor: Option<Point>,
     rows: Vec<(usize, String)>,
     active: Option<usize>,
     scroll: i32,
     completion: Option<Suggestions>,
     previous_focus: Handle,
+}
+
+impl Menu {
+    fn emmet(&self) -> bool {
+        self.completion
+            .as_ref()
+            .and_then(|suggestions| suggestions.candidates.first())
+            .is_some_and(|candidate| candidate.kind == text::completion::Kind::Emmet)
+    }
 }
 
 pub(super) struct Suggestions {
@@ -349,6 +359,13 @@ struct PaneChrome {
     tab_offset: i32,
     tab_hover: Option<Point>,
     bars: [ScrollBar; 2],
+}
+
+struct TabStrip {
+    viewport: i32,
+    max_scroll: i32,
+    arrow_width: i32,
+    new_tab: Rect,
 }
 
 impl PaneChrome {
@@ -547,6 +564,21 @@ pub(super) fn watch_control(window: Handle, toolbar: bool) {
     subclass(window, control_proc, usize::from(toolbar));
 }
 
+pub(super) fn watch_child_button(window: Handle, owner: Handle) {
+    extern "system" fn proc(
+        window: Handle,
+        message: u32,
+        wp: usize,
+        lp: isize,
+        _: usize,
+        owner: usize,
+    ) -> isize {
+        button_input(owner as Handle, window, message, wp);
+        unsafe { DefSubclassProc(window, message, wp, lp) }
+    }
+    subclass(window, proc, owner as usize);
+}
+
 fn wheel_steps(delta: i32, lines: u32, remainder: i32) -> (i32, i32) {
     const WHEEL_DELTA: i64 = 120;
     let scale = if lines == u32::MAX { 1 } else { lines };
@@ -710,6 +742,26 @@ extern "system" fn control_proc(
     let browser_list = id == browser::RESULTS;
     let data_list = id == data_view::TREE;
     let row_list = list || browser_list || data_list || id == git::GRAPH_LIST;
+    if list
+        && matches!(message, WM_RBUTTONDOWN | WM_RBUTTONUP | WM_CONTEXTMENU)
+        && with_app(|app| {
+            if !app.explorer_context_available() {
+                return false;
+            }
+            match message {
+                WM_RBUTTONUP => app.open_explorer_context(Some(Point::packed(lp))),
+                WM_CONTEXTMENU if lp == -1 => app.open_explorer_context(None),
+                WM_CONTEXTMENU => {
+                    app.open_explorer_context(Some(map_point(0, window, Point::packed(lp))));
+                }
+                _ => {}
+            }
+            true
+        })
+        .unwrap_or(false)
+    {
+        return 0;
+    }
     if message == WM_MOUSEWHEEL && wp & 0x0c == 0 {
         if row_list {
             scroll_list_wheel(window, parent, wp);
@@ -855,7 +907,7 @@ extern "system" fn control_proc(
     {
         post_explorer_click(parent, window, item, Point::packed(lp));
     }
-    if (rich_edit || list || id == git::GRAPH_LIST)
+    if (rich_edit || list || data_list || id == git::GRAPH_LIST)
         && matches!(
             message,
             WM_MOUSEWHEEL
@@ -1099,7 +1151,7 @@ impl App {
                         .data_view
                         .as_ref()?
                         .pretty_editor()
-                        .map(|editor| (editor, true))
+                        .map(|editor| (editor, !self.settings.wrap))
                 }
                 .filter(|(editor, _)| is_shown(*editor))
             });
@@ -1123,6 +1175,9 @@ impl App {
         }
         if target == self.list && self.explorer_editing() {
             self.layout_explorer_edit();
+        }
+        if unsafe { GetDlgCtrlID(target) } as usize == data_view::TREE {
+            self.layout_tree_edits(Some(target));
         }
         if let Some((index, doc)) = self
             .documents
@@ -1370,6 +1425,7 @@ impl App {
         let x = map_point(window, self.window, point).x;
         match message {
             WM_LBUTTONDOWN => {
+                self.layout_resizing = true;
                 self.chrome.drag = Some(Drag::Sidebar {
                     x,
                     width: self.sidebar_size(width),
@@ -1383,7 +1439,7 @@ impl App {
                 self.chrome.divider_hover = true;
                 if matches!(self.chrome.drag, Some(Drag::Sidebar { .. }))
                     && self.chrome.pending_sidebar_x.replace(x).is_none()
-                    && unsafe { SetTimer(self.window, SIDEBAR_RESIZE_TIMER, 16, 0) } == 0
+                    && unsafe { SetTimer(self.window, LAYOUT_RESIZE_TIMER, 16, 0) } == 0
                 {
                     self.flush_sidebar_resize();
                 }
@@ -1396,6 +1452,7 @@ impl App {
                     }
                     self.flush_sidebar_resize();
                     self.chrome.drag = None;
+                    self.finish_layout_resize();
                     if message == WM_LBUTTONUP {
                         unsafe {
                             ReleaseCapture();
@@ -1427,7 +1484,7 @@ impl App {
         let Some(x) = self.chrome.pending_sidebar_x.take() else {
             return;
         };
-        unsafe { KillTimer(self.window, SIDEBAR_RESIZE_TIMER) };
+        unsafe { KillTimer(self.window, LAYOUT_RESIZE_TIMER) };
         let Some(Drag::Sidebar {
             x: start,
             width: original,
@@ -1438,7 +1495,6 @@ impl App {
         };
         let width = bounds(self.window).width();
         let was_right = self.settings.sidebar_right;
-        let previous_width = self.sidebar_size(width);
         let crossed = if right {
             x < width / if was_right { 4 } else { 3 }
         } else if was_right {
@@ -1458,25 +1514,8 @@ impl App {
         }
         self.settings.sidebar_width = desired;
         self.layout_geometry();
-        let after = self.sidebar_size(width);
-        let rect = bounds(self.window);
         if was_right != self.settings.sidebar_right {
             repaint(self.window);
-        } else {
-            let (old_edge, edge) = if was_right {
-                (width - previous_width, width - after)
-            } else {
-                (previous_width, after)
-            };
-            repaint_rect(
-                self.window,
-                Rect {
-                    left: old_edge.min(edge),
-                    right: old_edge.max(edge),
-                    top: self.px(34),
-                    bottom: rect.bottom - self.px(26),
-                },
-            );
         }
     }
 
@@ -1498,32 +1537,38 @@ impl App {
         self.px((letters + 74).clamp(118, 240))
     }
 
-    fn tab_limits(&self, group: usize, width: i32) -> (i32, i32) {
-        let arrow_width = self.tab_arrow_width(width);
-        let width = (width - self.px(32)).max(0);
-        let mut widths = self
+    fn tab_strip(&self, group: usize, area: Rect) -> TabStrip {
+        let button_width = self.px(32).min(area.width());
+        let room = area.width() - button_width;
+        let widths = self
             .documents
             .iter()
             .filter(|doc| doc.group == group)
             .map(|doc| self.tab_width(doc));
-        let (Some(first), Some(second)) = (widths.next(), widths.next()) else {
-            return (width, 0);
+        let total = widths.clone().sum::<i32>();
+        let overflow = total > room && widths.clone().nth(1).is_some();
+        let arrow_width = if overflow {
+            (room / 4).min(self.px(29))
+        } else {
+            0
         };
-        let total = first + second + widths.clone().sum::<i32>();
-        if total <= width {
-            return (width, 0);
+        let viewport = room - 2 * arrow_width;
+        let max_scroll = if overflow {
+            (widths.map(|width| width.min(viewport)).sum::<i32>() - viewport).max(0)
+        } else {
+            0
+        };
+        TabStrip {
+            viewport,
+            max_scroll,
+            arrow_width,
+            new_tab: Rect::from_size(
+                area.left + total.min(viewport),
+                area.top,
+                button_width,
+                area.height(),
+            ),
         }
-        let viewport = width - arrow_width * 2;
-        let total = [first, second]
-            .into_iter()
-            .chain(widths)
-            .map(|width| width.min(viewport))
-            .sum::<i32>();
-        (viewport, (total - viewport).max(0))
-    }
-
-    fn tab_arrow_width(&self, strip_width: i32) -> i32 {
-        ((strip_width - self.px(32)).max(0) / 4).min(self.px(29))
     }
 
     fn tab_close_visible(&self, start: i32, end: i32, viewport: i32) -> bool {
@@ -1536,7 +1581,11 @@ impl App {
         };
         let group = doc.group;
         let tabs = self.chrome.tab_handle(group);
-        let (viewport, max) = self.tab_limits(group, bounds(tabs).width());
+        let TabStrip {
+            viewport,
+            max_scroll,
+            ..
+        } = self.tab_strip(group, bounds(tabs));
         let begin = self.documents[..index]
             .iter()
             .filter(|doc| doc.group == group)
@@ -1549,13 +1598,15 @@ impl App {
         } else if end > *offset + viewport {
             *offset = end - viewport;
         }
-        *offset = (*offset).clamp(0, max);
+        *offset = (*offset).clamp(0, max_scroll);
         repaint(tabs);
     }
 
     pub(super) fn clamp_tab_scroll(&mut self) {
         for group in self.editor_groups() {
-            let (_, max) = self.tab_limits(group, bounds(self.chrome.tab_handle(group)).width());
+            let max = self
+                .tab_strip(group, bounds(self.chrome.tab_handle(group)))
+                .max_scroll;
             let offset = &mut self.chrome.panes[group].tab_offset;
             *offset = (*offset).clamp(0, max);
         }
@@ -1601,7 +1652,7 @@ impl App {
         if !is_shown(strip) {
             return None;
         }
-        let (viewport, _) = self.tab_limits(group, bounds(strip).width());
+        let viewport = self.tab_strip(group, bounds(strip)).viewport;
         self.tab_target(group, map_point(self.window, strip, point), viewport)
             .map(|(index, _)| index)
     }
@@ -1610,7 +1661,7 @@ impl App {
         let doc = self.documents.get(index)?;
         let group = doc.group;
         let view = bounds(self.chrome.tab_handle(group));
-        let (viewport, _) = self.tab_limits(group, view.width());
+        let viewport = self.tab_strip(group, view).viewport;
         let offset = self.documents[..index]
             .iter()
             .filter(|doc| doc.group == group)
@@ -1627,7 +1678,7 @@ impl App {
 
     fn tab_insertion(&self, group: usize, point: Point) -> Option<dock::TabInsertion> {
         let rect = bounds(self.chrome.tab_handle(group));
-        let (viewport, _) = self.tab_limits(group, rect.width());
+        let viewport = self.tab_strip(group, rect).viewport;
         if !rect.has(point) || point.x >= viewport {
             return None;
         }
@@ -1679,7 +1730,9 @@ impl App {
             right: rect.right - self.px(8),
             ..rect
         };
-        let name = if let Some(view) = &doc.browser {
+        let name = if let Some(tab) = &doc.terminal {
+            tab.directory().display().to_string()
+        } else if let Some(view) = &doc.browser {
             view.base().display().to_string()
         } else if let Some(path) = &doc.path {
             let shown = self
@@ -1743,7 +1796,12 @@ impl App {
     fn paint_tabs(&self, group: usize, dc: Handle, rect: Rect, palette: Paint) {
         let tabs = self.chrome.tab_handle(group);
         fill(dc, rect, palette.chrome);
-        let (viewport, maximum) = self.tab_limits(group, rect.width());
+        let TabStrip {
+            viewport,
+            max_scroll,
+            arrow_width,
+            new_tab,
+        } = self.tab_strip(group, rect);
         let mut start = -self.chrome.panes[group].tab_offset;
         let current_group = self.active_group() == group;
         let selected_index = self.group_document(group);
@@ -1822,7 +1880,11 @@ impl App {
                             x: start + self.px(11),
                             y: (rect.height() + slide) / 2,
                         },
-                        file_icon(document.path.as_deref()),
+                        if document.is_terminal() {
+                            11
+                        } else {
+                            file_icon(document.path.as_deref())
+                        },
                         palette,
                         self.dpi,
                         cell,
@@ -1915,11 +1977,10 @@ impl App {
             palette,
             self.px(4),
         );
-        if maximum > 0 {
-            let arrow_width = self.tab_arrow_width(rect.width());
+        if max_scroll > 0 {
             for (index, arrow) in ["‹", "›"].into_iter().enumerate() {
                 let cell = Rect::from_size(
-                    viewport + index as i32 * arrow_width,
+                    new_tab.right + index as i32 * arrow_width,
                     0,
                     arrow_width,
                     rect.height(),
@@ -1940,17 +2001,20 @@ impl App {
                 );
             }
         }
-        let new = Rect {
-            left: (rect.right - self.px(32)).max(rect.left),
-            ..rect
-        };
         if self.chrome.panes[group]
             .tab_hover
-            .is_some_and(|point| new.has(point))
+            .is_some_and(|point| new_tab.has(point))
         {
-            fill(dc, new, palette.control);
+            fill(dc, new_tab, palette.control);
         }
-        draw_label(dc, new, "+", palette.large_font, palette.foreground, true);
+        draw_label(
+            dc,
+            new_tab,
+            "+",
+            palette.large_font,
+            palette.foreground,
+            true,
+        );
         fill(
             dc,
             Rect {
@@ -1964,8 +2028,13 @@ impl App {
     fn tabs_mouse(&mut self, group: usize, message: u32, wp: usize, point: Point) {
         let tabs = self.chrome.tab_handle(group);
         let area = bounds(tabs);
-        let (viewport, max) = self.tab_limits(group, area.width());
-        let arrow_width = self.tab_arrow_width(area.width());
+        let TabStrip {
+            viewport,
+            max_scroll,
+            arrow_width,
+            new_tab,
+        } = self.tab_strip(group, area);
+        let on_arrow = |point: Point| max_scroll > 0 && area.has(point) && point.x >= new_tab.right;
         if let Some((index, origin, previous)) = self.chrome.tab_drag {
             let moved = (point.x - origin.x).abs().max((point.y - origin.y).abs()) >= self.px(7);
             match message {
@@ -2035,10 +2104,13 @@ impl App {
         match message {
             WM_MOUSEMOVE | WM_MOUSELEAVE => {
                 let target = |point: Point| {
-                    if point.x >= area.right - self.px(32) {
+                    if new_tab.has(point) {
                         (None, Some(2))
-                    } else if max > 0 && point.x >= viewport {
-                        (None, Some(i32::from(point.x >= viewport + arrow_width)))
+                    } else if on_arrow(point) {
+                        (
+                            None,
+                            Some(i32::from(point.x >= new_tab.right + arrow_width)),
+                        )
                     } else {
                         (self.tab_target(group, point, viewport), None)
                     }
@@ -2051,13 +2123,13 @@ impl App {
                     return;
                 }
                 let old_tab = old.and_then(|hit| hit.0);
-                let new_tab = current.and_then(|hit| hit.0);
+                let next_tab = current.and_then(|hit| hit.0);
                 for (offset, filter) in [(0, false), (1, true)] {
                     let tab = |hit: Option<(usize, bool)>| {
                         hit.filter(|&(_, close)| !filter || close).map(|hit| hit.0)
                     };
                     let from = tab(old_tab);
-                    let to = tab(new_tab);
+                    let to = tab(next_tab);
                     if from == to {
                         continue;
                     }
@@ -2075,13 +2147,16 @@ impl App {
                     }
                 }
                 if old.and_then(|hit| hit.1) != current.and_then(|hit| hit.1) {
-                    repaint_rect(
-                        tabs,
-                        Rect {
-                            left: viewport,
-                            ..bounds(tabs)
-                        },
-                    );
+                    repaint_rect(tabs, new_tab);
+                    if max_scroll > 0 {
+                        repaint_rect(
+                            tabs,
+                            Rect {
+                                left: new_tab.right,
+                                ..area
+                            },
+                        );
+                    }
                 }
                 return;
             }
@@ -2089,7 +2164,7 @@ impl App {
                 motion::clear(tabs);
                 let delta = (wp >> 16) as i16 as i32;
                 let offset = &mut self.chrome.panes[group].tab_offset;
-                *offset = (*offset - delta).clamp(0, max);
+                *offset = (*offset - delta).clamp(0, max_scroll);
             }
             WM_LBUTTONDBLCLK => {
                 if let Some((index, false)) = self.tab_target(group, point, viewport) {
@@ -2097,21 +2172,21 @@ impl App {
                 }
             }
             WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
-                if message == WM_LBUTTONDOWN && point.x >= area.right - self.px(32) {
+                if message == WM_LBUTTONDOWN && new_tab.has(point) {
                     if let Some(index) = self.group_document(group) {
                         self.activate(index, false);
                     }
                     self.command(browser::NEW_TAB);
-                } else if point.x >= viewport && max > 0 {
+                } else if on_arrow(point) {
                     motion::clear(tabs);
                     let step = self.px(132).min(viewport)
-                        * if point.x < viewport + arrow_width {
+                        * if point.x < new_tab.right + arrow_width {
                             -1
                         } else {
                             1
                         };
                     let offset = &mut self.chrome.panes[group].tab_offset;
-                    *offset = (*offset + step).clamp(0, max);
+                    *offset = (*offset + step).clamp(0, max_scroll);
                 } else if let Some((index, close)) = self.tab_target(group, point, viewport) {
                     if close || message == WM_MBUTTONDOWN {
                         self.close_document(index);
@@ -2178,6 +2253,25 @@ impl App {
             self.close_menu(true);
             return;
         }
+        self.show_action_menu(owner, rows, None, false);
+    }
+
+    pub(super) fn open_context_menu(
+        &mut self,
+        rows: &[(usize, &str)],
+        anchor: Point,
+        keyboard: bool,
+    ) {
+        self.show_action_menu(0, rows, Some(anchor), keyboard);
+    }
+
+    fn show_action_menu(
+        &mut self,
+        owner: usize,
+        rows: &[(usize, &str)],
+        anchor: Option<Point>,
+        keyboard: bool,
+    ) {
         let previous_focus = self
             .chrome
             .menu
@@ -2190,17 +2284,22 @@ impl App {
         motion::clear(self.chrome.popup);
         self.chrome.menu = Some(Menu {
             owner,
+            anchor,
             rows: rows
                 .iter()
                 .map(|&(id, text)| (id, text.to_owned()))
                 .collect(),
-            active: None,
+            active: keyboard
+                .then(|| rows.iter().position(|row| row.0 != 0))
+                .flatten(),
             scroll: 0,
             completion: None,
             previous_focus,
         });
         self.position_menu();
-        self.animate_menu_button(owner, true);
+        if owner != 0 {
+            self.animate_menu_button(owner, true);
+        }
         self.animate_menu_reveal(true);
         unsafe {
             SetFocus(self.chrome.popup);
@@ -2237,6 +2336,7 @@ impl App {
             .collect();
         self.chrome.menu = Some(Menu {
             owner: 0,
+            anchor: None,
             rows,
             active: selected.or(Some(0)),
             scroll: 0,
@@ -2275,10 +2375,22 @@ impl App {
         Some(self.chrome.menu.as_ref()?.completion.as_ref()?.editor)
     }
 
+    pub(super) fn emmet_suggestion(&self) -> bool {
+        self.chrome.menu.as_ref().is_some_and(Menu::emmet)
+    }
+
     fn menu_geometry(&self, menu: &Menu) -> (i32, i32) {
         let available = bounds(self.window);
         let width = self
-            .px(if menu.completion.is_some() { 264 } else { 302 })
+            .px(if menu.emmet() {
+                330
+            } else if menu.completion.is_some() {
+                264
+            } else if menu.anchor.is_some() {
+                270
+            } else {
+                302
+            })
             .min(available.width());
         let height = self.menu_height(menu);
         (width, height)
@@ -2299,6 +2411,33 @@ impl App {
         };
         let available = bounds(self.window);
         let (width, height) = self.menu_geometry(menu);
+        let rect = if let Some(point) = menu.anchor {
+            let height = height.min(available.height());
+            let left = if point.x + width > available.right && point.x >= width {
+                point.x - width
+            } else {
+                point.x
+            };
+            let top = if point.y + height > available.bottom && point.y >= height {
+                point.y - height
+            } else {
+                point.y
+            };
+            Rect::from_size(
+                left.clamp(0, available.right - width),
+                top.clamp(0, available.bottom - height),
+                width,
+                height,
+            )
+        } else {
+            self.control_menu_rect(menu, available, width, height)
+        };
+        if self.chrome.popup_bounds.replace(Some(rect)) != Some(rect) {
+            show_overlay(self.chrome.popup, rect);
+        }
+    }
+
+    fn control_menu_rect(&self, menu: &Menu, available: Rect, width: i32, height: i32) -> Rect {
         let anchor = if let Some(suggestions) = &menu.completion {
             let editor = suggestions.editor;
             let mut caret = Point::default();
@@ -2306,7 +2445,11 @@ impl App {
                 editor,
                 0x00d6,
                 &mut caret as *mut _ as usize,
-                suggestions.caret as isize,
+                if menu.emmet() {
+                    suggestions.range.start
+                } else {
+                    suggestions.caret
+                } as isize,
             );
             let caret = map_point(editor, self.window, caret);
             Rect::from_size(caret.x, caret.y, 1, self.px(self.settings.points + 9))
@@ -2330,21 +2473,18 @@ impl App {
         } else {
             anchor.bottom
         };
-        let rect = Rect::from_size(
+        Rect::from_size(
             anchor.left.clamp(0, available.width() - width),
             top.max(0),
             width,
             height,
-        );
-        if self.chrome.popup_bounds.replace(Some(rect)) != Some(rect) {
-            show_overlay(self.chrome.popup, rect);
-        }
+        )
     }
 
     pub(super) fn close_menu(&mut self, restore: bool) {
         if let Some(menu) = self.chrome.menu.take() {
             self.chrome.popup_bounds.set(None);
-            if menu.completion.is_none() {
+            if menu.owner != 0 {
                 self.animate_menu_button(menu.owner, false);
             }
             if restore && menu.previous_focus != 0 && menu.previous_focus != self.chrome.popup {
@@ -2424,6 +2564,13 @@ impl App {
 
     pub(super) fn menu_owner(&self) -> Option<usize> {
         self.chrome.menu.as_ref().map(|menu| menu.owner)
+    }
+
+    pub(super) fn context_menu_open(&self) -> bool {
+        self.chrome
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.anchor.is_some())
     }
 
     pub(super) fn menu_key(&mut self, key: i32) -> bool {
@@ -2652,14 +2799,36 @@ impl App {
                         motion::mix(background, palette.selected_rgb, selected * shown),
                     );
                 }
-                let label = Rect {
+                let mut label = Rect {
                     left: self.px(14),
                     right: rect.right - self.px(14),
                     ..row
                 };
                 if let Some((name, shortcut)) = text.split_once('\t') {
-                    let separator =
-                        rect.right - self.px(if menu.completion.is_some() { 60 } else { 108 });
+                    let emmet = menu.emmet();
+                    let right_aligned = emmet || menu.anchor.is_some();
+                    if emmet {
+                        let size = self.px(14);
+                        icons::paint(
+                            dc,
+                            Rect::from_size(
+                                label.left,
+                                row.top + (row.height() - size) / 2,
+                                size,
+                                size,
+                            ),
+                            icons::Icon::Component,
+                            text_tone(palette.accent),
+                        );
+                        label.left += size + self.px(6);
+                    }
+                    let separator = if right_aligned {
+                        label.right
+                            - text_width(dc, shortcut, palette.font).min(label.width() / 2)
+                            - self.px(10)
+                    } else {
+                        rect.right - self.px(if menu.completion.is_some() { 60 } else { 108 })
+                    };
                     draw_label(
                         dc,
                         Rect {
@@ -2668,13 +2837,17 @@ impl App {
                         },
                         name,
                         palette.font,
-                        text_tone(palette.foreground),
+                        text_tone(if emmet {
+                            palette.accent
+                        } else {
+                            palette.foreground
+                        }),
                         false,
                     );
                     draw_label(
                         dc,
                         Rect {
-                            left: separator,
+                            left: separator + if right_aligned { self.px(10) } else { 0 },
                             ..label
                         },
                         shortcut,
@@ -3112,6 +3285,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_tab_button_follows_the_last_tab_and_works_when_tabs_overflow() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerNewTabButtonTest";
+        setup(class, window_proc)?;
+        register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        let group = app.active_group();
+        let area = bounds(app.chrome.tab_handle(group));
+        assert_eq!(app.tab_strip(group, area).new_tab.left, 0);
+        app.new_document()?;
+        let button = app.tab_strip(group, area).new_tab;
+        assert_eq!(button.left, app.tab_cell(0).unwrap().right);
+        assert!(button.right < area.right);
+        app.tabs_mouse(
+            group,
+            WM_LBUTTONDOWN,
+            1,
+            Point {
+                x: area.right - 1,
+                y: 5,
+            },
+        );
+        assert_eq!(app.documents.len(), 1);
+        app.tabs_mouse(
+            group,
+            WM_LBUTTONDOWN,
+            1,
+            Point {
+                x: button.left + 3,
+                y: 5,
+            },
+        );
+        assert!(app.documents[1].browser.is_some());
+        for _ in 0..12 {
+            app.new_document()?;
+        }
+        let overflow = app.tab_strip(group, area);
+        assert!(overflow.max_scroll > 0);
+        assert_eq!(overflow.new_tab.left, overflow.viewport);
+        assert_eq!(
+            overflow.new_tab.right + 2 * overflow.arrow_width,
+            area.right
+        );
+        app.tabs_mouse(
+            group,
+            WM_LBUTTONDOWN,
+            1,
+            Point {
+                x: overflow.new_tab.left + 3,
+                y: 5,
+            },
+        );
+        assert!(app.documents.last().unwrap().browser.is_some());
+        unsafe { DestroyWindow(window) };
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_terminal_button_has_no_shortcut_badge() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerWelcomeTerminalButtonTest";
+        setup(class, window_proc)?;
+        register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        app.settings.theme = Theme::Dark;
+        app.apply_preferences();
+        let palette = PAINT.get().unwrap();
+        let mut item = DrawItem {
+            kind: 4,
+            id: WELCOME_TERMINAL as u32,
+            item: 0,
+            action: 1,
+            state: 0,
+            window: app.welcome_actions[3],
+            dc: 0,
+            rect: Rect::from_size(0, 0, app.px(320), app.px(33)),
+            data: 0,
+        };
+        let button_color = button_tint(&item, palette, palette.control_rgb, false);
+        assert_ne!(button_color, palette.editor_rgb);
+        assert_eq!(
+            rendered_pixel(
+                Point {
+                    x: app.px(304),
+                    y: app.px(16)
+                },
+                |dc| {
+                    item.dc = dc;
+                    paint_workbench_action(&item, palette);
+                }
+            )?,
+            button_color
+        );
+        unsafe { DestroyWindow(window) };
+        Ok(())
+    }
+
+    #[test]
     fn opening_explorer_row_keeps_other_rows_and_viewport_in_place() -> io::Result<()> {
         thread_local! {
             static DRAWN_ROWS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
@@ -3201,6 +3476,118 @@ mod tests {
         APP.with_borrow_mut(|slot| slot.take());
         unsafe { DestroyWindow(window) };
         fs::remove_file(path)
+    }
+
+    #[test]
+    fn explorer_context_menu_targets_rows_and_runs_its_actions() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerExplorerContextTest";
+        setup(class, window_proc)?;
+        register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        let root = std::env::temp_dir().join(format!("maker-explorer-menu-{}", std::process::id()));
+        let folder = root.join("nested");
+        let path = root.join("file.txt");
+        fs::create_dir_all(&folder)?;
+        fs::write(&path, "context menu fixture")?;
+        app.root = Some(root.clone());
+        app.sidebar = true;
+        app.show_files("");
+        app.new_document()?;
+        let left_group = app.active_group();
+        let list = app.list;
+        APP.with_borrow_mut(|slot| *slot = Some(app));
+        show(window, true);
+
+        let right_click = |point: Point| {
+            let packed = (point.x as u16 as isize) | ((point.y as u16 as isize) << 16);
+            send(list, WM_RBUTTONDOWN, 2, packed);
+            send(list, WM_RBUTTONUP, 0, packed);
+        };
+        let row_point = |row| {
+            let rect = list_item_rect(list, row).unwrap();
+            Point {
+                x: 24,
+                y: rect.top + rect.height() / 2,
+            }
+        };
+        let has_action = |menu: &Menu, key| menu.rows.iter().any(|row| row.1 == i18n::text(key));
+        list_select(list, 0);
+        right_click(row_point(1));
+        assert_eq!(list_selection(list), vec![1]);
+        with_app(|app| {
+            assert_eq!(app.explorer_selection.as_ref(), Some(&path));
+            let menu = app.chrome.menu.as_ref().unwrap();
+            assert!(has_action(menu, "explorer.context.open_side"));
+            assert!(has_action(menu, "explorer.context.copy_relative_path"));
+            assert!(!has_action(menu, "ui.new.folder"));
+            let popup = app.chrome.popup_bounds.get().unwrap();
+            let anchor = map_point(list, window, row_point(1));
+            assert_eq!(popup.left, anchor.x);
+            assert_eq!(popup.top, anchor.y);
+            assert_eq!(app.documents.len(), 1);
+            assert!(app.menu_key(0x24)); // Home
+            assert!(app.menu_key(0x28)); // Down
+            assert!(app.menu_key(13));
+            assert!(app.chrome.menu.is_none());
+            let index = app.find_open_path(&path).unwrap();
+            assert_ne!(app.documents[index].group, left_group);
+            assert_eq!(app.documents[0].group, left_group);
+        })
+        .unwrap();
+
+        list_mark(list, 0);
+        right_click(row_point(0));
+        assert_eq!(list_selection(list), vec![0, 1]);
+        with_app(|app| {
+            let menu = app.chrome.menu.as_ref().unwrap();
+            assert!(has_action(menu, "explorer.context.copy"));
+            assert!(!has_action(menu, "explorer.context.rename"));
+            assert!(app.menu_key(0x1b));
+        })
+        .unwrap();
+
+        list_select(list, 0);
+        send(list, WM_CONTEXTMENU, list as usize, -1);
+        with_app(|app| {
+            let menu = app.chrome.menu.as_ref().unwrap();
+            assert_eq!(menu.active, Some(0));
+            assert!(has_action(menu, "ui.new.folder"));
+            assert!(has_action(menu, "explorer.context.paste"));
+            assert!(app.menu_key(0x23)); // End
+            assert!(app.menu_key(0x26)); // Up
+            assert!(app.menu_key(13));
+            assert!(app.explorer_editing());
+            assert_eq!(caption(app.explorer.input), "nested");
+            app.cancel_explorer_edit(true);
+        })
+        .unwrap();
+
+        let viewport = bounds(list);
+        right_click(Point {
+            x: viewport.right - 2,
+            y: viewport.bottom - 2,
+        });
+        assert!(list_selection(list).is_empty());
+        with_app(|app| {
+            let menu = app.chrome.menu.as_ref().unwrap();
+            assert!(has_action(menu, "explorer.context.terminal"));
+            assert!(has_action(menu, "ui.new.file"));
+            assert!(!has_action(menu, "explorer.context.delete"));
+            let viewport = bounds(window);
+            let popup = app.chrome.popup_bounds.get().unwrap();
+            assert!(popup.right <= viewport.right && popup.bottom <= viewport.bottom);
+            assert!(app.menu_key(0x1b));
+        })
+        .unwrap();
+
+        APP.with_borrow_mut(|slot| slot.take());
+        unsafe { DestroyWindow(window) };
+        fs::remove_file(path)?;
+        fs::remove_dir(folder)?;
+        fs::remove_dir(root)
     }
 
     #[test]

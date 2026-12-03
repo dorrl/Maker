@@ -1,5 +1,125 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Indentation {
+    pub width: usize,
+    tabs: bool,
+}
+
+impl Indentation {
+    pub(super) fn detect(source: &str, fallback: usize) -> Option<Self> {
+        let mut levels = [0; 9];
+        let mut steps = [0; 9];
+        let (mut spaces, mut tabs) = (0, 0);
+        let mut previous = None;
+        for line in source.lines().take(4000) {
+            let indent = leading_indent(line);
+            if indent.len() == line.len() {
+                continue;
+            }
+            if indent.starts_with('\t') {
+                tabs += 1;
+                previous = None;
+            } else if !indent.contains('\t') {
+                let level = indent.len();
+                spaces += usize::from(level > 0);
+                if (1..levels.len()).contains(&level) {
+                    levels[level] += 1;
+                }
+                if let Some(last) = previous {
+                    let difference = level.abs_diff(last);
+                    if (1..steps.len()).contains(&difference) {
+                        steps[difference] += 1;
+                    }
+                }
+                previous = Some(level);
+            }
+        }
+        if spaces == 0 && tabs == 0 {
+            return None;
+        }
+        let default = Self::fallback(fallback).width;
+        let width = (1..=8)
+            .filter(|&width| steps[width] > 0 || levels[width] > 0)
+            .max_by_key(|&width| (steps[width] * 2 + levels[width], width == default, width))
+            .unwrap_or(default);
+        Some(Self {
+            width,
+            tabs: tabs > spaces,
+        })
+    }
+
+    fn fallback(spaces: usize) -> Self {
+        Self {
+            width: if spaces == 0 { 4 } else { spaces },
+            tabs: spaces == 0,
+        }
+    }
+
+    pub(super) fn unit(self) -> &'static str {
+        if self.tabs {
+            "\t"
+        } else {
+            &"        "[..self.width]
+        }
+    }
+
+    fn column(self, text: &str) -> usize {
+        text.chars().fold(0, |column, ch| {
+            column
+                + if ch == '\t' {
+                    self.width - column % self.width
+                } else {
+                    1
+                }
+        })
+    }
+
+    fn to_column(self, mut current: usize, target: usize) -> String {
+        let mut value = String::new();
+        if self.tabs {
+            while current + (self.width - current % self.width) <= target {
+                current += self.width - current % self.width;
+                value.push('\t');
+            }
+        }
+        value.push_str(&" ".repeat(target.saturating_sub(current)));
+        value
+    }
+
+    fn outdent(self, line: &str) -> usize {
+        if line.starts_with('\t') {
+            1
+        } else {
+            line.bytes()
+                .take_while(|&byte| byte == b' ')
+                .take(self.width)
+                .count()
+        }
+    }
+}
+
+impl Document {
+    pub(super) fn indentation(&self, fallback: usize) -> Indentation {
+        self.indent
+            .unwrap_or_else(|| Indentation::fallback(fallback))
+    }
+}
+
+fn leading_indent(line: &str) -> &str {
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+fn previous_indent(editor: Handle, line_start: i32) -> String {
+    let previous = editor_range(editor, (line_start - 8192).max(0), (line_start - 1).max(0));
+    previous
+        .rsplit('\n')
+        .find(|line| !line.trim().is_empty())
+        .map(leading_indent)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 pub(super) struct Pair {
     range: TextAnchor,
     opening: char,
@@ -30,48 +150,217 @@ fn closing(ch: char) -> Option<char> {
 }
 
 impl App {
-    pub(super) fn expand_html(&mut self, editor: Handle) -> bool {
-        let Some(doc) = self
-            .active
-            .map(|index| &self.documents[index])
-            .filter(|doc| {
-                doc.editor == editor && doc.source_visible() && doc.language == Language::Html
-            })
-        else {
+    pub(super) fn skip_auto_pair(&mut self, editor: Handle) -> bool {
+        let Some(index) = self.active.filter(|&index| {
+            self.documents[index].editor == editor && self.documents[index].source_visible()
+        }) else {
             return false;
         };
-        if doc.is_preview() || editor_read_only(editor) {
-            return false;
-        }
         let caret = selection(editor);
         if caret.start != caret.end {
             return false;
         }
-        let Some((_, start)) = editor_paragraph(editor, caret.start) else {
+        let pairs = &mut self.documents[index].auto_pairs;
+        let Some(pair) = pairs.iter().rposition(|pair| {
+            pair.at(editor, caret.start)
+                .is_some_and(|range| range.end == caret.start + 1)
+        }) else {
             return false;
         };
-        if caret.start - start > 4096 {
+        pairs.remove(pair);
+        self.dismiss_completion();
+        select(editor, caret.start + 1, caret.start + 1);
+        send(editor, EM_SCROLLCARET, 0, 0);
+        self.update_caret_status();
+        true
+    }
+
+    pub(super) fn indent_key(&mut self, editor: Handle, newline: bool, outdent: bool) -> bool {
+        let index = self.active.unwrap();
+        if editor_read_only(editor) {
             return false;
+        }
+        let selected = selection(editor);
+        let Some((_, start)) = editor_paragraph(editor, selected.start) else {
+            return false;
+        };
+        let fallback = self.settings.spaces;
+        if self.documents[index].indent.is_none() {
+            let sample = editor_range(editor, 0, editor_size(editor).min(16_384) as i32);
+            self.documents[index].indent = Indentation::detect(&sample, fallback);
+            if let (Some(indent), Some(palette)) = (self.documents[index].indent, PAINT.get()) {
+                let modified = send(editor, EM_GETMODIFY, 0, 0);
+                if let Some(hold) = pause_formatting(editor) {
+                    hold.set_tab_width(palette.editor_space_points * indent.width as f32);
+                    send(editor, EM_SETMODIFY, usize::from(modified != 0), 0);
+                    drop(hold);
+                    repaint(editor);
+                }
+            }
+        }
+        let style = self.documents[index].indentation(fallback);
+        if newline {
+            let before = editor_range(editor, start, selected.start);
+            let prefix = if before.is_empty() {
+                previous_indent(editor, start)
+            } else {
+                leading_indent(&before).to_owned()
+            };
+            let tail = before.trim_end();
+            let closer = match tail.chars().last() {
+                Some('{') => Some('}'),
+                Some('[') => Some(']'),
+                Some('(') => Some(')'),
+                _ => None,
+            };
+            let deeper = closer.is_some()
+                || self.documents[index].language == Language::Python && tail.ends_with(':');
+            let mut value = format!("\n{prefix}");
+            if deeper {
+                value.push_str(style.unit());
+            }
+            let landing = selected.start + value.encode_utf16().count() as i32;
+            let paired = closer.is_some_and(|ch| {
+                selected.start == selected.end
+                    && editor_range(editor, selected.end, selected.end + 1).starts_with(ch)
+            });
+            if paired {
+                value.push('\n');
+                value.push_str(&prefix);
+            }
+            self.insert(editor, &value);
+            if paired {
+                select(editor, landing, landing);
+                send(editor, EM_SCROLLCARET, 0, 0);
+                self.update_caret_status();
+            }
+            return true;
+        }
+        if selected.start == selected.end {
+            if outdent {
+                let line = editor_range(
+                    editor,
+                    start,
+                    (start + style.width as i32).min(editor_size(editor) as i32),
+                );
+                let removed = style.outdent(&line) as i32;
+                if removed > 0 {
+                    select(editor, start, start + removed);
+                    self.insert(editor, "");
+                    let caret = (selected.start - removed).max(start);
+                    select(editor, caret, caret);
+                    self.update_caret_status();
+                }
+            } else {
+                let before = editor_range(editor, start, selected.start);
+                let column = style.column(&before);
+                let matching = if before == leading_indent(&before) {
+                    style.column(&previous_indent(editor, start))
+                } else {
+                    0
+                };
+                let target = if matching > column {
+                    matching
+                } else {
+                    column + style.width - column % style.width
+                };
+                self.insert(editor, &style.to_column(column, target));
+            }
+            return true;
+        }
+        let mut end = selected.end;
+        if let Some((_, last_start)) = editor_paragraph(editor, end)
+            && last_start < end
+        {
+            end = end.max((last_start + style.width as i32).min(editor_size(editor) as i32));
+            let extra = editor_range(editor, selected.end, end);
+            end = selected.end
+                + extra
+                    .bytes()
+                    .take_while(|&ch| ch == b' ' || ch == b'\t')
+                    .count() as i32;
+        }
+        let original = editor_range(editor, start, end);
+        let mut value = String::with_capacity(original.len());
+        for line in original.split_inclusive('\n') {
+            if outdent {
+                value.push_str(&line[style.outdent(line)..]);
+            } else {
+                value.push_str(style.unit());
+                value.push_str(line);
+            }
+        }
+        if value != original {
+            select(editor, start, end);
+            self.insert(editor, &value);
+            select(editor, start, start + value.encode_utf16().count() as i32);
+            self.update_caret_status();
+        }
+        true
+    }
+
+    fn html_abbreviation(&self, editor: Handle) -> Option<chrome::Suggestions> {
+        let doc = self
+            .active
+            .map(|index| &self.documents[index])
+            .filter(|doc| {
+                doc.editor == editor && doc.source_visible() && doc.language == Language::Html
+            })?;
+        if doc.is_preview() || editor_read_only(editor) {
+            return None;
+        }
+        let caret = selection(editor);
+        if caret.start != caret.end {
+            return None;
+        }
+        let (_, start) = editor_paragraph(editor, caret.start)?;
+        if caret.start - start > 4096 {
+            return None;
         }
         if editor_range(editor, caret.start, caret.start + 1).starts_with(|ch: char| {
             ch.is_alphanumeric() || matches!(ch, '_' | '-' | '#' | '.' | '*')
         }) {
-            return false;
+            return None;
         }
         let line = editor_range(editor, start, caret.start);
-        let unit = if self.settings.spaces == 0 {
-            "\t"
+        let expansion = text::emmet::expand(&line, doc.indentation(self.settings.spaces).unit())?;
+        let from = start + text::wide_offset(&line, expansion.start);
+        Some(chrome::Suggestions {
+            editor,
+            caret: caret.start,
+            range: Selection {
+                start: from,
+                end: caret.start,
+            },
+            candidates: vec![text::completion::Candidate {
+                label: line[expansion.start..].to_owned(),
+                kind: text::completion::Kind::Emmet,
+                insert: expansion.html,
+                caret: expansion.caret,
+            }],
+        })
+    }
+
+    pub(super) fn html_suggestions(&self, editor: Handle) -> Option<chrome::Suggestions> {
+        let suggestions = self.html_abbreviation(editor)?;
+        let name = suggestions.candidates[0].label.as_str();
+        if name.contains(['.', '#', '>', '+', '*', ':', '!']) || text::emmet::common_tag(name) {
+            Some(suggestions)
         } else {
-            &"        "[..self.settings.spaces]
-        };
-        let Some(expansion) = text::emmet::expand(&line, unit) else {
+            None
+        }
+    }
+
+    pub(super) fn expand_html(&mut self, editor: Handle) -> bool {
+        let Some(mut suggestions) = self.html_abbreviation(editor) else {
             return false;
         };
-        let from = start + text::wide_offset(&line, expansion.start);
-        let caret_after = from + text::wide_offset(&expansion.html, expansion.caret);
+        let expansion = suggestions.candidates.pop().unwrap();
+        let caret_after =
+            suggestions.range.start + text::wide_offset(&expansion.insert, expansion.caret);
         self.dismiss_completion();
-        select(editor, from, caret.start);
-        self.insert(editor, &expansion.html);
+        select(editor, suggestions.range.start, suggestions.range.end);
+        self.insert(editor, &expansion.insert);
         select(editor, caret_after, caret_after);
         send(editor, EM_SCROLLCARET, 0, 0);
         self.update_caret_status();
@@ -164,7 +453,13 @@ fn native_editor_tab_expands_html_and_pairs_preserve_the_caret() -> io::Result<(
     let editor = app.editor().unwrap();
     let end = editor_size(editor) as i32;
     select(editor, end, end);
-    assert!(app.keyboard(editor, 9));
+    let alt = KeyModifiers {
+        alt: true,
+        ..KeyModifiers::default()
+    };
+    assert!(!app.keyboard(editor, 9, alt));
+    assert_eq!(editor_text(editor), short);
+    assert!(app.keyboard(editor, 9, KeyModifiers::default()));
     let expanded = editor_text(editor);
     assert_eq!(expanded.matches("<a href=\"\">").count(), 3);
     let caret = selection(editor);
@@ -173,13 +468,39 @@ fn native_editor_tab_expands_html_and_pairs_preserve_the_caret() -> io::Result<(
     send(editor, EM_UNDO, 0, 0);
     assert_eq!(editor_text(editor), short);
 
+    app.add_document(
+        Some(PathBuf::from("completion.html")),
+        "completion.html".into(),
+        "<body>\n  .class",
+        Encoding::default(),
+    )?;
+    let editor = app.editor().unwrap();
+    let end = editor_size(editor) as i32;
+    select(editor, end, end);
+    let suggestions = app.html_suggestions(editor).unwrap();
+    assert_eq!(suggestions.candidates[0].label, ".class");
+    assert_eq!(
+        suggestions.candidates[0].kind,
+        text::completion::Kind::Emmet
+    );
+    app.complete(false);
+    assert_eq!(app.suggestion_editor(), Some(editor));
+    assert!(app.keyboard(editor, 13, KeyModifiers::default()));
+    assert_eq!(editor_text(editor), "<body>\n  .class\n  ");
+    send(editor, EM_UNDO, 0, 0);
+    let end = editor_size(editor) as i32;
+    select(editor, end, end);
+    app.complete(false);
+    assert!(app.keyboard(editor, 9, KeyModifiers::default()));
+    assert_eq!(editor_text(editor), "<body>\n  <div class=\"class\"></div>");
+
     app.new_document()?;
     let editor = app.editor().unwrap();
     assert!(app.pair_character(editor, '('));
     assert_eq!(editor_text(editor), "()");
     assert_eq!(selection(editor).start, 1);
     assert!(app.pair_character(editor, '['));
-    assert!(app.keyboard(editor, 8));
+    assert!(app.keyboard(editor, 8, KeyModifiers::default()));
     assert_eq!(editor_text(editor), "()");
     app.insert(editor, "한😀");
     assert!(
@@ -190,7 +511,7 @@ fn native_editor_tab_expands_html_and_pairs_preserve_the_caret() -> io::Result<(
     assert_eq!(selection(editor).start, 5);
     assert!(app.pair_character(editor, '\''));
     assert_eq!(editor_text(editor), "(한😀)''");
-    assert!(app.keyboard(editor, 0x2e));
+    assert!(app.keyboard(editor, 0x2e, KeyModifiers::default()));
     assert_eq!(editor_text(editor), "(한😀)");
 
     set_editor_text(editor, "()");
@@ -199,6 +520,84 @@ fn native_editor_tab_expands_html_and_pairs_preserve_the_caret() -> io::Result<(
         !app.pair_character(editor, '\u{8}'),
         "a preexisting pair was never inserted by the editor"
     );
+    unsafe { DestroyWindow(window) };
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn native_indent_keys_use_the_files_indentation_and_skip_auto_pairs() -> io::Result<()> {
+    let _ole = Ole::init()?;
+    let class = "MakerIndentKeysTest";
+    setup(class, window_proc)?;
+    chrome::register()?;
+    terminal::register()?;
+    let window = main_window(class)?;
+    let mut app = App::new(window)?;
+    app.settings.spaces = 4;
+    app.settings.font = "Consolas".into();
+    app.apply_preferences();
+    let source = "root\n   first\n      second\n";
+    app.add_document(None, "Three spaces".into(), source, Encoding::default())?;
+    let editor = app.editor().unwrap();
+    let end = editor_size(editor) as i32;
+    select(editor, end, end);
+    assert_eq!(app.documents[0].indentation(4).width, 3);
+    assert!(app.keyboard(editor, 9, KeyModifiers::default()));
+    assert!(editor_text(editor).ends_with("\n      "));
+    assert!(app.keyboard(
+        editor,
+        9,
+        KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        }
+    ));
+    assert!(editor_text(editor).ends_with("\n   "));
+    assert!(app.keyboard(editor, 13, KeyModifiers::default()));
+    assert!(editor_text(editor).ends_with("\n   \n   "));
+
+    app.add_document(None, "Tabs".into(), "root\n\tvalue\n", Encoding::default())?;
+    let editor = app.editor().unwrap();
+    let end = editor_size(editor) as i32;
+    select(editor, end, end);
+    assert!(app.keyboard(editor, 9, KeyModifiers::default()));
+    assert!(editor_text(editor).ends_with("\n\t"));
+    assert!(app.pair_character(editor, '{'));
+    assert!(app.keyboard(editor, 13, KeyModifiers::default()));
+    assert!(editor_text(editor).ends_with("\t{\n\t\t\n\t}"));
+    let end = editor_size(editor) as i32;
+    select(editor, end - 1, end - 1);
+    assert!(app.keyboard(editor, 9, KeyModifiers::default()));
+    assert_eq!(selection(editor).end, end);
+    assert!(editor_text(editor).ends_with("\t{\n\t\t\n\t}"));
+
+    let start = 0;
+    select(editor, start, editor_size(editor) as i32);
+    assert!(app.indent_key(editor, false, true));
+    assert_eq!(editor_text(editor), "root\nvalue\n{\n\t\n}");
+
+    let source = "root\n\tvalue\n    aligned\n\t\tindented\n        twice";
+    app.add_document(None, "Tab width".into(), source, Encoding::default())?;
+    let editor = app.editor().unwrap();
+    let x = |word: &str| {
+        let mut point = Point::default();
+        let position = text::wide_offset(source, source.find(word).unwrap());
+        send(
+            editor,
+            EM_POSFROMCHAR,
+            &mut point as *mut _ as usize,
+            position as isize,
+        );
+        point.x
+    };
+    assert!(
+        (x("value") - x("aligned")).abs() <= 2,
+        "tab x {}, spaces x {}",
+        x("value"),
+        x("aligned")
+    );
+    assert!((x("indented") - x("twice")).abs() <= 2);
     unsafe { DestroyWindow(window) };
     Ok(())
 }

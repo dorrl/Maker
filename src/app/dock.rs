@@ -18,7 +18,6 @@ pub(super) const WINDOW_PREVIEW: u32 = 0x8029;
 #[repr(usize)]
 pub(super) enum TabKind {
     File = 1,
-    Terminal,
     AudioFile,
     AudioClip,
 }
@@ -27,7 +26,6 @@ impl TabKind {
     fn label(self) -> &'static str {
         i18n::text(match self {
             Self::File | Self::AudioFile | Self::AudioClip => "ui.drop.file.tab.here",
-            Self::Terminal => "ui.drop.terminal.tab.here",
         })
     }
 }
@@ -39,7 +37,6 @@ pub(super) enum Destination {
     Top,
     Bottom,
     Sidebar,
-    TerminalSidebar,
     Window,
 }
 
@@ -89,16 +86,30 @@ pub(super) enum Transfer {
     Path(PathBuf),
     Browser(PathBuf, bool, String),
     Raster(Option<PathBuf>, String, Option<image_view::Raster>),
+    Pdf(Option<PathBuf>, String, Vec<u8>, bool, i32),
+    Video(PathBuf, String, video_view::Playback),
     Audio(
         Option<PathBuf>,
         String,
         Box<audio_view::Wave>,
         bool,
-        audio_view::Cursor,
+        audio_view::TabState,
     ),
     AudioClip(audio_view::Clip),
     Editor(Box<TransferredEditor>),
-    Terminal(Box<terminal::Tab>),
+    Terminal(String, MovingTerminal, Option<(Handle, Handle)>),
+}
+
+#[derive(Clone)]
+pub(super) struct MovingTerminal(Arc<Mutex<Option<terminal::Tab>>>);
+
+impl MovingTerminal {
+    pub(super) fn take(&self) -> Option<terminal::Tab> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
 }
 
 pub(super) struct TransferredEditor {
@@ -108,6 +119,7 @@ pub(super) struct TransferredEditor {
     encoding: Encoding,
     language: Language,
     dirty: bool,
+    saved_text: Option<tab_cache::SavedText>,
     response: bool,
     response_url: Option<String>,
     git_diff: Option<(PathBuf, bool)>,
@@ -170,7 +182,6 @@ pub(super) struct Dock {
     pub sidebar_splitter: Handle,
     pub sidebar_ratio: i32,
     pub sidebar_area: Rect,
-    pub terminal_sidebar: Rect,
     pub area: Rect,
     pub sidebar: Rect,
     pub tree: panes::PaneTree,
@@ -180,6 +191,7 @@ pub(super) struct Dock {
     guide_clip: Option<Rect>,
     preview_window: Option<Handle>,
     resizing: Option<Handle>,
+    pending_resize: Option<Point>,
     list_drag: Option<ListDrag>,
     incoming: Option<mpsc::Receiver<Incoming>>,
     pending: HashMap<Handle, u64>,
@@ -216,6 +228,13 @@ pub(super) fn wait_for_windows() {
     drop(DETACHED.1.wait_while(count, |count| *count != 0));
 }
 
+pub(super) fn notify_other_windows(origin: Handle, message: u32) {
+    let windows = WINDOWS.lock().unwrap_or_else(|error| error.into_inner());
+    for &window in windows.keys().filter(|&&window| window != origin) {
+        unsafe { PostMessageW(window, message, 0, 0) };
+    }
+}
+
 impl Dock {
     pub fn new(window: Handle) -> io::Result<Self> {
         Ok(Self {
@@ -224,7 +243,6 @@ impl Dock {
             sidebar_splitter: child(window, SIDEBAR_SPLITTER, chrome::SURFACE, "", 0)?,
             sidebar_ratio: 50,
             sidebar_area: Rect::default(),
-            terminal_sidebar: Rect::default(),
             area: Rect::default(),
             sidebar: Rect::default(),
             tree: panes::PaneTree::new(0),
@@ -234,6 +252,7 @@ impl Dock {
             guide_clip: None,
             preview_window: None,
             resizing: None,
+            pending_resize: None,
             list_drag: None,
             incoming: None,
             pending: HashMap::new(),
@@ -291,16 +310,7 @@ impl Dock {
     }
 }
 
-fn destination(
-    area: Rect,
-    sidebar: Rect,
-    pt: Point,
-    folder: bool,
-    window_only: bool,
-) -> Destination {
-    if window_only {
-        return Destination::Window;
-    }
+fn destination(area: Rect, sidebar: Rect, pt: Point, folder: bool) -> Destination {
     if folder && sidebar.has(pt) {
         return Destination::Sidebar;
     }
@@ -355,7 +365,7 @@ impl App {
         };
         self.hide_local_dock();
         self.show_audio_drop(None);
-        if kind != TabKind::Terminal || !unchanged {
+        {
             let position = target.point.x as u16 as u32 | ((target.point.y as u16 as u32) << 16);
             unsafe {
                 PostMessageW(
@@ -398,12 +408,13 @@ impl App {
                 let header = if is_shown(tabs) {
                     relative_rect(tabs, self.window)
                 } else {
-                    self.editor_drop_header()
+                    let area = self.dock.area;
+                    Rect {
+                        bottom: (area.top + self.px(34)).min(area.bottom),
+                        ..area
+                    }
                 };
                 Some((TabKind::File, header))
-            }
-            value if value == TabKind::Terminal as usize => {
-                Some((TabKind::Terminal, self.terminal_drop_header()))
             }
             _ => None,
         };
@@ -474,9 +485,7 @@ impl App {
         {
             return result;
         }
-        if !matches!(transfer, Transfer::Terminal(_))
-            && let Some(index) = self.group_document(self.receiving_editor_group(point))
-        {
+        if let Some(index) = self.group_document(self.receiving_editor_group(point)) {
             self.activate(index, false);
         }
         self.receive_transfer(transfer)
@@ -486,11 +495,10 @@ impl App {
         let Some(revision) = self.dock.pending.remove(&editor) else {
             return;
         };
-        if !accepted {
-            return;
-        }
         if let Some(index) = self.documents.iter().position(|doc| doc.editor == editor) {
-            if self.documents[index].revision == revision {
+            if !accepted {
+                self.recover_terminal_move(index);
+            } else if self.documents[index].revision == revision {
                 self.remove_document(index, false);
                 self.close_empty_after_move();
             } else {
@@ -499,8 +507,16 @@ impl App {
         }
     }
 
+    fn recover_terminal_move(&mut self, index: usize) {
+        let doc = &mut self.documents[index];
+        if let Some(moving) = doc.terminal_move.take() {
+            doc.terminal = moving.take();
+            repaint(doc.editor);
+        }
+    }
+
     pub(super) fn close_empty_after_move(&self) {
-        if self.documents.is_empty() && self.terminal.is_empty() {
+        if self.documents.is_empty() {
             unsafe {
                 PostMessageW(self.window, WM_CLOSE, 0, 0);
             }
@@ -518,9 +534,12 @@ impl App {
             return Ok(());
         }
         let transfer = self.document_transfer(index)?;
-        target
-            .send(transfer, Some((self.window, editor)))
-            .map_err(|_| io::Error::other(crate::i18n::text("ui.could.not.move.the.tab.to.the")))?;
+        if target.send(transfer, Some((self.window, editor))).is_err() {
+            self.recover_terminal_move(index);
+            return Err(io::Error::other(i18n::text(
+                "ui.could.not.move.the.tab.to.the",
+            )));
+        }
         self.dock
             .pending
             .insert(editor, self.documents[index].revision);
@@ -557,7 +576,26 @@ impl App {
                         return Ok(());
                     }
                     if let Ok(transfer) = receiver.recv() {
-                        if let Err(error) = app.receive_transfer(transfer) {
+                        let source = match &transfer {
+                            Transfer::Terminal(_, _, source) => *source,
+                            _ => None,
+                        };
+                        let result = app.receive_transfer(transfer);
+                        if let Some((source_window, editor)) = source {
+                            unsafe {
+                                PostMessageW(
+                                    source_window,
+                                    WINDOW_RECEIPT,
+                                    editor as usize,
+                                    isize::from(result.is_ok()),
+                                );
+                            }
+                            if result.is_err() {
+                                unsafe { DestroyWindow(window) };
+                                return Ok(());
+                            }
+                        }
+                        if let Err(error) = result {
                             app.show_error(error);
                         }
                         run_window(app, false)?;
@@ -616,20 +654,40 @@ impl App {
                     self.add_raster_document(
                         path.ok_or_else(|| io::Error::other(i18n::text("image.error")))?,
                         label,
+                        None,
                     )
                 }
             }
-            Transfer::Audio(path, label, wave, dirty, cursor) => {
+            Transfer::Pdf(mut path, mut label, bytes, dirty, page) => {
+                if let Some(index) = path.as_deref().and_then(|path| self.find_open_path(path)) {
+                    if !dirty {
+                        self.activate(index, true);
+                        return Ok(());
+                    }
+                    label = i18n::message("ui.moved.draft", &[label]);
+                    path = None;
+                }
+                self.add_pdf_document(path, label, bytes, dirty, page, None)
+            }
+            Transfer::Audio(path, label, wave, dirty, state) => {
                 if let Some(index) = path.as_deref().and_then(|path| self.find_open_path(path)) {
                     if dirty {
                         let label = i18n::message("ui.moved.draft", std::slice::from_ref(&label));
-                        self.add_audio_document(None, label, *wave, true, cursor)
+                        self.add_audio_document(None, label, *wave, true, state, None)
                     } else {
                         self.activate(index, true);
                         Ok(())
                     }
                 } else {
-                    self.add_audio_document(path, label, *wave, dirty, cursor)
+                    self.add_audio_document(path, label, *wave, dirty, state, None)
+                }
+            }
+            Transfer::Video(path, label, playback) => {
+                if let Some(index) = self.find_open_path(&path) {
+                    self.activate(index, true);
+                    Ok(())
+                } else {
+                    self.add_video_document(path, label, playback, None)
                 }
             }
             Transfer::AudioClip(_) => Err(io::Error::other(i18n::text("audio.drop.target"))),
@@ -641,6 +699,7 @@ impl App {
                     encoding,
                     language,
                     dirty,
+                    saved_text,
                     response,
                     response_url,
                     git_diff,
@@ -672,6 +731,7 @@ impl App {
                 let doc = &mut self.documents[index];
                 doc.language = language;
                 doc.dirty = dirty;
+                doc.saved_text = if conflict.is_some() { None } else { saved_text };
                 doc.response = response;
                 doc.response_url = response_url;
                 doc.git_diff = git_diff;
@@ -690,8 +750,17 @@ impl App {
                 }
                 Ok(())
             }
-            Transfer::Terminal(tab) => {
-                self.accept_terminal(*tab);
+            Transfer::Terminal(label, moving, _) => {
+                let body = self.new_terminal_body()?;
+                let Some(tab) = moving.take() else {
+                    unsafe { DestroyWindow(body) };
+                    return Err(io::Error::other(i18n::text(
+                        "ui.could.not.move.the.tab.to.the",
+                    )));
+                };
+                let index = self.attach_terminal(body, tab, label, self.active_group(), None);
+                self.activate(index, true);
+                self.animate_editor_tab_open(index);
                 Ok(())
             }
         }
@@ -699,6 +768,12 @@ impl App {
 
     fn document_transfer(&mut self, index: usize) -> io::Result<Transfer> {
         self.wake_tab(index)?;
+        let doc = &mut self.documents[index];
+        if let Some(tab) = doc.terminal.take() {
+            let moving = MovingTerminal(Arc::new(Mutex::new(Some(tab))));
+            doc.terminal_move = Some(moving.clone());
+            return Ok(Transfer::Terminal(doc.label.clone(), moving, None));
+        }
         let document = &self.documents[index];
         if document
             .browser
@@ -724,7 +799,21 @@ impl App {
                 document.label.clone(),
                 Box::new(view.wave.clone()),
                 view.dirty(),
-                view.cursor,
+                view.tab_state(),
+            )
+        } else if let Some(view) = &document.video {
+            Transfer::Video(
+                document.path.clone().unwrap(),
+                document.label.clone(),
+                view.saved(),
+            )
+        } else if let Some(pdf) = document.pdf() {
+            Transfer::Pdf(
+                document.path.clone(),
+                document.label.clone(),
+                pdf.bytes()?,
+                pdf.dirty(),
+                pdf.page(),
             )
         } else if document.is_raster() {
             let draft = document
@@ -742,6 +831,7 @@ impl App {
                 encoding: document.encoding,
                 language: document.language,
                 dirty: document.modified(),
+                saved_text: document.saved_text.clone(),
                 response: document.response,
                 response_url: document.response_url.clone(),
                 git_diff: document.git_diff.clone(),
@@ -766,12 +856,27 @@ impl App {
         {
             return Ok(());
         }
-        let payload = self.document_transfer(index)?;
-        self.new_window_sender()?
-            .send(payload)
-            .map_err(|_| io::Error::other(crate::i18n::text("ui.the.new.window.closed")))?;
-        self.remove_document(index, false);
-        self.close_empty_after_move();
+        let sender = self.new_window_sender()?;
+        let mut payload = self.document_transfer(index)?;
+        let doc = &self.documents[index];
+        let editor = doc.editor;
+        let revision = doc.revision;
+        let terminal = if let Transfer::Terminal(_, _, receipt) = &mut payload {
+            *receipt = Some((self.window, editor));
+            true
+        } else {
+            false
+        };
+        if sender.send(payload).is_err() {
+            self.recover_terminal_move(index);
+            return Err(io::Error::other(i18n::text("ui.the.new.window.closed")));
+        }
+        if terminal {
+            self.dock.pending.insert(editor, revision);
+        } else {
+            self.remove_document(index, false);
+            self.close_empty_after_move();
+        }
         Ok(())
     }
 
@@ -798,39 +903,13 @@ impl App {
         let target_group = target_group.unwrap_or(source);
         let stacked = matches!(target, Destination::Top | Destination::Bottom);
         let after = matches!(target, Destination::Right | Destination::Bottom);
-        let Some(rect) = self.pane_rect(target_group) else {
-            return;
+        let (new_group, _) = match self.create_editor_split(target_group, stacked, after) {
+            Ok(split) => split,
+            Err(error) => {
+                self.report(&error.to_string());
+                return;
+            }
         };
-        let enough_room = if stacked {
-            rect.height() >= self.px(170)
-        } else {
-            rect.width() >= self.px(240)
-        };
-        if !enough_room {
-            self.report(i18n::text("ui.editor.pane.space"));
-            return;
-        }
-        let Some(new_group) = (0..MAX_EDITOR_PANES).find(|&id| !self.dock.tree.contains(id)) else {
-            self.report(i18n::text("ui.editor.pane.limit"));
-            return;
-        };
-        let Some(divider) = (0..MAX_EDITOR_PANES).find(|&id| {
-            !self
-                .dock
-                .editor_layout
-                .dividers
-                .iter()
-                .any(|divider| divider.id == id)
-        }) else {
-            return;
-        };
-        if let Err(error) = self
-            .ensure_editor_pane(new_group)
-            .and_then(|()| self.dock.ensure_splitter(self.window, divider))
-        {
-            self.show_error(error);
-            return;
-        }
         let replacement = previous
             .filter(|&i| i != index && self.documents.get(i).is_some_and(|doc| doc.group == source))
             .or_else(|| {
@@ -842,7 +921,8 @@ impl App {
             });
         if source == target_group && replacement.is_none() {
             self.activate(index, false);
-            if let Err(error) = self.new_document() {
+            if let Err(error) = self.new_browser() {
+                self.dock.tree.remove(new_group);
                 self.show_error(error);
                 return;
             }
@@ -851,18 +931,60 @@ impl App {
                 self.editor_panes[source].selected = Some(self.documents[replacement].editor);
             }
         }
-        if !self
-            .dock
-            .tree
-            .split(target_group, new_group, divider, stacked, after)
-        {
-            return;
-        }
         self.documents[index].group = new_group;
         self.remove_empty_editor_pane(source);
         self.clear_tab_motion();
         self.activate(index, true);
         self.animate_editor_tab_open(index);
+    }
+
+    pub(super) fn create_editor_split(
+        &mut self,
+        target: usize,
+        stacked: bool,
+        after: bool,
+    ) -> io::Result<(usize, usize)> {
+        let area = self
+            .pane_rect(target)
+            .ok_or_else(|| io::Error::other(i18n::text("ui.editor.pane.space")))?;
+        if stacked && area.height() < self.px(170) || !stacked && area.width() < self.px(240) {
+            return Err(io::Error::other(i18n::text("ui.editor.pane.space")));
+        }
+        let (group, divider) = self.reserve_editor_split()?;
+        if !self.dock.tree.split(target, group, divider, stacked, after) {
+            return Err(io::Error::other(i18n::text("ui.editor.pane.limit")));
+        }
+        Ok((group, divider))
+    }
+
+    fn reserve_editor_split(&mut self) -> io::Result<(usize, usize)> {
+        let limit = || io::Error::other(i18n::text("ui.editor.pane.limit"));
+        let group = (0..MAX_EDITOR_PANES)
+            .find(|&id| !self.dock.tree.contains(id))
+            .ok_or_else(limit)?;
+        let divider = (0..MAX_EDITOR_PANES)
+            .find(|&id| !self.dock.tree.has_divider(id))
+            .ok_or_else(limit)?;
+        self.ensure_editor_pane(group)?;
+        self.dock.ensure_splitter(self.window, divider)?;
+        Ok((group, divider))
+    }
+
+    pub(super) fn split_workbench_below(&mut self) -> io::Result<usize> {
+        let height = self.dock.area.height();
+        if height < self.px(170) {
+            return Err(io::Error::other(i18n::text("ui.editor.pane.space")));
+        }
+        let (group, divider) = self.reserve_editor_split()?;
+        let previous = std::mem::replace(&mut self.dock.tree, panes::PaneTree::new(group));
+        self.dock.tree = panes::PaneTree::Split {
+            divider,
+            stacked: true,
+            ratio: 66.min(100 - self.px(90) * 100 / (height - self.px(6))),
+            first: Box::new(previous),
+            second: Box::new(panes::PaneTree::new(group)),
+        };
+        Ok(group)
     }
 
     pub(super) fn move_to_group(
@@ -931,20 +1053,11 @@ impl App {
         let area = pane
             .and_then(|group| self.pane_rect(group))
             .unwrap_or(self.dock.area);
-        (
-            destination(area, self.dock.sidebar, point, folder, false),
-            pane,
-        )
-    }
-
-    pub(super) fn show_dock(&mut self, target: Destination) {
-        self.show_tab_dock(target, None);
+        (destination(area, self.dock.sidebar, point, folder), pane)
     }
 
     pub(super) fn show_tab_dock(&mut self, target: Destination, pane: Option<usize>) {
-        let area = if target == Destination::TerminalSidebar {
-            self.terminal_sidebar_panel()
-        } else if target == Destination::Sidebar {
+        let area = if target == Destination::Sidebar {
             self.dock.sidebar
         } else {
             pane.and_then(|group| self.pane_rect(group))
@@ -963,9 +1076,6 @@ impl App {
                 Rect::from_size(area.right - width / 4 - gap, y, width / 4, height - gap * 2)
             }
             Destination::Top => Rect::from_size(x, y, width - gap * 2, height / 4),
-            Destination::TerminalSidebar => {
-                Rect::from_size(x, y, width - gap * 2, height - gap * 2)
-            }
             Destination::Bottom | Destination::Sidebar => Rect::from_size(
                 x,
                 area.bottom - height / 3 - gap,
@@ -1012,9 +1122,6 @@ impl App {
             return;
         }
         self.dock.preview = preview;
-        if guide.destination == Some(Destination::TerminalSidebar) {
-            self.report(i18n::text("terminal.sidebar_hint"));
-        }
         if self.dock.incoming_preview.is_none() {
             self.update_dock_guide();
         }
@@ -1118,7 +1225,6 @@ impl App {
                     i18n::text(match target {
                         Destination::Window => "ui.open.in.new.window",
                         Destination::Sidebar => "ui.open.in.secondary.explorer",
-                        Destination::TerminalSidebar => "terminal.dock_sidebar",
                         Destination::Left => "ui.open.on.the.left",
                         Destination::Right => "ui.open.on.the.right",
                         Destination::Top => "ui.open.above",
@@ -1165,6 +1271,7 @@ impl App {
         let divider = self.editor_splitter(window);
         match event {
             WM_LBUTTONDOWN => {
+                self.layout_resizing = true;
                 self.dock.resizing = Some(window);
                 unsafe {
                     SetCapture(window);
@@ -1172,27 +1279,24 @@ impl App {
             }
             WM_MOUSEMOVE if self.dock.resizing == Some(window) => {
                 let point = map_point(window, self.window, point);
-                let changed = if sidebar {
-                    let area = self.dock.sidebar_area;
-                    let ratio = ((point.y - area.top) * 100 / area.height().max(1)).clamp(22, 78);
-                    let old = std::mem::replace(&mut self.dock.sidebar_ratio, ratio);
-                    ratio != old
-                } else {
-                    let gap = self.px(6);
-                    divider.is_some_and(|divider| self.dock.tree.resize(divider, point, gap))
-                };
-                if changed {
-                    self.layout();
+                if self.dock.pending_resize.replace(point).is_none()
+                    && unsafe { SetTimer(self.window, chrome::LAYOUT_RESIZE_TIMER, 16, 0) } == 0
+                {
+                    self.flush_splitter_resize();
                 }
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED if self.dock.resizing == Some(window) => {
+                if event == WM_LBUTTONUP {
+                    self.dock.pending_resize = Some(map_point(window, self.window, point));
+                }
+                self.flush_splitter_resize();
                 self.dock.resizing = None;
+                self.finish_layout_resize();
                 if event == WM_LBUTTONUP {
                     unsafe {
                         ReleaseCapture();
                     }
                 }
-                self.queue_session_save();
             }
             WM_LBUTTONDBLCLK => {
                 if sidebar {
@@ -1204,6 +1308,28 @@ impl App {
                 self.queue_session_save();
             }
             _ => {}
+        }
+    }
+
+    pub(super) fn flush_splitter_resize(&mut self) {
+        let Some(point) = self.dock.pending_resize.take() else {
+            return;
+        };
+        unsafe { KillTimer(self.window, chrome::LAYOUT_RESIZE_TIMER) };
+        let Some(window) = self.dock.resizing else {
+            return;
+        };
+        let changed = if window == self.dock.sidebar_splitter {
+            let area = self.dock.sidebar_area;
+            let ratio = ((point.y - area.top) * 100 / area.height().max(1)).clamp(22, 78);
+            std::mem::replace(&mut self.dock.sidebar_ratio, ratio) != ratio
+        } else {
+            let gap = self.px(6);
+            self.editor_splitter(window)
+                .is_some_and(|divider| self.dock.tree.resize(divider, point, gap))
+        };
+        if changed {
+            self.layout_geometry();
         }
     }
 
@@ -1350,7 +1476,7 @@ impl App {
         true
     }
 
-    fn drop_path(
+    pub(super) fn drop_path(
         &mut self,
         path: PathBuf,
         target: Destination,
@@ -1393,6 +1519,96 @@ fn guide_clip(area: Rect, horizontal: i32, vertical: i32, reveal: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_splitter_drag_applies_the_latest_move_and_final_release() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerFastSplitterResizeTest";
+        setup(class, window_proc)?;
+        chrome::register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        app.new_document()?;
+        app.split_active(Some(Destination::Right));
+        let divider = app.dock.editor_layout.dividers[0];
+        let splitter = app.dock.splitters[divider.id];
+        let center = |rect: Rect| (rect.left + rect.right) / 2;
+        let start = center(relative_rect(splitter, window));
+        let local = |x| {
+            map_point(
+                window,
+                splitter,
+                Point {
+                    x,
+                    y: divider.area.top + 10,
+                },
+            )
+        };
+        app.splitter_mouse(splitter, WM_LBUTTONDOWN, local(start));
+        app.splitter_mouse(splitter, WM_MOUSEMOVE, local(start - 100));
+        app.splitter_mouse(splitter, WM_MOUSEMOVE, local(start + 45));
+        assert_eq!(center(relative_rect(splitter, window)), start);
+        app.flush_splitter_resize();
+        assert!((center(relative_rect(splitter, window)) - start - 45).abs() < 16);
+        app.splitter_mouse(splitter, WM_LBUTTONUP, local(start - 30));
+        assert!((center(relative_rect(splitter, window)) - start + 30).abs() < 16);
+        assert!(!app.layout_resizing);
+        assert!(app.dock.pending_resize.is_none());
+        unsafe { DestroyWindow(window) };
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_transfer_preserves_the_shell_and_uses_the_receiving_pane() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerTerminalTransferTest";
+        setup(class, window_proc)?;
+        chrome::register()?;
+        terminal::register()?;
+        let sender = main_window(class)?;
+        let receiver = main_window(class)?;
+        let mut source = App::new(sender)?;
+        let mut target = App::new(receiver)?;
+        source.terminal_command(terminal::IN_PANE)?;
+        let index = source.active.unwrap();
+        let body = source.documents[index].editor;
+        let label = "Moved shell";
+        source.documents[index].label = label.into();
+        let rejected = source.document_transfer(index)?;
+        source.dock.pending.insert(body, 0);
+        source.finish_window_move(body, false);
+        drop(rejected);
+        assert!(source.documents[index].terminal.is_some());
+
+        target.new_document()?;
+        let untitled = target.untitled;
+        target.split_active(Some(Destination::Right));
+        assert_eq!(target.untitled, untitled);
+        let remaining = target.group_document(0).unwrap();
+        assert!(target.documents[remaining].browser.is_some());
+        let destination = target.active_group();
+        let pane = target.pane_rect(destination).unwrap();
+        let point = Point {
+            x: pane.left + 10,
+            y: pane.top + 5,
+        };
+        target.activate(0, false);
+        let transfer = source.document_transfer(index)?;
+        target.receive_drop(transfer, point)?;
+        source.dock.pending.insert(body, 0);
+        source.finish_window_move(body, true);
+        assert!(source.documents.is_empty());
+        let moved = &target.documents[target.active.unwrap()];
+        assert_eq!(moved.label, label);
+        assert_eq!(moved.group, destination);
+        assert!(moved.terminal.is_some() && is_shown(moved.editor));
+        unsafe {
+            DestroyWindow(sender);
+            DestroyWindow(receiver);
+        }
+        Ok(())
+    }
 
     #[test]
     fn guide_expands_toward_the_drop_zone_without_leaving_it() {

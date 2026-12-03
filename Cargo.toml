@@ -17,7 +17,9 @@ ego-tree = "0.11"
 [target.'cfg(windows)'.dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", default-features = false, features = ["full", "parsing"] }
-windows = { version = "0.62.2", features = ["Media_MediaProperties", "Media_Transcoding", "Storage_Streams", "Win32_Media_MediaFoundation", "Win32_System_WinRT"] }
+windows = { version = "0.62.2", features = ["Media_MediaProperties", "Media_Transcoding", "Storage_Streams", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_WinRT"] }
+windows-core = "0.62.2"
+pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125", "thread_safe"] }
 
 [profile.release]
 lto = true

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::Arc,
@@ -66,6 +67,75 @@ impl Line {
     }
 }
 
+struct HistoryLine {
+    len: usize,
+    glyphs: Box<[(char, u8)]>,
+    styles: Box<[(usize, Style)]>,
+    marks: Box<[(usize, String)]>,
+    wrapped: Option<usize>,
+    directory: Option<Arc<PathBuf>>,
+}
+
+impl HistoryLine {
+    fn pack(line: Line) -> Self {
+        let len = line.cells.len();
+        let used = line
+            .cells
+            .iter()
+            .rposition(|cell| {
+                cell.ch != ' '
+                    || cell.width != 1
+                    || !cell.marks.is_empty()
+                    || cell.style != Style::default()
+            })
+            .map_or(0, |i| i + 1);
+        let mut glyphs = Vec::with_capacity(used);
+        let mut styles = Vec::new();
+        let mut marks = Vec::new();
+        let mut style = Style::default();
+        for (col, cell) in line.cells.into_iter().take(used).enumerate() {
+            glyphs.push((cell.ch, cell.width));
+            if cell.style != style {
+                style = cell.style;
+                styles.push((col, style));
+            }
+            if !cell.marks.is_empty() {
+                marks.push((col, cell.marks));
+            }
+        }
+        Self {
+            len,
+            glyphs: glyphs.into_boxed_slice(),
+            styles: styles.into_boxed_slice(),
+            marks: marks.into_boxed_slice(),
+            wrapped: line.wrapped,
+            directory: line.directory,
+        }
+    }
+
+    fn cells(&self) -> Vec<Cell> {
+        let mut cells = Vec::with_capacity(self.len);
+        let mut changes = self.styles.iter().copied().peekable();
+        let mut style = Style::default();
+        for (col, &(ch, width)) in self.glyphs.iter().enumerate() {
+            if let Some((_, next)) = changes.next_if(|&(at, _)| at == col) {
+                style = next;
+            }
+            cells.push(Cell {
+                ch,
+                width,
+                style,
+                marks: String::new(),
+            });
+        }
+        for (col, marks) in &self.marks {
+            cells[*col].marks = marks.clone();
+        }
+        cells.resize_with(self.len, Cell::default);
+        cells
+    }
+}
+
 struct Grid {
     lines: Vec<Line>,
     row: usize,
@@ -112,7 +182,7 @@ impl Grid {
 pub struct Screen {
     grid: Grid,
     normal: Option<Grid>,
-    history: VecDeque<Line>,
+    history: VecDeque<HistoryLine>,
     parser: Parse,
     utf8: Vec<u8>,
     cols: usize,
@@ -173,25 +243,32 @@ impl Screen {
             0
         }
     }
-    fn row(&self, row: usize) -> Option<&Line> {
+    pub fn line(&self, row: usize) -> Option<Cow<'_, [Cell]>> {
         let history = self.history();
         if row < history {
-            self.history.get(row)
+            Some(Cow::Owned(self.history.get(row)?.cells()))
         } else {
-            self.grid.lines.get(row - history)
+            Some(Cow::Borrowed(&self.grid.lines.get(row - history)?.cells))
         }
     }
 
-    pub fn line(&self, row: usize) -> Option<&[Cell]> {
-        self.row(row).map(|line| line.cells.as_slice())
-    }
-
     pub fn wrap_end(&self, row: usize) -> Option<usize> {
-        self.row(row)?.wrapped
+        let history = self.history();
+        if row < history {
+            self.history.get(row)?.wrapped
+        } else {
+            self.grid.lines.get(row - history)?.wrapped
+        }
     }
 
     pub fn directory_at(&self, row: usize) -> Option<&Path> {
-        self.row(row)?.directory.as_ref().map(|dir| dir.as_path())
+        let history = self.history();
+        let directory = if row < history {
+            &self.history.get(row)?.directory
+        } else {
+            &self.grid.lines.get(row - history)?.directory
+        };
+        directory.as_deref().map(PathBuf::as_path)
     }
 
     pub fn set_directory(&mut self, directory: PathBuf) {
@@ -221,7 +298,7 @@ impl Screen {
         if self.history.len() >= 1000 {
             self.history.pop_front();
         }
-        self.history.push_back(line);
+        self.history.push_back(HistoryLine::pack(line));
     }
     fn blank(&self) -> Cell {
         Cell {
@@ -742,6 +819,36 @@ fn char_width(ch: char) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrollback_rebuilds_styles_and_wide_cells_only_when_read() {
+        let mut screen = Screen::new(100, 2);
+        let directory = Arc::new(PathBuf::from("C:\\work"));
+        let mut line = Line::new(vec![Cell::default(); 100]);
+        line.directory = Some(directory.clone());
+        line.wrapped = Some(99);
+        line.cells[0] = Cell {
+            ch: '한',
+            width: 2,
+            marks: "\u{301}".to_owned(),
+            style: Style {
+                fg: Ink::Indexed(4),
+                ..Style::default()
+            },
+        };
+        line.cells[1].width = 0;
+        screen.remember(line);
+        assert_eq!(screen.history[0].glyphs.len(), 2);
+        assert_eq!(screen.wrap_end(0), Some(99));
+        assert_eq!(screen.directory_at(0), Some(directory.as_path()));
+        let cells = screen.line(0).unwrap();
+        assert_eq!(cells.len(), 100);
+        assert_eq!(cells[0].ch, '한');
+        assert_eq!(cells[0].marks, "\u{301}");
+        assert!(cells[0].style.fg == Ink::Indexed(4));
+        assert_eq!(cells[1].width, 0);
+        assert_eq!(cells[99].ch, ' ');
+    }
     #[test]
     fn fragmented_utf8_cursor_and_alternate_buffer() {
         let mut screen = Screen::new(16, 4);

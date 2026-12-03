@@ -182,21 +182,11 @@ pub fn prepare(code: &str, cursor: usize, language: Language) -> io::Result<Rena
         )));
     }
     let model = Model::new(code, language);
-    let selected = model
-        .tokens
-        .iter()
-        .position(|token| token.word && token.range.contains(&cursor))
-        .or_else(|| {
-            model
-                .tokens
-                .iter()
-                .position(|token| token.word && token.range.end == cursor)
-        })
-        .ok_or_else(|| {
-            error(crate::i18n::text(
-                "ui.place.the.caret.on.a.variable.function",
-            ))
-        })?;
+    let selected = model.word_at(cursor).ok_or_else(|| {
+        error(crate::i18n::text(
+            "ui.place.the.caret.on.a.variable.function",
+        ))
+    })?;
     let binding = model
         .resolve(selected, None, model.tokens[selected].text)
         .ok_or_else(|| {
@@ -221,6 +211,31 @@ pub fn prepare(code: &str, cursor: usize, language: Language) -> io::Result<Rena
             .map(|index| model.tokens[index].range.clone())
             .collect(),
     })
+}
+
+pub fn declaration_at(code: &str, cursor: usize, language: Language) -> Option<&str> {
+    let model = Model::new(code, language);
+    let selected = model.word_at(cursor)?;
+    let binding = model.resolve(selected, None, model.tokens[selected].text)?;
+    let definition = model.bindings[binding].declaration;
+    let name = &model.tokens[definition];
+    let start = code[..name.range.start].rfind('\n').map_or(0, |at| at + 1);
+    let after_signature = model
+        .tokens
+        .get(definition + 1)
+        .filter(|token| token.text == "(")
+        .and_then(|token| token.pair)
+        .map_or(name.range.end, |close| model.tokens[close].range.end);
+    let tail = &code[after_signature..];
+    let end = after_signature + tail.find(['\n', '{', ';']).unwrap_or(tail.len());
+    let mut with_docs = start;
+    for line in code[..start].split_terminator('\n').rev().take(6) {
+        if !line.trim_start().starts_with("///") {
+            break;
+        }
+        with_docs -= line.len() + 1;
+    }
+    code.get(with_docs..end).map(str::trim)
 }
 
 impl Rename {
@@ -294,6 +309,17 @@ impl Rename {
 }
 
 impl<'a> Model<'a> {
+    fn word_at(&self, cursor: usize) -> Option<usize> {
+        self.tokens
+            .iter()
+            .position(|token| token.word && token.range.contains(&cursor))
+            .or_else(|| {
+                self.tokens
+                    .iter()
+                    .position(|token| token.word && token.range.end == cursor)
+            })
+    }
+
     fn new(code: &'a str, language: Language) -> Self {
         Self::from_tokens(code, &tokens(code, language), language)
     }

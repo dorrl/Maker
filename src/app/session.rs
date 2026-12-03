@@ -11,6 +11,8 @@ const MAGIC: &[u8] = b"MAKER-SESSION\x01";
 const PANE_APPENDIX: u8 = b'P';
 const PANE_APPENDIX_VERSION: u8 = 1;
 const TERMINAL_LAYOUT_APPENDIX: u8 = b'T';
+const TERMINAL_TABS_APPENDIX: u8 = b'S';
+const NEW_TABS_APPENDIX: u8 = b'N';
 const MAX_ITEMS: usize = 16_384;
 const MAX_BUFFER: usize = 64 * 1024 * 1024;
 const MAX_DRAFT: usize = 176 * 1024 * 1024;
@@ -40,6 +42,9 @@ struct Session {
     untitled: usize,
     recent: Vec<PathBuf>,
     terminal: terminal::SavedPanel,
+    terminal_tabs: Vec<(usize, u8, PathBuf)>,
+    lower_terminal_group: Option<usize>,
+    new_tabs: Vec<usize>,
     git_view: bool,
     window: Option<SavedWindow>,
     editor_layout: Option<(bool, i32, i32)>,
@@ -158,15 +163,29 @@ impl App {
         }
         if self.fresh_window
             && self.root.is_none()
-            && !self
-                .documents
-                .iter()
-                .any(|doc| !doc.is_preview() && (session_path(doc).is_some() || doc.modified()))
+            && !self.documents.iter().any(|doc| {
+                !doc.is_preview()
+                    && (session_path(doc).is_some() || doc.modified() || doc.is_terminal())
+            })
         {
             return Ok(());
         }
+        let state = self.session_snapshot()?;
+        let path = session_file()?;
+        fs::create_dir_all(path.parent().expect("session file has a parent"))?;
+        text::write_atomically(&path, |file| {
+            let mut writer = BufWriter::new(file);
+            state.write(&mut writer)?;
+            writer.flush()
+        })
+    }
+
+    fn session_snapshot(&self) -> io::Result<Session> {
+        let split = matches!(self.dock.tree, PaneTree::Split { .. });
         let save = |doc: &Document| {
-            !doc.is_preview() && (doc.browser.is_none() || session_path(doc).is_some())
+            !doc.is_preview()
+                && doc.terminal_move.is_none()
+                && (split || doc.browser.is_none() || session_path(doc).is_some())
         };
         let docs: Vec<_> = self.documents.iter().filter(|doc| save(doc)).collect();
         let saved_indices: HashMap<_, _> = docs
@@ -247,7 +266,10 @@ impl App {
                 .take(128)
                 .cloned()
                 .collect(),
-            terminal: self.terminal.saved(),
+            terminal: terminal::SavedPanel::default(),
+            terminal_tabs: Vec::new(),
+            lower_terminal_group: self.terminal.lower_group,
+            new_tabs: Vec::new(),
             git_view: self.git.open,
             window: self.fullscreen.or_else(|| window_placement(self.window)),
             fullscreen: self.fullscreen.is_some(),
@@ -263,6 +285,52 @@ impl App {
         };
         state.recent.reverse();
         for doc in docs {
+            let mut path = session_path(doc);
+            if let Some(view) = doc.browser.as_ref().filter(|view| view.folder().is_none()) {
+                state.new_tabs.push(state.open.len());
+                path = Some(view.base());
+            }
+            if let Some(tab) = &doc.terminal {
+                let (shell, path) = tab.saved();
+                state.terminal_tabs.push((state.open.len(), shell, path));
+                state.open.push(Entry {
+                    path: None,
+                    label: doc.label.clone(),
+                    draft: None,
+                    encoding: Encoding::default(),
+                    position: Selection::default(),
+                    scroll: Point::default(),
+                });
+                continue;
+            }
+            if let Some(view) = &doc.video {
+                let (position, scroll) = view.saved().store();
+                state.open.push(Entry {
+                    path: path.map(Path::to_owned),
+                    label: doc.label.clone(),
+                    draft: None,
+                    encoding: Encoding::default(),
+                    position,
+                    scroll,
+                });
+                continue;
+            }
+            if let Some(pdf) = doc.pdf() {
+                state.open.push(Entry {
+                    path: path.map(Path::to_owned),
+                    label: doc.label.clone(),
+                    draft: (pdf.dirty() || path.is_none_or(|path| !image_view::is_pdf(path)))
+                        .then(|| pdf.draft())
+                        .transpose()?,
+                    encoding: Encoding::default(),
+                    position: Selection {
+                        start: pdf.page(),
+                        end: pdf.page(),
+                    },
+                    scroll: Point::default(),
+                });
+                continue;
+            }
             let editor = doc.content_editor();
             let mut scroll = Point::default();
             send(editor, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
@@ -286,7 +354,7 @@ impl App {
                 Some(editor_text(editor))
             };
             state.open.push(Entry {
-                path: session_path(doc).map(Path::to_owned),
+                path: path.map(Path::to_owned),
                 label: doc.label.clone(),
                 draft,
                 encoding: doc.encoding,
@@ -301,19 +369,17 @@ impl App {
                         end: view.cursor.frame as i32,
                     },
                 ),
-                scroll: doc
-                    .cached_text
-                    .as_ref()
-                    .map_or(scroll, |cache| cache.scroll),
+                scroll: doc.audio.as_ref().map_or_else(
+                    || {
+                        doc.cached_text
+                            .as_ref()
+                            .map_or(scroll, |cache| cache.scroll)
+                    },
+                    |view| view.tab_state().volume.store(),
+                ),
             });
         }
-        let path = session_file()?;
-        fs::create_dir_all(path.parent().expect("session file has a parent"))?;
-        text::write_atomically(&path, |file| {
-            let mut writer = BufWriter::new(file);
-            state.write(&mut writer)?;
-            writer.flush()
-        })
+        Ok(state)
     }
 
     pub(super) fn restore_session(&mut self) -> bool {
@@ -338,10 +404,18 @@ impl App {
     }
 
     fn restore_session_state(&mut self, mut state: Session) -> bool {
-        let editor_panes = state
+        let mut editor_panes = state
             .editor_panes
             .take()
             .unwrap_or_else(|| EditorLayout::legacy(&state));
+        state.migrate_terminal_panel(&mut editor_panes, self.settings.terminal_dock);
+        let lower_terminal_group = state.lower_terminal_group;
+        let mut terminal_tabs: HashMap<_, _> = state
+            .terminal_tabs
+            .into_iter()
+            .map(|(index, shell, path)| (index, (shell, path)))
+            .collect();
+        let new_tabs: HashSet<_> = state.new_tabs.into_iter().collect();
         let keep_empty_tabs = editor_panes.tree.groups().len() > 1;
         if let Some(saved) = state.window {
             position_main_window(self.window, saved);
@@ -367,9 +441,77 @@ impl App {
         let mut index_map = Vec::new();
         let mut positions = Vec::new();
         let mut skipped = 0;
-        for entry in state.open {
+        for (saved, entry) in state.open.into_iter().enumerate() {
+            if let Some((shell, directory)) = terminal_tabs.remove(&saved) {
+                let group = editor_panes.groups.get(saved).copied().unwrap_or(0);
+                let restored = if directory.is_dir() {
+                    self.restore_terminal_tab(shell, directory, Some(entry.label), group)
+                        .ok()
+                } else {
+                    None
+                };
+                index_map.push(restored);
+                skipped += usize::from(restored.is_none());
+                continue;
+            }
+            if new_tabs.contains(&saved) {
+                let before = self.documents.len();
+                let opened = entry
+                    .path
+                    .filter(|path| path.is_dir())
+                    .or_else(|| self.root.clone())
+                    .map_or_else(std::env::current_dir, Ok)
+                    .and_then(|base| self.add_browser(base, false))
+                    .is_ok();
+                index_map.push(opened.then_some(before));
+                skipped += usize::from(!opened);
+                continue;
+            }
             if entry.path.is_none() && entry.draft.is_none() && !keep_empty_tabs {
                 index_map.push(None);
+                continue;
+            }
+            if entry.draft.is_none()
+                && let Some(path) = entry
+                    .path
+                    .as_ref()
+                    .filter(|path| video_view::supported(path))
+            {
+                let before = self.documents.len();
+                let playback = video_view::Playback::restore(entry.position, entry.scroll);
+                let opened = self
+                    .add_video_document(path.clone(), entry.label, playback, None)
+                    .is_ok();
+                index_map.push(opened.then_some(before));
+                skipped += usize::from(!opened);
+                continue;
+            }
+            let pdf_draft = entry
+                .draft
+                .as_deref()
+                .and_then(image_view::pdf::draft_bytes);
+            let pdf_path = entry
+                .path
+                .as_deref()
+                .filter(|path| entry.draft.is_none() && image_view::is_pdf(path) && path.is_file());
+            if pdf_draft.is_some() || pdf_path.is_some() {
+                let before = self.documents.len();
+                let dirty = pdf_draft.is_some();
+                let bytes = pdf_draft.unwrap_or_else(|| fs::read(pdf_path.unwrap()));
+                let opened = bytes
+                    .and_then(|bytes| {
+                        self.add_pdf_document(
+                            entry.path,
+                            entry.label,
+                            bytes,
+                            dirty,
+                            entry.position.start,
+                            None,
+                        )
+                    })
+                    .is_ok();
+                index_map.push(opened.then_some(before));
+                skipped += usize::from(!opened);
                 continue;
             }
             let audio_draft = entry
@@ -385,9 +527,12 @@ impl App {
                     Some(draft) => audio_view::read_draft(draft),
                     None => audio_view::open(audio_path.unwrap()),
                 };
-                let cursor = audio_view::Cursor {
-                    anchor: entry.position.start.max(0) as usize,
-                    frame: entry.position.end.max(0) as usize,
+                let tab = audio_view::TabState {
+                    cursor: audio_view::Cursor {
+                        anchor: entry.position.start.max(0) as usize,
+                        frame: entry.position.end.max(0) as usize,
+                    },
+                    volume: media_volume::Volume::restore(entry.scroll).unwrap_or_default(),
                 };
                 let before = self.documents.len();
                 let opened = payload
@@ -397,7 +542,8 @@ impl App {
                             entry.label,
                             wave,
                             audio_draft.is_some(),
-                            cursor,
+                            tab,
+                            None,
                         )
                     })
                     .is_ok();
@@ -434,12 +580,24 @@ impl App {
                     .filter(|path| image_view::is_raster(path))
             {
                 let before = self.documents.len();
-                let opened = self.add_raster_document(path.clone(), entry.label).is_ok();
+                let opened = self
+                    .add_raster_document(path.clone(), entry.label, None)
+                    .is_ok();
                 index_map.push(opened.then_some(before));
                 skipped += usize::from(!opened);
                 continue;
             }
             let dirty = entry.draft.is_some();
+            let disk_text = dirty.then(|| match entry.path.as_deref() {
+                Some(path) => text::read(path).ok().map(|(source, _)| {
+                    let units = source
+                        .encode_utf16()
+                        .map(|unit| if unit == 10 { 13 } else { unit })
+                        .collect();
+                    tab_cache::SavedText::from_units(units)
+                }),
+                None => Some(tab_cache::SavedText::from_units(Vec::new())),
+            });
             let payload = match (entry.draft, &entry.path) {
                 (Some(code), _) => Ok((code, entry.encoding)),
                 (None, Some(path)) if path.is_file() => text::read(path),
@@ -458,8 +616,11 @@ impl App {
             index_map.push(opened.then_some(before));
             if opened {
                 let doc = &mut self.documents[before];
-                doc.dirty = dirty;
-                send(doc.editor, EM_SETMODIFY, usize::from(dirty), 0);
+                if let Some(saved) = disk_text {
+                    doc.saved_text = saved;
+                    doc.sync_source_modified();
+                    doc.dirty = doc.modified();
+                }
                 positions.push((doc.editor, entry.position, entry.scroll));
             } else {
                 skipped += 1;
@@ -484,7 +645,8 @@ impl App {
             .filter(|path| path.is_dir())
             .and_then(|path| browser::Browser::new(self.window, path, true).ok());
         self.show_files("");
-        self.restore_terminal(state.terminal);
+        self.terminal.lower_group =
+            lower_terminal_group.filter(|&group| self.dock.tree.contains(group));
         self.layout();
         self.request_git_refresh();
         for (editor, position, scroll) in positions {
@@ -616,7 +778,7 @@ impl App {
             }
         }
         if self.detached {
-            return self.confirm_exit();
+            return self.confirm_all_documents();
         }
         match self.save_session() {
             Ok(()) => true,
@@ -625,7 +787,7 @@ impl App {
                     "ui.could.not.save.the.previous.workspace.state",
                     &[(error).to_string()],
                 )));
-                self.confirm_exit()
+                self.confirm_all_documents()
             }
         }
     }
@@ -729,6 +891,23 @@ impl Session {
                 if let Some(layout) = &self.terminal.layout {
                     writer.write_all(&[TERMINAL_LAYOUT_APPENDIX])?;
                     write_pane_tree(writer, layout)?;
+                }
+                if !self.terminal_tabs.is_empty() || self.lower_terminal_group.is_some() {
+                    writer.write_all(&[TERMINAL_TABS_APPENDIX])?;
+                    write_index(writer, self.lower_terminal_group)?;
+                    write_u32(writer, self.terminal_tabs.len())?;
+                    for (index, shell, path) in &self.terminal_tabs {
+                        write_u32(writer, *index)?;
+                        writer.write_all(&[*shell])?;
+                        write_path(writer, Some(path))?;
+                    }
+                }
+                if !self.new_tabs.is_empty() {
+                    writer.write_all(&[NEW_TABS_APPENDIX])?;
+                    write_u32(writer, self.new_tabs.len())?;
+                    for &index in &self.new_tabs {
+                        write_u32(writer, index)?;
+                    }
                 }
             }
         }
@@ -856,28 +1035,161 @@ impl Session {
             }
             self.terminal.panes.push(index);
         }
-        match read_byte(reader) {
-            Ok(TERMINAL_LAYOUT_APPENDIX) => {
-                if !(2..=terminal::MAX_SPLIT_PANES).contains(&count) {
-                    return Err(invalid());
-                }
-                let mut slots = HashSet::new();
-                let layout = read_pane_tree(
-                    reader,
-                    &mut (count * 2 - 1),
-                    &mut slots,
-                    &mut HashSet::new(),
-                )?;
-                if slots.len() != count || slots.iter().any(|&slot| slot >= count) {
-                    return Err(invalid());
-                }
-                self.terminal.layout = Some(layout);
+        let mut appendix = read_optional_byte(reader)?;
+        if appendix == Some(TERMINAL_LAYOUT_APPENDIX) {
+            if !(2..=terminal::MAX_SPLIT_PANES).contains(&count) {
+                return Err(invalid());
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
-            Err(error) => return Err(error),
+            let mut slots = HashSet::new();
+            let layout = read_pane_tree(
+                reader,
+                &mut (count * 2 - 1),
+                &mut slots,
+                &mut HashSet::new(),
+            )?;
+            if slots.len() != count || slots.iter().any(|&slot| slot >= count) {
+                return Err(invalid());
+            }
+            self.terminal.layout = Some(layout);
+            appendix = read_optional_byte(reader)?;
+        }
+        if appendix == Some(TERMINAL_TABS_APPENDIX) {
+            self.lower_terminal_group = read_index(reader)?;
+            let count = read_count(reader, self.open.len())?;
+            let mut seen = HashSet::new();
+            for _ in 0..count {
+                let index = read_u32(reader)?;
+                if index >= self.open.len() || !seen.insert(index) {
+                    return Err(invalid());
+                }
+                let shell = read_byte(reader)?;
+                let path = read_path(reader)?.ok_or_else(invalid)?;
+                self.terminal_tabs.push((index, shell, path));
+            }
+            appendix = read_optional_byte(reader)?;
+        }
+        if appendix == Some(NEW_TABS_APPENDIX) {
+            let count = read_count(reader, self.open.len())?;
+            let mut seen: HashSet<_> = self
+                .terminal_tabs
+                .iter()
+                .map(|&(index, _, _)| index)
+                .collect();
+            for _ in 0..count {
+                let index = read_u32(reader)?;
+                if index >= self.open.len() || !seen.insert(index) {
+                    return Err(invalid());
+                }
+                self.new_tabs.push(index);
+            }
         }
         Ok(())
+    }
+
+    fn migrate_terminal_panel(&mut self, editor: &mut EditorLayout, dock: text::TerminalDock) {
+        let terminal = std::mem::take(&mut self.terminal);
+        if terminal.tabs.is_empty() {
+            return;
+        }
+        let mut primary = self
+            .active
+            .and_then(|index| editor.groups.get(index).copied())
+            .unwrap_or_else(|| editor.tree.groups()[0]);
+        let old_groups = editor.tree.groups();
+        let free_groups: Vec<_> = (0..MAX_EDITOR_PANES)
+            .filter(|id| !old_groups.contains(id))
+            .collect();
+        let mut free_dividers = (0..MAX_EDITOR_PANES).filter(|&id| !editor.tree.has_divider(id));
+        let mut slot_groups = Vec::new();
+        if terminal.visible {
+            // The old dock becomes a branch of the ordinary editor layout.
+            let mut slots = terminal.panes.clone();
+            if slots.is_empty() || !slots.contains(&terminal.active) {
+                if let Some(first) = slots.first_mut() {
+                    *first = terminal.active;
+                } else {
+                    slots.push(terminal.active);
+                }
+            }
+            let count = slots.len().min(free_groups.len());
+            if count > 0 {
+                let divider = free_dividers.next().unwrap();
+                primary = free_groups[0];
+                slot_groups.extend(slots.into_iter().take(count).zip(free_groups));
+                let mut branch =
+                    if let Some(tree) = terminal.layout.filter(|_| count == terminal.panes.len()) {
+                        tree
+                    } else {
+                        let mut tree = PaneTree::new(0);
+                        for slot in 1..count {
+                            tree.split(slot - 1, slot, slot - 1, false, true);
+                        }
+                        tree
+                    };
+                branch.remap_panes(&|slot| slot_groups[slot].1);
+                branch.remap_dividers(&mut free_dividers);
+                let stacked = dock == text::TerminalDock::Bottom;
+                let after = stacked
+                    || dock == text::TerminalDock::Right
+                    || dock == text::TerminalDock::Sidebar && self.sidebar;
+                let original = std::mem::replace(&mut editor.tree, PaneTree::new(primary));
+                let (first, second) = if after {
+                    (original, branch)
+                } else {
+                    (branch, original)
+                };
+                editor.tree = PaneTree::Split {
+                    divider,
+                    stacked,
+                    ratio: if after { 66 } else { 34 },
+                    first: Box::new(first),
+                    second: Box::new(second),
+                };
+                self.lower_terminal_group = stacked.then_some(primary);
+            }
+        }
+        editor.selected.resize(
+            editor.tree.groups().into_iter().max().unwrap_or(0) + 1,
+            None,
+        );
+        let mut next_number = 0;
+        for (old, (shell, path)) in terminal.tabs.into_iter().enumerate() {
+            let index = self.open.len();
+            let assigned = slot_groups
+                .iter()
+                .find(|(saved, _)| *saved == old)
+                .map(|&(_, group)| group);
+            let group = assigned.unwrap_or(primary);
+            next_number += 1;
+            self.open.push(Entry {
+                path: None,
+                label: format!(
+                    "{} {next_number}",
+                    if shell == 1 { "CMD" } else { "PowerShell" }
+                ),
+                draft: None,
+                encoding: Encoding::default(),
+                position: Selection::default(),
+                scroll: Default::default(),
+            });
+            self.terminal_tabs.push((index, shell, path));
+            editor.groups.push(group);
+            if assigned.is_some() || editor.selected[group].is_none() {
+                editor.selected[group] = Some(index);
+            }
+            if (terminal.visible || self.active.is_none()) && old == terminal.active {
+                self.active = Some(index);
+                editor.selected[group] = Some(index);
+            }
+        }
+    }
+}
+
+fn read_optional_byte(reader: &mut impl Read) -> io::Result<Option<u8>> {
+    match read_byte(reader) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -1042,6 +1354,61 @@ fn read_paths(reader: &mut impl Read) -> io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_pane_session_restores_terminal_name_and_order() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerMixedTerminalSessionTest";
+        setup(class, window_proc)?;
+        chrome::register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        app.terminal_command(terminal::NEW_CMD)?;
+        assert!(app.documents[0].browser.is_some());
+        assert_eq!(app.untitled, 0);
+        let lower = app.active_group();
+        let terminal = app.active.unwrap();
+        let directory = app.documents[terminal]
+            .terminal
+            .as_ref()
+            .unwrap()
+            .directory()
+            .to_owned();
+        app.documents[terminal].label = "Build 콘솔".into();
+        app.new_document()?;
+        let file = app.active.unwrap();
+        let label = app.documents[file].label.clone();
+        let state = app.session_snapshot()?;
+        let mut bytes = Vec::new();
+        state.write(&mut bytes)?;
+        let restored_window = main_window(class)?;
+        let mut restored = App::new(restored_window)?;
+        restored.restore_session_state(Session::read(&mut bytes.as_slice())?);
+        assert_eq!(restored.editor_groups(), [0, lower]);
+        assert!(restored.documents[0].browser.is_some());
+        assert_eq!(restored.terminal.lower_group, Some(lower));
+        assert_eq!(restored.active, Some(file));
+        assert_eq!(restored.documents[file].label, label);
+        assert_eq!(restored.documents[terminal].group, lower);
+        assert_eq!(restored.documents[terminal].label, "Build 콘솔");
+        assert_eq!(
+            restored.documents[terminal]
+                .terminal
+                .as_ref()
+                .unwrap()
+                .saved(),
+            (1, directory)
+        );
+        assert!(!is_shown(restored.documents[terminal].editor));
+        restored.activate(terminal, true);
+        assert!(is_shown(restored.documents[terminal].editor));
+        unsafe {
+            DestroyWindow(window);
+            DestroyWindow(restored_window);
+        }
+        Ok(())
+    }
     #[test]
     fn preserves_editor_and_explorer_split_sizes() {
         let session = Session {

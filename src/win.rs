@@ -5,7 +5,7 @@ use std::{
     io,
     mem::{size_of, zeroed},
     os::windows::ffi::{OsStrExt, OsStringExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 
@@ -33,6 +33,8 @@ pub const WM_CTLCOLORLISTBOX: u32 = 0x0134;
 pub const WM_CTLCOLORBTN: u32 = 0x0135;
 pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
 pub const WM_DROPFILES: u32 = 0x0233;
+pub const WM_ENTERSIZEMOVE: u32 = 0x0231;
+pub const WM_EXITSIZEMOVE: u32 = 0x0232;
 pub const WM_SETTINGCHANGE: u32 = 0x001a;
 pub const WM_DPICHANGED: u32 = 0x02e0;
 pub const WM_PAINT: u32 = 0x000f;
@@ -41,6 +43,7 @@ pub const WM_NCPAINT: u32 = 0x0085;
 pub const WM_NCMOUSEMOVE: u32 = 0x00a0;
 pub const WM_NCLBUTTONDOWN: u32 = 0x00a1;
 pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_CONTEXTMENU: u32 = 0x007b;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_SYSKEYUP: u32 = 0x0105;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
@@ -48,6 +51,7 @@ pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_MOUSEWHEEL: u32 = 0x020a;
@@ -68,6 +72,7 @@ pub const ES_NOHIDESEL: u32 = 0x0100;
 pub const ES_WANTRETURN: u32 = 0x1000;
 pub const ES_DISABLENOSCROLL: u32 = 0x2000;
 pub const BS_OWNERDRAW: u32 = 0x000b;
+pub const BS_NOTIFY: u32 = 0x4000;
 pub const BM_GETSTATE: u32 = 0x00f2;
 pub const LBS_NOTIFY: u32 = 0x0001;
 pub const LBS_OWNERDRAWFIXED: u32 = 0x0010;
@@ -124,7 +129,7 @@ pub const LB_SETITEMHEIGHT: u32 = 0x01a0;
 pub const LB_GETITEMHEIGHT: u32 = 0x01a1;
 pub const LB_SETITEMDATA: u32 = 0x019a;
 pub const LB_GETITEMDATA: u32 = 0x0199;
-const LB_SETSEL: u32 = 0x0185;
+pub const LB_SETSEL: u32 = 0x0185;
 const LB_GETSELCOUNT: u32 = 0x0190;
 const LB_GETSELITEMS: u32 = 0x0191;
 const LB_SETCARETINDEX: u32 = 0x019e;
@@ -321,7 +326,9 @@ struct TextDocumentVtable {
     query: unsafe extern "system" fn(*mut TextDocument, *const Guid, *mut *mut TextDocument) -> i32,
     add_ref: usize,
     release: unsafe extern "system" fn(*mut TextDocument) -> u32,
-    before_freeze: [usize; 15],
+    before_default_tab_stop: [usize; 11],
+    set_default_tab_stop: unsafe extern "system" fn(*mut TextDocument, f32) -> i32,
+    before_freeze: [usize; 3],
     freeze: unsafe extern "system" fn(*mut TextDocument, *mut i32) -> i32,
     unfreeze: unsafe extern "system" fn(*mut TextDocument, *mut i32) -> i32,
     before_undo: [usize; 2],
@@ -569,6 +576,10 @@ pub struct FormattingPause {
 }
 
 impl FormattingPause {
+    pub fn set_tab_width(&self, points: f32) {
+        unsafe { ((*(*self.document).vtable).set_default_tab_stop)(self.document, points) };
+    }
+
     pub fn text_gap(&self, start: i32, end: i32, paragraph: bool) -> Option<TextGap> {
         let range = unsafe { anchored_range(self.document, start, end)? };
         Some(TextGap { range, paragraph })
@@ -728,6 +739,7 @@ unsafe extern "system" {
     fn EnableWindow(window: Handle, enabled: i32) -> i32;
     pub fn IsWindowEnabled(window: Handle) -> i32;
     pub fn GetParent(window: Handle) -> Handle;
+    pub fn SetParent(window: Handle, parent: Handle) -> Handle;
     pub fn SetCapture(window: Handle) -> Handle;
     pub fn ReleaseCapture() -> i32;
     pub fn PostMessageW(window: Handle, message: u32, wp: usize, lp: isize) -> i32;
@@ -1082,49 +1094,6 @@ unsafe extern "system" {
     fn CommDlgExtendedError() -> u32;
 }
 
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn CreatePopupMenu() -> Handle;
-    fn AppendMenuW(menu: Handle, flags: u32, id: usize, label: *const u16) -> i32;
-    fn TrackPopupMenuEx(
-        menu: Handle,
-        flags: u32,
-        x: i32,
-        y: i32,
-        owner: Handle,
-        parameters: *const c_void,
-    ) -> i32;
-    fn DestroyMenu(menu: Handle) -> i32;
-}
-
-pub fn choose_popup_item(
-    owner: Handle,
-    point: Point,
-    rows: &[(&str, bool)],
-) -> io::Result<Option<usize>> {
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let result = (|| {
-            for (index, &(label, checked)) in rows.iter().enumerate() {
-                let flags = if checked { 0x0008 } else { 0 }; // MF_CHECKED
-                if AppendMenuW(menu, flags, index + 1, wide(label).as_ptr()) == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            // TPM_RETURNCMD | TPM_NONOTIFY
-            let id = TrackPopupMenuEx(menu, 0x0180, point.x, point.y, owner, null());
-            Ok((id > 0)
-                .then(|| (id - 1) as usize)
-                .filter(|&index| index < rows.len()))
-        })();
-        DestroyMenu(menu);
-        result
-    }
-}
-
 #[link(name = "shell32")]
 unsafe extern "system" {
     pub fn DragAcceptFiles(window: Handle, accept: i32);
@@ -1144,6 +1113,19 @@ unsafe extern "system" {
         context: *mut c_void,
         interface: *const Guid,
         item: *mut *mut ShellItem,
+    ) -> i32;
+    fn SHParseDisplayName(
+        name: *const u16,
+        context: *mut c_void,
+        item: *mut *mut c_void,
+        attributes: u32,
+        found_attributes: *mut u32,
+    ) -> i32;
+    fn SHOpenFolderAndSelectItems(
+        folder: *const c_void,
+        count: u32,
+        items: *const *const c_void,
+        flags: u32,
     ) -> i32;
 }
 
@@ -1406,12 +1388,7 @@ pub fn tooltip_colors(tooltip: Handle, background: u32, foreground: u32) {
 
 pub struct Tooltips {
     window: Handle,
-    labels: RefCell<HashMap<(Handle, Option<usize>), TooltipEntry>>,
-}
-
-struct TooltipEntry {
-    text: Vec<u16>,
-    rect: Option<Rect>,
+    labels: RefCell<HashMap<Handle, Vec<u16>>>,
 }
 
 impl Tooltips {
@@ -1427,65 +1404,28 @@ impl Tooltips {
     }
 
     pub fn control(&self, control: Handle, label: &str) {
-        self.set(control, None, label);
-    }
-
-    pub fn region(&self, control: Handle, id: usize, rect: Rect, label: &str) {
-        self.set(control, Some((id, rect)), label);
-    }
-
-    fn set(&self, control: Handle, region: Option<(usize, Rect)>, label: &str) {
         if self.window == 0 {
             return;
         }
-        let key = (control, region.map(|(id, _)| id));
-        let rect = region.map(|(_, rect)| rect);
         let mut labels = self.labels.borrow_mut();
-        let previous = labels.get(&key);
-        let text_changed = previous.is_none_or(|entry| {
-            !label
-                .encode_utf16()
-                .chain([0])
-                .eq(entry.text.iter().copied())
-        });
-        let moved = previous.is_some_and(|entry| entry.rect != rect);
-        if !text_changed && !moved {
+        let previous = labels.get(&control);
+        if previous.is_some_and(|text| label.encode_utf16().chain([0]).eq(text.iter().copied())) {
             return;
         }
-        let replacement = text_changed.then(|| wide(label));
-        let text = replacement
-            .as_ref()
-            .or_else(|| previous.map(|entry| &entry.text))
-            .expect("tooltip label");
+        let text = wide(label);
         let info = ToolInfo {
             size: size_of::<ToolInfo>() as u32,
-            flags: 0x10 | u32::from(region.is_none()), // TTF_SUBCLASS | TTF_IDISHWND (for whole controls)
-            owner: if region.is_some() {
-                control
-            } else {
-                unsafe { GetParent(control) }
-            },
-            tool: region.map_or(control as usize, |(id, _)| id),
-            rect: rect.unwrap_or_default(),
+            flags: 0x11, // TTF_SUBCLASS | TTF_IDISHWND
+            owner: unsafe { GetParent(control) },
+            tool: control as usize,
+            rect: Rect::default(),
             instance: 0,
             text: text.as_ptr(),
             data: 0,
         };
-        if previous.is_none() {
-            send(self.window, 0x0432, 0, &info as *const _ as isize); // TTM_ADDTOOLW
-        } else {
-            if moved {
-                send(self.window, 0x0434, 0, &info as *const _ as isize); // TTM_NEWTOOLRECTW
-            }
-            if text_changed {
-                send(self.window, 0x0439, 0, &info as *const _ as isize); // TTM_UPDATETIPTEXTW
-            }
-        }
-        if let Some(text) = replacement {
-            labels.insert(key, TooltipEntry { text, rect });
-        } else if let Some(entry) = labels.get_mut(&key) {
-            entry.rect = rect;
-        }
+        let message = if previous.is_some() { 0x0439 } else { 0x0432 };
+        send(self.window, message, 0, &info as *const _ as isize);
+        labels.insert(control, text);
     }
 }
 
@@ -1682,22 +1622,33 @@ pub fn batch_child_layout(parent: Handle, layout: impl FnOnce()) {
     });
     layout();
     let placements = CHILD_LAYOUT.with_borrow_mut(|slot| slot.take().unwrap().placements);
+    let mut exposed: Option<Rect> = None;
     let changed: Vec<_> = placements
         .into_iter()
         .filter_map(|placement| {
             let window = placement.window;
             let mut flags = SWP_NOACTIVATE | SWP_DEFERERASE;
-            let rect = placement
-                .rect
-                .filter(|rect| *rect != relative_rect(window, parent));
+            let old = (placement.rect.is_some() || placement.visible == Some(false))
+                .then(|| relative_rect(window, parent));
+            let rect = placement.rect.filter(|rect| Some(*rect) != old);
             if rect.is_none() {
                 flags |= SWP_NOSIZE | SWP_NOMOVE;
             } else {
                 flags |= SWP_NOCOPYBITS;
             }
-            let visible = placement
-                .visible
-                .filter(|&visible| visible != is_shown(window));
+            let was_visible = (placement.visible.is_some() || rect.is_some()) && is_shown(window);
+            let visible = placement.visible.filter(|&visible| visible != was_visible);
+            if let Some(old) = old
+                && (rect.is_some() || visible == Some(false))
+                && was_visible
+            {
+                exposed = Some(exposed.map_or(old, |area| Rect {
+                    left: area.left.min(old.left),
+                    top: area.top.min(old.top),
+                    right: area.right.max(old.right),
+                    bottom: area.bottom.max(old.bottom),
+                }));
+            }
             if let Some(visible) = visible {
                 flags |= if visible {
                     SWP_SHOWWINDOW
@@ -1748,6 +1699,9 @@ pub fn batch_child_layout(parent: Handle, layout: impl FnOnce()) {
                 );
             }
         }
+    }
+    if let Some(exposed) = exposed {
+        repaint_rect(parent, exposed);
     }
 }
 
@@ -1869,6 +1823,10 @@ fn paint_region(window: Handle, draw: impl FnOnce(Handle, Rect, Rect)) {
     unsafe {
         EndPaint(window, &context);
     }
+}
+
+pub fn paint_client(window: Handle, draw: impl FnOnce(Handle, Rect)) {
+    paint_region(window, |dc, area, _| draw(dc, area));
 }
 
 pub fn buffered_paint(window: Handle, draw: impl FnOnce(Handle, Rect)) {
@@ -2122,6 +2080,58 @@ pub fn editor_range(window: Handle, start: i32, end: i32) -> String {
     String::from_utf16_lossy(&buffer[..read.min(buffer.len() - 1)]).replace('\r', "\n")
 }
 
+pub fn editor_matches(window: Handle, saved: &[u16]) -> bool {
+    if editor_size(window) != saved.len() {
+        return false;
+    }
+    const CHUNK: usize = 2048;
+    let mut buffer = [0u16; CHUNK + 2];
+    let mut start = 0;
+    while start < saved.len() {
+        let mut end = (start + CHUNK).min(saved.len());
+        if end < saved.len() && utf16_pair(saved[end - 1], saved[end]) {
+            end += 1;
+        }
+        let expected = &saved[start..end];
+        let read = read_editor_range(window, start as i32, end as i32, &mut buffer);
+        if read != expected.len() || buffer[..read] != *expected {
+            return false;
+        }
+        start = end;
+    }
+    true
+}
+
+fn utf16_pair(high: u16, low: u16) -> bool {
+    (0xd800..=0xdbff).contains(&high) && (0xdc00..=0xdfff).contains(&low)
+}
+
+pub fn visit_editor_utf16(
+    window: Handle,
+    mut visit: impl FnMut(&[u16]) -> io::Result<()>,
+) -> io::Result<()> {
+    const CHUNK: usize = 4096;
+    let size = editor_size(window);
+    let mut buffer = [0u16; CHUNK + 2];
+    let mut offset = 0;
+    while offset < size {
+        // Read one extra unit so Rich Edit receives the whole character at this boundary.
+        let limit = (offset + CHUNK + 1).min(size);
+        let read = read_editor_range(window, offset as i32, limit as i32, &mut buffer);
+        if read != limit - offset {
+            return Err(io::Error::other("Could not read the full editor range"));
+        }
+        let count = if read > CHUNK && !utf16_pair(buffer[CHUNK - 1], buffer[CHUNK]) {
+            CHUNK
+        } else {
+            read
+        };
+        visit(&buffer[..count])?;
+        offset += count;
+    }
+    Ok(())
+}
+
 pub fn editor_line_break_before(window: Handle, position: i32) -> bool {
     let mut buffer = [0u16; 4];
     read_editor_range(window, position - 1, position, &mut buffer) > 0
@@ -2181,6 +2191,23 @@ pub fn shell_open(window: Handle, target: &OsStr) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
+    let path = wide(path.as_os_str());
+    unsafe {
+        let mut item = null_mut();
+        let result = SHParseDisplayName(path.as_ptr(), null_mut(), &mut item, 0, null_mut());
+        if result < 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        let result = SHOpenFolderAndSelectItems(item, 0, null(), 0);
+        CoTaskMemFree(item);
+        if result < 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+    }
+    Ok(())
 }
 
 pub fn open_html_file(window: Handle, path: &std::path::Path) -> io::Result<()> {
@@ -2384,6 +2411,51 @@ pub fn cell_size(window: Handle, font: Handle) -> Point {
     measure
 }
 
+pub fn editor_space_width(parent: Handle, family: &str, points: i32) -> Option<f32> {
+    let editor = child(parent, 0, "RICHEDIT50W", "", ES_MULTILINE | ES_AUTOHSCROLL).ok()?;
+    place(editor, 0, 0, 2048, 48);
+    const SAMPLE: &str = "                                x";
+    set_editor_text(editor, SAMPLE);
+    char_format(editor, 4, 0, None, Some((family, points)));
+    let x = |position| {
+        let mut point = Point::default();
+        send(
+            editor,
+            EM_POSFROMCHAR,
+            &mut point as *mut _ as usize,
+            position,
+        );
+        point.x
+    };
+    let spaces = SAMPLE.len() - 1;
+    let width = (x(spaces as isize) - x(0)) as f32 / spaces as f32;
+    unsafe { DestroyWindow(editor) };
+    (width > 0.0).then_some(width)
+}
+
+pub fn terminal_cell_metrics(window: Handle, font: Handle) -> (Point, bool) {
+    let mut size = Point { x: 0, y: 0 };
+    let mut narrowest = i32::MAX;
+    with_client_dc(window, |dc| unsafe {
+        let previous = SelectObject(dc, font);
+        for ch in u16::from(b' ')..=u16::from(b'~') {
+            let mut glyph = Point::default();
+            if GetTextExtentPoint32W(dc, &ch, 1, &mut glyph) != 0 && glyph.x > 0 {
+                narrowest = narrowest.min(glyph.x);
+                size.x = size.x.max(glyph.x);
+                size.y = size.y.max(glyph.y);
+            }
+        }
+        if previous != 0 {
+            SelectObject(dc, previous);
+        }
+    });
+    if size.x == 0 {
+        return (Point { x: 8, y: 17 }, true);
+    }
+    (size, size.x == narrowest)
+}
+
 pub fn fill_color(dc: Handle, rect: Rect, color: u32) {
     const DC_BRUSH: Handle = 18;
     #[link(name = "gdi32")]
@@ -2507,6 +2579,11 @@ pub fn draw_label(dc: Handle, rect: Rect, text: &str, font: Handle, color: u32, 
     draw_wide_label(dc, rect, &text[..text.len() - 1], font, color, flags);
 }
 
+pub fn draw_terminal_text(dc: Handle, rect: Rect, text: &str, font: Handle, color: u32) {
+    let text: Vec<_> = text.encode_utf16().collect();
+    draw_wide_label(dc, rect, &text, font, color, 0x0004 | 0x0020 | 0x0800);
+}
+
 pub fn wrapped_text_height(window: Handle, text: &str, font: Handle, width: i32) -> i32 {
     let text = wide(text);
     let mut rect = Rect::from_size(0, 0, width, 0);
@@ -2608,6 +2685,21 @@ pub fn list_item_rect(list: Handle, index: usize) -> Option<Rect> {
     let mut rect = Rect::default();
     let got = send(list, 0x0198, index, &mut rect as *mut _ as isize);
     (got >= 0).then_some(rect)
+}
+
+pub fn reveal_list_row(list: Handle, row: usize) {
+    let height = bounds(list).height();
+    if let Some(item) = list_item_rect(list, row)
+        && (item.top < 0 || item.bottom > height)
+    {
+        let visible = (height / item.height().max(1)).max(1) as usize;
+        let top = if item.top < 0 {
+            row
+        } else {
+            (row + 1).saturating_sub(visible)
+        };
+        send(list, LB_SETTOPINDEX, top, 0);
+    }
 }
 
 pub fn list_caret(list: Handle) -> Option<usize> {
@@ -3015,7 +3107,7 @@ pub fn editor_size(window: Handle) -> usize {
     send(window, 0x0400 + 95, &length as *const _ as usize, 0).max(0) as usize
 }
 
-pub fn editor_text(window: Handle) -> String {
+pub fn editor_utf16(window: Handle) -> Vec<u16> {
     let count = editor_size(window) + 1;
     let mut bytes = vec![0u16; count];
     let info = GetText {
@@ -3032,7 +3124,12 @@ pub fn editor_text(window: Handle) -> String {
         bytes.as_mut_ptr() as isize,
     )
     .max(0) as usize;
-    String::from_utf16_lossy(&bytes[..written.min(count)]).replace('\r', "\n")
+    bytes.truncate(written.min(count));
+    bytes
+}
+
+pub fn editor_text(window: Handle) -> String {
+    String::from_utf16_lossy(&editor_utf16(window)).replace('\r', "\n")
 }
 
 pub fn replace_selection(window: Handle, value: &str) {

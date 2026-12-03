@@ -3,10 +3,14 @@ use resvg::{tiny_skia, usvg};
 use std::sync::LazyLock;
 
 mod edit;
+pub(super) mod pdf;
 pub(super) mod picker;
+mod snap;
 mod svg_edit;
+mod text_insert;
 mod tools;
 
+pub(super) use edit::valid_raster_size;
 pub(super) use edit::{Raster, blank_file, is_draft, read_draft, writable_format};
 pub(super) use picker::{key as picker_key, refresh as refresh_picker};
 
@@ -14,11 +18,18 @@ const CLASS: &str = "MakerImageView";
 pub(super) const SURFACE: usize = 407;
 pub(super) const READY: u32 = 0x8052;
 const SVG_MAX_RENDER_SIDE: f64 = 2048.0;
+const RASTER_OVERVIEW_SIDE: u32 = 1024;
+const TILE_MARGIN: i32 = 96;
 const SVG_SOURCE_LIMIT: usize = 8 * 1024 * 1024;
 
 pub(super) fn is_svg(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+}
+
+pub(super) fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
 }
 
 pub(super) fn is_raster(path: &Path) -> bool {
@@ -44,6 +55,81 @@ struct Pixels {
     transparent: bool,
     svg_tree: Option<Arc<usvg::Tree>>,
     raster: Option<image::RgbaImage>,
+    source: Option<Arc<RasterSource>>,
+    tile: Option<TileRegion>,
+}
+
+struct RasterSource {
+    data: tab_cache::Mapped,
+    size: (i32, i32),
+}
+
+#[derive(Clone, Copy)]
+struct TileRegion {
+    area: Rect,
+    size: (i32, i32),
+}
+
+impl TileRegion {
+    fn around(view: Rect, target: Rect, size: (i32, i32), margin: i32) -> Option<Self> {
+        let visible = intersection(view, target)?;
+        let x = |x, end| screen_to_tile(x - target.left, target.width(), size.0, end);
+        let y = |y, end| screen_to_tile(y - target.top, target.height(), size.1, end);
+        Some(Self {
+            area: Rect {
+                left: x((visible.left - margin).max(target.left), false),
+                right: x((visible.right + margin).min(target.right), true),
+                top: y((visible.top - margin).max(target.top), false),
+                bottom: y((visible.bottom + margin).min(target.bottom), true),
+            },
+            size,
+        })
+    }
+
+    fn display(self, full: Rect) -> Rect {
+        let x = |x| {
+            full.left + ((i64::from(x) * i64::from(full.width())) / i64::from(self.size.0)) as i32
+        };
+        let y = |y| {
+            full.top + ((i64::from(y) * i64::from(full.height())) / i64::from(self.size.1)) as i32
+        };
+        Rect {
+            left: x(self.area.left),
+            right: x(self.area.right),
+            top: y(self.area.top),
+            bottom: y(self.area.bottom),
+        }
+    }
+}
+
+fn screen_to_tile(pixel: i32, display: i32, source: i32, round_up: bool) -> i32 {
+    let value = i64::from(pixel) * i64::from(source);
+    let rounded = value + if round_up { i64::from(display - 1) } else { 0 };
+    (rounded / i64::from(display)) as i32
+}
+
+fn intersection(left: Rect, right: Rect) -> Option<Rect> {
+    let area = Rect {
+        left: left.left.max(right.left),
+        top: left.top.max(right.top),
+        right: left.right.min(right.right),
+        bottom: left.bottom.min(right.bottom),
+    };
+    (area.width() > 0 && area.height() > 0).then_some(area)
+}
+
+struct Tile {
+    bitmap: AlphaBitmap,
+    region: TileRegion,
+    resolution: (i32, i32),
+}
+
+impl Tile {
+    fn covers(&self, view: Rect, target: Rect) -> bool {
+        let display = self.region.display(target);
+        intersection(view, target)
+            .is_some_and(|visible| intersection(visible, display) == Some(visible))
+    }
 }
 
 struct Preview {
@@ -53,6 +139,8 @@ struct Preview {
     svg_tree: Option<Arc<usvg::Tree>>,
     render_side: u32,
     thumbnail: bool,
+    source: Option<Arc<RasterSource>>,
+    tile: Option<Tile>,
 }
 
 pub(super) struct View {
@@ -65,6 +153,7 @@ pub(super) struct View {
     offset: (f64, f64),
     drag: Option<Point>,
     pub raster: Option<Raster>,
+    pub pdf: Option<pdf::Document>,
     tools: tools::Controls,
 }
 
@@ -88,6 +177,8 @@ fn raster_pixels((width, height): (u32, u32), mut bgra: Vec<u8>) -> Pixels {
         transparent,
         svg_tree: None,
         raster: None,
+        source: None,
+        tile: None,
     }
 }
 
@@ -95,12 +186,62 @@ fn decode_raster(path: PathBuf, edit: bool) -> io::Result<Pixels> {
     let image = edit::load_raster(&path)?;
     let size = image.dimensions();
     if edit {
-        let mut pixels = raster_pixels(size, image.as_raw().clone());
+        let mut pixels = raster_overview(&image);
         pixels.raster = Some(image);
+        Ok(pixels)
+    } else if size.0.max(size.1) > RASTER_OVERVIEW_SIDE
+        && let Ok(data) = tab_cache::Mapped::store(image.as_raw())
+    {
+        let mut pixels = raster_overview(&image);
+        pixels.source = Some(Arc::new(RasterSource {
+            data,
+            size: (size.0 as i32, size.1 as i32),
+        }));
         Ok(pixels)
     } else {
         Ok(raster_pixels(size, image.into_raw()))
     }
+}
+
+fn raster_overview(image: &image::RgbaImage) -> Pixels {
+    let size = image.dimensions();
+    let side = size.0.max(size.1);
+    if side <= RASTER_OVERVIEW_SIDE {
+        return raster_pixels(size, image.as_raw().clone());
+    }
+    let bound = |n: u32| (n * RASTER_OVERVIEW_SIDE / side).max(1);
+    let overview = image::imageops::thumbnail(image, bound(size.0), bound(size.1));
+    let mut pixels = raster_pixels(overview.dimensions(), overview.into_raw());
+    pixels.size = (f64::from(size.0), f64::from(size.1));
+    pixels
+}
+
+fn raster_tile(bytes: &[u8], region: TileRegion, display: Rect) -> Pixels {
+    let crop = region.area;
+    let width = display.width().clamp(1, crop.width()) as usize;
+    let height = display.height().clamp(1, crop.height()) as usize;
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let sy = crop.top as usize + y * crop.height() as usize / height;
+        let row = sy * region.size.0 as usize;
+        for x in 0..width {
+            let sx = crop.left as usize + x * crop.width() as usize / width;
+            let start = (row + sx) * 4;
+            rgba.extend_from_slice(&bytes[start..start + 4]);
+        }
+    }
+    let mut pixels = raster_pixels((width as u32, height as u32), rgba);
+    pixels.tile = Some(region);
+    pixels
+}
+
+fn svg_fonts() -> &'static Arc<usvg::fontdb::Database> {
+    static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+        let mut fonts = usvg::fontdb::Database::new();
+        fonts.load_system_fonts();
+        Arc::new(fonts)
+    });
+    &FONTS
 }
 
 fn parse_svg(source: &str) -> io::Result<Arc<usvg::Tree>> {
@@ -110,13 +251,8 @@ fn parse_svg(source: &str) -> io::Result<Arc<usvg::Tree>> {
             "SVG source exceeds 8 MiB",
         ));
     }
-    static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-        let mut fonts = usvg::fontdb::Database::new();
-        fonts.load_system_fonts();
-        Arc::new(fonts)
-    });
     let options = usvg::Options {
-        fontdb: Arc::clone(&FONTS),
+        fontdb: Arc::clone(svg_fonts()),
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
             resolve_string: Box::new(|_, _| None),
@@ -140,7 +276,20 @@ fn render_svg(tree: Arc<usvg::Tree>, render_side: u32) -> io::Result<Pixels> {
     let scale = f64::from(render_side) / width.max(height);
     let pixel_width = (width * scale).round().max(1.0) as u32;
     let pixel_height = (height * scale).round().max(1.0) as u32;
-    let mut pixmap = tiny_skia::Pixmap::new(pixel_width, pixel_height)
+    svg_pixels(tree, (pixel_width, pixel_height), None)
+}
+
+fn svg_pixels(
+    tree: Arc<usvg::Tree>,
+    (pixel_width, pixel_height): (u32, u32),
+    tile: Option<TileRegion>,
+) -> io::Result<Pixels> {
+    let (width, height) = svg_size(&tree);
+    let crop = tile.map_or(
+        Rect::from_size(0, 0, pixel_width as i32, pixel_height as i32),
+        |tile| tile.area,
+    );
+    let mut pixmap = tiny_skia::Pixmap::new(crop.width() as u32, crop.height() as u32)
         .ok_or_else(|| io::Error::other("Could not allocate SVG preview"))?;
     let (sx, sy) = (
         (f64::from(pixel_width) / width) as f32,
@@ -152,7 +301,8 @@ fn render_svg(tree: Arc<usvg::Tree>, render_side: u32) -> io::Result<Pixels> {
             "Invalid SVG size",
         ));
     }
-    let transform = tiny_skia::Transform::from_scale(sx, sy);
+    let transform =
+        tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, -crop.left as f32, -crop.top as f32);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     let mut bgra = pixmap.take();
     let mut transparent = false;
@@ -161,13 +311,15 @@ fn render_svg(tree: Arc<usvg::Tree>, render_side: u32) -> io::Result<Pixels> {
         pixel.swap(0, 2);
     }
     Ok(Pixels {
-        width: pixel_width as i32,
-        height: pixel_height as i32,
+        width: crop.width(),
+        height: crop.height(),
         size: (width, height),
         bgra,
         transparent,
         svg_tree: Some(tree),
         raster: None,
+        source: None,
+        tile,
     })
 }
 
@@ -198,6 +350,16 @@ impl Viewport {
 }
 
 impl View {
+    pub fn pdf(parent: Handle, bytes: Vec<u8>, dirty: bool, page: i32) -> io::Result<Self> {
+        let mut document = pdf::Document::open(bytes, dirty, page)?;
+        let pixels = document.render()?;
+        let mut view = Self::new(parent, false)?;
+        view.pdf = Some(document);
+        view.tools.open_pdf();
+        view.set_preview(pixels)?;
+        Ok(view)
+    }
+
     pub fn raster(parent: Handle) -> io::Result<Self> {
         Self::new(parent, false)
     }
@@ -240,6 +402,7 @@ impl View {
             offset: (0.0, 0.0),
             drag: None,
             raster: None,
+            pdf: None,
             tools: tools::Controls::default(),
         })
     }
@@ -262,13 +425,11 @@ impl View {
         Ok(())
     }
 
-    fn update_svg(&mut self, editor: Handle, area: Rect, dpi: i32) {
-        if !self.svg
-            || self.pending.is_some()
-            || self.failed
-            || area.width() == 0
-            || area.height() == 0
-        {
+    fn update_preview(&mut self, editor: Handle, area: Rect, dpi: i32) {
+        if self.pending.is_some() || self.failed || area.width() == 0 || area.height() == 0 {
+            return;
+        }
+        if self.update_tile(area, dpi) || !self.svg {
             return;
         }
         let viewport = self.viewport(area, dpi);
@@ -300,6 +461,58 @@ impl View {
         self.failed = result.is_err();
     }
 
+    fn update_tile(&mut self, area: Rect, dpi: i32) -> bool {
+        let Some(preview) = self.preview.as_ref().filter(|preview| !preview.thumbnail) else {
+            return false;
+        };
+        let target = self.image_rect(area, preview.size, dpi);
+        let display_side = target.width().max(target.height());
+        let basis = if self.svg {
+            if preview.svg_tree.is_none() || display_side <= SVG_MAX_RENDER_SIDE as i32 {
+                return false;
+            }
+            (target.width(), target.height())
+        } else {
+            if display_side <= preview.render_side as i32 {
+                return false;
+            }
+            let size = (preview.size.0 as i32, preview.size.1 as i32);
+            if size.0.max(size.1) <= preview.render_side as i32 {
+                return false;
+            }
+            size
+        };
+        if preview.tile.as_ref().is_some_and(|tile| {
+            if !tile.covers(area, target) {
+                return false;
+            }
+            let display = tile.region.display(target);
+            let needed = |side: i32, source| if self.svg { side } else { side.min(source) };
+            tile.resolution.0 * 9 / 8 >= needed(display.width(), tile.region.area.width())
+                && tile.resolution.1 * 9 / 8 >= needed(display.height(), tile.region.area.height())
+        }) {
+            return true;
+        }
+        let Some(region) = TileRegion::around(area, target, basis, TILE_MARGIN) else {
+            return false;
+        };
+        let display = region.display(target);
+        let result = if let Some(tree) = preview.svg_tree.clone() {
+            self.queue_render(move || {
+                svg_pixels(tree, (basis.0 as u32, basis.1 as u32), Some(region))
+            })
+        } else if let Some(source) = preview.source.clone() {
+            debug_assert_eq!(source.size, basis);
+            self.queue_render(move || Ok(raster_tile(source.data.bytes(), region, display)))
+        } else if let Some(raster) = &self.raster {
+            self.set_preview(raster_tile(raster.pixels.as_raw(), region, display))
+        } else {
+            return false;
+        };
+        self.failed = result.is_err();
+        true
+    }
+
     fn receive(&mut self) {
         let Some(receiver) = &self.pending else {
             return;
@@ -326,6 +539,16 @@ impl View {
 
     fn set_preview(&mut self, pixels: Pixels) -> io::Result<()> {
         let bitmap = AlphaBitmap::new(pixels.width, pixels.height, &pixels.bgra)?;
+        if let Some(region) = pixels.tile {
+            if let Some(preview) = self.preview.as_mut() {
+                preview.tile = Some(Tile {
+                    bitmap,
+                    region,
+                    resolution: (pixels.width, pixels.height),
+                });
+            }
+            return Ok(());
+        }
         self.preview = Some(Preview {
             bitmap,
             size: pixels.size,
@@ -333,7 +556,10 @@ impl View {
             svg_tree: pixels.svg_tree,
             render_side: pixels.width.max(pixels.height) as u32,
             thumbnail: false,
+            source: pixels.source,
+            tile: None,
         });
+        self.tools.invalidate_objects();
         Ok(())
     }
 
@@ -341,16 +567,15 @@ impl View {
         let Some(raster) = &self.raster else {
             return Ok(());
         };
-        self.set_preview(raster_pixels(
-            raster.pixels.dimensions(),
-            raster.pixels.as_raw().clone(),
-        ))?;
+        self.set_preview(raster_overview(&raster.pixels))?;
+        let dpi = PAINT.get().map_or(96, |paint| paint.dpi);
+        self.update_tile(self.canvas(bounds(self.surface), dpi), dpi);
         repaint(self.surface);
         Ok(())
     }
 
     fn prepare_raster(&mut self, path: Option<&Path>) {
-        if self.svg || self.pending.is_some() || self.failed {
+        if self.svg || self.pdf.is_some() || self.pending.is_some() || self.failed {
             return;
         }
         let rebuild = self
@@ -372,7 +597,14 @@ impl View {
         }
     }
 
-    fn layout(&mut self, editor: Handle, path: Option<&Path>, area: Option<Rect>, dpi: i32) {
+    fn layout(
+        &mut self,
+        editor: Handle,
+        path: Option<&Path>,
+        area: Option<Rect>,
+        dpi: i32,
+        resizing: bool,
+    ) {
         let area = area.filter(|rect| rect.width() > 0 && rect.height() > 0);
         if let Some(rect) = area {
             place(
@@ -382,19 +614,26 @@ impl View {
                 rect.width(),
                 rect.height(),
             );
-            if self.svg {
-                self.update_svg(editor, self.canvas(rect, dpi), dpi);
-            } else {
-                self.prepare_raster(path);
+            if !resizing {
+                if !self.svg {
+                    self.prepare_raster(path);
+                }
+                self.update_preview(editor, self.canvas(rect, dpi), dpi);
+                repaint(self.surface);
             }
-            repaint(self.surface);
         } else {
-            if let Some(preview) = self.preview.as_mut().filter(|preview| !preview.thumbnail) {
+            if let Some(preview) = self
+                .preview
+                .as_mut()
+                .filter(|preview| !preview.thumbnail && self.pdf.is_none())
+            {
                 if let Ok(bitmap) = preview.bitmap.thumbnail() {
                     preview.bitmap = bitmap;
                     preview.thumbnail = true;
                     preview.render_side = (preview.render_side / 2).max(1);
                     preview.svg_tree = None;
+                    preview.source = None;
+                    preview.tile = None;
                 } else {
                     self.preview = None;
                 }
@@ -402,7 +641,13 @@ impl View {
             self.failed = false;
             self.drag = None;
             self.tools.gesture = None;
+            self.tools.clear_guides();
+            self.tools.clear_curve_hover();
+            self.tools.clear_text_hover();
+            self.tools.clear_element_hover();
+            self.tools.dismiss_shape_menu();
             self.tools.selection_drag = None;
+            self.tools.cancel_selection_resize();
             if self
                 .raster
                 .as_ref()
@@ -492,6 +737,16 @@ impl View {
         };
         let (width, height) = preview.size;
         let (scale, _) = self.geometry(self.canvas(bounds(self.surface), dpi), preview.size, dpi);
+        if let Some(pdf) = &self.pdf {
+            return i18n::message(
+                "pdf.page.status",
+                &[
+                    (pdf.page() + 1).to_string(),
+                    pdf.pages().to_string(),
+                    format!("{:.0}", scale * 100.0),
+                ],
+            );
+        }
         format!("{width:.0} × {height:.0}   ·   {:.0}%", scale * 100.0)
     }
 
@@ -499,6 +754,7 @@ impl View {
         let canvas = self.canvas(area, palette.dpi);
         self.paint_canvas(dc, canvas, palette);
         self.paint_tools(dc, area, palette);
+        self.paint_shape_menu(dc, area, palette);
     }
 
     fn paint_canvas(&self, dc: Handle, area: Rect, palette: Paint) {
@@ -515,10 +771,27 @@ impl View {
         if preview.transparent {
             checkerboard(dc, area, target, palette);
         }
-        preview.bitmap.draw(dc, target);
+        with_clip(dc, area, || {
+            if let Some(tile) = preview
+                .tile
+                .as_ref()
+                .filter(|tile| tile.covers(area, target))
+            {
+                tile.bitmap.draw(dc, tile.region.display(target));
+            } else {
+                preview.bitmap.draw(dc, target);
+            }
+        });
+        self.paint_raster_resize(dc, area, target, preview.size, palette);
         self.paint_insertion(dc, area, target, preview.size, palette);
+        self.paint_text_insertion(dc, area, target, preview.size);
         self.paint_gesture(dc, area, target, preview.size);
         self.paint_selection(dc, area, target, preview.size);
+        self.paint_svg_selection(dc, area, target, preview.size, palette);
+        self.paint_pdf_selection(dc, area, target, preview.size);
+        self.paint_curve_points(dc, area, target, preview.size, palette);
+        self.paint_alignment(dc, area, target, preview.size, palette);
+        self.paint_selection_handles(dc, area, target, preview.size, palette);
     }
 
     fn image_rect(&self, area: Rect, size: edit::Position, dpi: i32) -> Rect {
@@ -590,7 +863,7 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
                 event(view, Point::packed(lp), wp, dpi);
                 repaint(window);
                 if status_changed {
-                    view.update_svg(editor, view.canvas(bounds(window), dpi), dpi);
+                    view.update_preview(editor, view.canvas(bounds(window), dpi), dpi);
                     app.update_image_status();
                 }
             }
@@ -615,8 +888,32 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
             }
         }
         WM_ERASEBKGND => return 1,
+        WM_SETCURSOR if lp as u16 == 1 => {
+            let resize_cursor = cursor_position().and_then(|point| {
+                with_app(|app| {
+                    let dpi = app.dpi;
+                    let (_, view) = app.image_for(window)?;
+                    view.selection_resize_cursor(map_point(0, window, point), dpi)
+                })
+                .flatten()
+            });
+            if let Some(id) = resize_cursor {
+                cursor(id);
+                return 1;
+            }
+            return unsafe { DefWindowProcW(window, message, wp, lp) };
+        }
         WM_SETFOCUS => {
             with_app(|app| app.focus_image(window));
+        }
+        WM_KILLFOCUS => {
+            with_app(|app| {
+                if let Some((_, view)) = app.image_for(window)
+                    && view.tools.dismiss_shape_menu()
+                {
+                    repaint(window);
+                }
+            });
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN => {
             unsafe {
@@ -633,7 +930,7 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
                 {
                     let dpi = PAINT.get().map_or(96, |paint| paint.dpi);
                     view.reset_zoom();
-                    view.update_svg(editor, view.canvas(bounds(window), dpi), dpi);
+                    view.update_preview(editor, view.canvas(bounds(window), dpi), dpi);
                     repaint(window);
                     app.update_image_status();
                     return false;
@@ -661,7 +958,7 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
         WM_MOUSELEAVE => {
             with_app(|app| app.image_hover(window, None));
         }
-        WM_RBUTTONDOWN if with_app(|app| app.cancel_image_insert(window)).unwrap_or(false) => {
+        WM_RBUTTONDOWN if with_app(|app| app.cancel_image_edit(window)).unwrap_or(false) => {
             return 0;
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
@@ -677,6 +974,8 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
             view.drag = None;
             view.tools.gesture = None;
             view.tools.selection_drag = None;
+            view.tools.cancel_selection_resize();
+            view.tools.clear_guides();
         }),
         WM_MOUSEWHEEL => view_event(true, |view, point, wheel, dpi| {
             let delta = (wheel >> 16) as i16;
@@ -684,6 +983,7 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
             if view.canvas(bounds(view.surface), dpi).has(point)
                 && view.tools.gesture.is_none()
                 && view.tools.selection_drag.is_none()
+                && !view.tools.resizing_selection()
             {
                 view.zoom_at(point, f64::from(delta) / 120.0, dpi);
             }
@@ -735,12 +1035,11 @@ impl App {
             let doc = &mut self.documents[index];
             let view = doc.image.as_mut().unwrap();
             view.receive();
-            if is_shown(window) {
-                if view.svg {
-                    view.update_svg(doc.editor, view.canvas(bounds(window), dpi), dpi);
-                } else {
+            if is_shown(window) && !self.layout_resizing {
+                if !view.svg {
                     view.prepare_raster(doc.path.as_deref());
                 }
+                view.update_preview(doc.editor, view.canvas(bounds(window), dpi), dpi);
             }
             self.update_image_status();
         }
@@ -765,7 +1064,13 @@ impl App {
                 (self.group_document(group) == Some(index)).then(|| self.pane_content(group));
             let doc = &mut self.documents[index];
             if let Some(view) = &mut doc.image {
-                view.layout(doc.editor, doc.path.as_deref(), area, self.dpi);
+                view.layout(
+                    doc.editor,
+                    doc.path.as_deref(),
+                    area,
+                    self.dpi,
+                    self.layout_resizing,
+                );
             }
         }
     }
@@ -774,6 +1079,33 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_tiles_read_and_draw_the_visible_source_region() -> io::Result<()> {
+        let full = Rect::from_size(-180, -100, 800, 400);
+        let view = Rect::from_size(0, 0, 200, 100);
+        let raster = image::RgbaImage::from_fn(400, 200, |x, y| {
+            image::Rgba([(x % 256) as u8, y as u8, 0, 255])
+        });
+        let region = TileRegion::around(view, full, (400, 200), 20).unwrap();
+        assert!(region.area == Rect::from_size(80, 40, 120, 70));
+        let pixels = raster_tile(raster.as_raw(), region, region.display(full));
+        assert_eq!((pixels.width, pixels.height), (120, 70));
+        assert_eq!(&pixels.bgra[..4], &[0, 40, 80, 255]);
+
+        let tree = parse_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400">
+                <rect x="180" y="100" width="25" height="30" fill="red"/>
+            </svg>"#,
+        )?;
+        let region = TileRegion::around(view, full, (800, 400), 20).unwrap();
+        let pixels = svg_pixels(tree, (800, 400), Some(region))?;
+        assert_eq!((pixels.width, pixels.height), (240, 140));
+        let offset = ((21 * pixels.width + 21) * 4) as usize;
+        assert_eq!(&pixels.bgra[offset..offset + 4], &[0, 0, 255, 255]);
+        assert_eq!(&pixels.bgra[..4], &[0, 0, 0, 0]);
+        Ok(())
+    }
 
     #[test]
     fn svg_preview_renders_view_box_with_transparency() -> io::Result<()> {

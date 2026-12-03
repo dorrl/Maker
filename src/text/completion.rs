@@ -10,6 +10,7 @@ pub enum Kind {
     Builtin,
     Keyword,
     Snippet,
+    Emmet,
     Word,
 }
 
@@ -23,6 +24,7 @@ impl Kind {
             Self::Builtin => crate::i18n::text("ui.built.in"),
             Self::Keyword => crate::i18n::text("ui.keyword"),
             Self::Snippet => crate::i18n::text("ui.snippet"),
+            Self::Emmet => crate::i18n::text("ui.emmet.abbreviation"),
             Self::Word => crate::i18n::text("ui.document_2"),
         }
     }

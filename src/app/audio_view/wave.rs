@@ -25,16 +25,26 @@ pub(in crate::app) struct Wave {
     pub(super) samples: Samples,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Precision {
     Single,
     Double,
+}
+
+impl Precision {
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::Single => size_of::<f32>(),
+            Self::Double => size_of::<f64>(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum Samples {
     Single(Vec<f32>),
     Double(Vec<f64>),
+    Mapped(Arc<tab_cache::Mapped>, Precision),
 }
 
 pub(super) enum SampleSlice<'a> {
@@ -54,6 +64,7 @@ impl Samples {
         match self {
             Self::Single(_) => Precision::Single,
             Self::Double(_) => Precision::Double,
+            Self::Mapped(_, precision) => *precision,
         }
     }
 
@@ -61,6 +72,7 @@ impl Samples {
         match self {
             Self::Single(samples) => samples.len(),
             Self::Double(samples) => samples.len(),
+            Self::Mapped(data, precision) => data.bytes().len() / precision.bytes(),
         }
     }
 
@@ -73,6 +85,7 @@ impl Samples {
         match self {
             Self::Single(samples) => samples.capacity() * size_of::<f32>(),
             Self::Double(samples) => samples.capacity() * size_of::<f64>(),
+            Self::Mapped(..) => 0,
         }
     }
 
@@ -80,6 +93,10 @@ impl Samples {
         match self {
             Self::Single(samples) => f64::from(samples[index]),
             Self::Double(samples) => samples[index],
+            Self::Mapped(..) => match self.slice(index..index + 1) {
+                SampleSlice::Single(samples) => f64::from(samples[0]),
+                SampleSlice::Double(samples) => samples[0],
+            },
         }
     }
 
@@ -96,6 +113,24 @@ impl Samples {
         match self {
             Self::Single(samples) => SampleSlice::Single(&samples[range]),
             Self::Double(samples) => SampleSlice::Double(&samples[range]),
+            Self::Mapped(data, precision) => {
+                let bytes = data.bytes();
+                let len = bytes.len() / precision.bytes();
+                // The view is page-aligned and was written as this native float type.
+                // All possible bit patterns are valid for both types.
+                unsafe {
+                    match precision {
+                        Precision::Single => {
+                            let samples = std::slice::from_raw_parts(bytes.as_ptr().cast(), len);
+                            SampleSlice::Single(&samples[range])
+                        }
+                        Precision::Double => {
+                            let samples = std::slice::from_raw_parts(bytes.as_ptr().cast(), len);
+                            SampleSlice::Double(&samples[range])
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -110,12 +145,14 @@ impl Samples {
         match self {
             Self::Single(samples) => samples.into_iter().map(f64::from).collect(),
             Self::Double(samples) => samples,
+            mapped @ Self::Mapped(..) => mapped.copy_range(0..mapped.len()),
         }
     }
 
     pub fn edit(&mut self) -> &mut Vec<f64> {
-        if let Self::Single(samples) = self {
-            *self = Self::Double(std::mem::take(samples).into_iter().map(f64::from).collect());
+        if !matches!(self, Self::Double(_)) {
+            let old = std::mem::replace(self, Self::Double(Vec::new()));
+            *self = Self::Double(old.into_double());
         }
         let Self::Double(samples) = self else {
             unreachable!()
@@ -127,13 +164,31 @@ impl Samples {
         match self {
             Self::Single(samples) => file.write_all(unsafe { float_cache_bytes(samples) }),
             Self::Double(samples) => write_double_samples(file, samples),
+            Self::Mapped(data, _) => file.write_all(data.bytes()),
         }
     }
 
-    pub fn read_cache(mut file: impl Read, len: usize, precision: Precision) -> io::Result<Self> {
-        match precision {
-            Precision::Single => Ok(Self::Single(unsafe { read_float_cache(&mut file, len)? })),
-            Precision::Double => Ok(Self::Double(read_double_samples(file, len)?)),
+    pub fn map(file: fs::File, len: usize, precision: Precision) -> io::Result<Self> {
+        if len == 0 {
+            return Ok(Self::with_capacity(precision, 0));
+        }
+        let mapped = tab_cache::Mapped::open(file, len * precision.bytes())?;
+        Ok(Self::Mapped(Arc::new(mapped), precision))
+    }
+
+    pub fn page(&mut self) -> io::Result<()> {
+        if self.byte_capacity() >= tab_cache::MIN_BYTES {
+            let mut file = tab_cache::file()?;
+            self.write_cache(&mut file)?;
+            *self = Self::map(file, self.len(), self.precision())?;
+        }
+        Ok(())
+    }
+
+    pub fn backing_file(&self) -> io::Result<Option<fs::File>> {
+        match self {
+            Self::Mapped(data, _) => data.backing_file().map(Some),
+            _ => Ok(None),
         }
     }
 }
@@ -365,6 +420,7 @@ impl Wave {
             match &mut samples {
                 Samples::Single(samples) => samples.extend(decoded.map(|value| value as f32)),
                 Samples::Double(samples) => samples.extend(decoded),
+                Samples::Mapped(..) => unreachable!("decoding uses an owned sample buffer"),
             }
             remaining -= count;
         }

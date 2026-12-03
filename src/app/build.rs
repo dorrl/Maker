@@ -4,14 +4,17 @@ use std::{
     process::Command, sync::atomic::AtomicU64,
 };
 
-pub(super) const FIRST: usize = 2800;
-pub(super) const LAST: usize = FIRST + MAX_EDITOR_PANES * 2 - 1;
-pub(super) const LABELS: [&str; 2] = ["ui.build", "ui.run"];
+pub(super) const FIRST: usize = 4000;
+pub(super) const LABELS: [&str; 4] = ["ui.build", "ui.run", "build.check", "build.guide"];
+pub(super) const LAST: usize = FIRST + MAX_EDITOR_PANES * LABELS.len() - 1;
+const CHECK: usize = 2;
+const GUIDE: usize = 3;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Buttons {
     build: bool,
     run: bool,
+    check: bool,
 }
 
 #[cfg(test)]
@@ -25,6 +28,7 @@ pub(super) struct Tools {
     directories: Vec<PathBuf>,
     programs: RefCell<HashMap<&'static str, Option<PathBuf>>>,
     node_typescript: OnceCell<bool>,
+    dotnet_file_apps: OnceCell<bool>,
 }
 
 impl Tools {
@@ -36,6 +40,7 @@ impl Tools {
                 .collect(),
             programs: RefCell::new(HashMap::new()),
             node_typescript: OnceCell::new(),
+            dotnet_file_apps: OnceCell::new(),
         }
     }
 
@@ -90,6 +95,22 @@ impl Tools {
             .map_or_else(Buttons::default, |target| target.buttons())
     }
 
+    fn dotnet_supports_files(&self, dotnet: &Path) -> bool {
+        *self.dotnet_file_apps.get_or_init(|| {
+            Command::new(dotnet)
+                .arg("--list-sdks")
+                .creation_flags(0x08000000)
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .filter_map(|line| line.split_once('.'))
+                            .any(|(major, _)| major.parse::<u32>().is_ok_and(|major| major >= 10))
+                })
+        })
+    }
+
     fn target(&self, path: &Path) -> Option<Target> {
         let folder = path.parent()?;
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -98,7 +119,11 @@ impl Tools {
         let commands = |build, run| {
             Some(Target {
                 directory: folder.to_owned(),
-                action: Action::Commands { build, run },
+                action: Action::Commands {
+                    build,
+                    run,
+                    check: None,
+                },
             })
         };
         let script = |name, check| {
@@ -108,10 +133,14 @@ impl Tools {
                 Some(program.arg(source)),
             )
         };
-        let native = |program, compiler| {
+        let native = |program, compiler, header| {
             Some(Target {
                 directory: folder.to_owned(),
-                action: Action::Native { program, compiler },
+                action: Action::Native {
+                    program,
+                    compiler,
+                    header,
+                },
             })
         };
         match Language::from_path(path) {
@@ -120,7 +149,8 @@ impl Tools {
                     let directory = project.parent()?;
                     let cargo = tool("cargo.exe")?;
                     let build = cargo.clone().arg("build");
-                    let run = cargo.arg("run");
+                    let run = cargo.clone().arg("run");
+                    let check = cargo.arg("check");
                     let select = |command: Invocation| {
                         if let Some((option, name)) = cargo_file_target(directory, path) {
                             command.arg(option).arg(name)
@@ -133,22 +163,24 @@ impl Tools {
                         action: Action::Commands {
                             build: Some(select(build)),
                             run: Some(select(run)),
+                            check: Some(select(check)),
                         },
                     })
                 } else {
-                    native(tool("rustc.exe")?.program, Compiler::Rust)
+                    native(self.program("rustc.exe")?, Compiler::Rust, false)
                 }
             }
             Language::C => {
-                let names = match extension.as_str() {
-                    "c" => ["gcc.exe", "clang.exe"],
-                    "cc" | "cpp" | "cxx" => ["g++.exe", "clang++.exe"],
-                    _ => return None,
+                let (cpp, header) = c_source(path)?;
+                let names = if cpp {
+                    ["g++.exe", "clang++.exe"]
+                } else {
+                    ["gcc.exe", "clang.exe"]
                 };
                 if let Some(program) = names.into_iter().find_map(|name| self.program(name)) {
-                    native(program, Compiler::Gnu)
+                    native(program, Compiler::Gnu { cpp }, header)
                 } else {
-                    native(self.program("cl.exe")?, Compiler::Msvc)
+                    native(self.program("cl.exe")?, Compiler::Msvc { cpp }, header)
                 }
             }
             Language::Go => {
@@ -170,13 +202,36 @@ impl Tools {
                 commands(Some(javac.arg(source)), run)
             }
             Language::CSharp => {
-                let project = csharp_project(folder)?;
                 let dotnet = tool("dotnet.exe")?;
+                let (directory, build, run) = if let Some(project) = csharp_project(folder).ok()? {
+                    (
+                        project.parent()?.to_owned(),
+                        dotnet.clone().arg("build").arg(&project),
+                        dotnet.arg("run").arg("--project").arg(&project),
+                    )
+                } else if self.dotnet_supports_files(&dotnet.program) {
+                    (
+                        folder.to_owned(),
+                        dotnet
+                            .clone()
+                            .arg("build")
+                            .arg(source)
+                            .arg("-p:PublishAot=false"),
+                        dotnet
+                            .arg("run")
+                            .arg("--file")
+                            .arg(source)
+                            .arg("--property:PublishAot=false"),
+                    )
+                } else {
+                    return None;
+                };
                 Some(Target {
-                    directory: project.parent()?.to_owned(),
+                    directory,
                     action: Action::Commands {
-                        build: Some(dotnet.clone().arg("build").arg(&project)),
-                        run: Some(dotnet.arg("run").arg("--project").arg(&project)),
+                        check: Some(build.clone().arg("-t:Compile")),
+                        build: Some(build),
+                        run: Some(run),
                     },
                 })
             }
@@ -242,7 +297,7 @@ fn project_file(folder: &Path, name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn csharp_project(folder: &Path) -> Option<PathBuf> {
+fn csharp_project(folder: &Path) -> Result<Option<PathBuf>, ()> {
     for directory in folder.ancestors() {
         let preferred = directory.file_name().map(|name| {
             let mut name = name.to_owned();
@@ -250,7 +305,7 @@ fn csharp_project(folder: &Path) -> Option<PathBuf> {
             directory.join(name)
         });
         if let Some(preferred) = preferred.filter(|path| path.is_file()) {
-            return Some(preferred);
+            return Ok(Some(preferred));
         }
         let Ok(entries) = fs::read_dir(directory) else {
             continue;
@@ -261,10 +316,31 @@ fn csharp_project(folder: &Path) -> Option<PathBuf> {
                 && path.is_file()
         });
         if let Some(project) = projects.next() {
-            return projects.next().is_none().then_some(project);
+            return if projects.next().is_none() {
+                Ok(Some(project))
+            } else {
+                Err(())
+            };
         }
     }
-    None
+    Ok(None)
+}
+
+pub(super) fn c_source(path: &Path) -> Option<(bool, bool)> {
+    let ext = path.extension()?.to_str()?;
+    let source_ext = ext.to_ascii_lowercase();
+    match source_ext.as_str() {
+        "c" => Some((ext == "C", false)),
+        "cpp" | "cxx" | "cc" => Some((true, false)),
+        "hpp" | "hh" | "hxx" => Some((true, true)),
+        "h" => Some((
+            ["cc", "cpp", "cxx"]
+                .iter()
+                .any(|ext| path.with_extension(ext).is_file()),
+            true,
+        )),
+        _ => None,
+    }
 }
 
 fn cargo_file_target<'a>(root: &Path, path: &'a Path) -> Option<(&'static str, &'a OsStr)> {
@@ -341,18 +417,20 @@ pub(super) fn in_directory(directory: &Path, script: &str) -> io::Result<String>
 
 enum Compiler {
     Rust,
-    Gnu,
-    Msvc,
+    Gnu { cpp: bool },
+    Msvc { cpp: bool },
 }
 
 enum Action {
     Commands {
         build: Option<Invocation>,
         run: Option<Invocation>,
+        check: Option<Invocation>,
     },
     Native {
         program: PathBuf,
         compiler: Compiler,
+        header: bool,
     },
 }
 
@@ -364,50 +442,40 @@ struct Target {
 impl Target {
     fn buttons(&self) -> Buttons {
         match &self.action {
-            Action::Commands { build, run } => Buttons {
+            Action::Commands { build, run, check } => Buttons {
                 build: build.is_some(),
                 run: run.is_some(),
+                check: check.is_some(),
             },
-            Action::Native { .. } => Buttons {
-                build: true,
-                run: true,
+            Action::Native { header, .. } => Buttons {
+                build: !header,
+                run: !header,
+                check: true,
             },
         }
     }
 
-    fn script(self, path: &Path, run: bool) -> io::Result<(PathBuf, String)> {
+    fn script(self, path: &Path, task: usize) -> io::Result<(PathBuf, String)> {
         let script = match self.action {
-            Action::Commands {
-                build,
-                run: execute,
-            } => {
-                let command = if run { execute } else { build };
-                command
-                    .ok_or_else(|| io::Error::other(i18n::text("ui.build.tool.unavailable")))?
-                    .script()?
-            }
-            Action::Native { program, compiler } => {
-                let output = build_directory()?.join("program.exe");
-                let command = Invocation::new(program);
-                let command = match compiler {
-                    Compiler::Rust => command
-                        .arg("--edition=2021")
-                        .arg("--crate-name")
-                        .arg("maker_program")
-                        .arg(path)
-                        .arg("-o")
-                        .arg(&output),
-                    Compiler::Gnu => command.arg(path).arg("-o").arg(&output),
-                    Compiler::Msvc => {
-                        let mut exe = OsString::from("/Fe:");
-                        exe.push(&output);
-                        let mut object = OsString::from("/Fo:");
-                        object.push(output.with_extension("obj"));
-                        command.arg("/nologo").arg(exe).arg(object).arg(path)
-                    }
+            Action::Commands { build, run, check } => {
+                let command = match task {
+                    CHECK => check,
+                    1 => run,
+                    _ => build,
                 };
-                let compile = command.script()?;
-                if run {
+                command.ok_or_else(unavailable)?.script()?
+            }
+            Action::Native {
+                program, compiler, ..
+            } if task == CHECK => compiler.check(program, path)?.script()?,
+            Action::Native {
+                program,
+                compiler,
+                header: false,
+            } => {
+                let output = build_directory()?.join("program.exe");
+                let compile = compiler.build(program, path, &output).script()?;
+                if task == 1 {
                     format!(
                         "{compile}; if ($?) {{ {} }}",
                         Invocation::new(output).script()?
@@ -416,8 +484,56 @@ impl Target {
                     compile
                 }
             }
+            Action::Native { .. } => return Err(unavailable()),
         };
         Ok((self.directory, script))
+    }
+}
+
+fn unavailable() -> io::Error {
+    io::Error::other(i18n::text("ui.build.tool.unavailable"))
+}
+
+impl Compiler {
+    fn command(&self, program: PathBuf) -> Invocation {
+        let command = Invocation::new(program);
+        match self {
+            Self::Rust => command
+                .arg("--edition=2021")
+                .arg("--crate-name")
+                .arg("maker_program"),
+            Self::Gnu { cpp } => command.arg("-x").arg(if *cpp { "c++" } else { "c" }),
+            Self::Msvc { cpp: true } => command.arg("/nologo").arg("/TP").arg("/EHsc"),
+            Self::Msvc { cpp: false } => command.arg("/nologo").arg("/TC"),
+        }
+    }
+
+    fn check(&self, program: PathBuf, path: &Path) -> io::Result<Invocation> {
+        let command = self.command(program);
+        let command = match self {
+            Self::Rust => command
+                .arg("--crate-type=lib")
+                .arg("--emit=metadata")
+                .arg("-o")
+                .arg(build_directory()?.join("program.rmeta")),
+            Self::Gnu { .. } => command.arg("-fsyntax-only"),
+            Self::Msvc { .. } => command.arg("/Zs"),
+        };
+        Ok(command.arg(path))
+    }
+
+    fn build(&self, program: PathBuf, path: &Path, output: &Path) -> Invocation {
+        let command = self.command(program).arg(path);
+        match self {
+            Self::Rust | Self::Gnu { .. } => command.arg("-o").arg(output),
+            Self::Msvc { .. } => {
+                let mut exe = OsString::from("/Fe:");
+                exe.push(output);
+                let mut object = OsString::from("/Fo:");
+                object.push(output.with_extension("obj"));
+                command.arg(exe).arg(object)
+            }
+        }
     }
 }
 
@@ -436,12 +552,12 @@ fn build_directory() -> io::Result<PathBuf> {
     }
 }
 
-pub(super) fn pane_buttons(window: Handle, group: usize) -> io::Result<[Handle; 2]> {
-    let mut buttons = [0; 2];
+pub(super) fn pane_buttons(window: Handle, group: usize) -> io::Result<[Handle; LABELS.len()]> {
+    let mut buttons = [0; LABELS.len()];
     for (action, (handle, label)) in buttons.iter_mut().zip(LABELS).enumerate() {
         *handle = child(
             window,
-            FIRST + group * 2 + action,
+            FIRST + group * LABELS.len() + action,
             "BUTTON",
             i18n::text(label),
             BS_OWNERDRAW | WS_TABSTOP,
@@ -455,15 +571,21 @@ impl App {
     pub(super) fn layout_build_buttons(&self, group: usize, area: Rect, visible: bool) -> i32 {
         let actions = self
             .group_document(group)
-            .map_or_else(Buttons::default, |index| {
+            .map_or([false; LABELS.len()], |index| {
                 let doc = &self.documents[index];
                 if doc.is_preview() || !doc.source_visible() {
-                    Buttons::default()
+                    [false; LABELS.len()]
                 } else {
-                    doc.build_buttons
+                    let buttons = doc.build_buttons;
+                    [
+                        buttons.build,
+                        buttons.run,
+                        buttons.check,
+                        guide::supported(doc.language),
+                    ]
                 }
             });
-        let count = i32::from(actions.build) + i32::from(actions.run);
+        let count = actions.iter().filter(|&&show| show).count() as i32;
         let margin = self.px(5).min(area.width());
         let width = (area.width() - margin)
             .checked_div(count)
@@ -473,7 +595,7 @@ impl App {
         for (handle, enabled) in self.editor_panes[group]
             .build_buttons
             .into_iter()
-            .zip([actions.build, actions.run])
+            .zip(actions)
             .rev()
         {
             let show_button = visible && enabled && width > 0;
@@ -501,7 +623,7 @@ impl App {
     }
 
     pub(super) fn run_build_action(&mut self, id: usize) -> io::Result<()> {
-        let (group, action) = ((id - FIRST) / 2, (id - FIRST) % 2);
+        let (group, action) = ((id - FIRST) / LABELS.len(), (id - FIRST) % LABELS.len());
         let Some(index) = self.group_document(group) else {
             return Ok(());
         };
@@ -509,17 +631,96 @@ impl App {
         if document.is_preview() || !document.source_visible() {
             return Ok(());
         }
+        if action == GUIDE {
+            return self.show_language_guide(index);
+        }
         let Some(path) = document.path.clone() else {
             return Ok(());
         };
-        let target = self
-            .build_tools
-            .target(&path)
-            .ok_or_else(|| io::Error::other(i18n::text("ui.build.tool.unavailable")))?;
+        let target = self.build_tools.target(&path).ok_or_else(unavailable)?;
         if send(document.editor, EM_GETMODIFY, 0, 0) != 0 && !self.save_document(index, false)? {
             return Ok(());
         }
-        let (directory, script) = target.script(&path, action == 1)?;
+        let (directory, script) = target.script(&path, action)?;
         self.open_task_terminal(directory, i18n::text(LABELS[action]), script)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_header_checks_do_not_build_or_run_an_executable() -> io::Result<()> {
+        let directory = PathBuf::from(r"C:\example project");
+        let path = directory.join("header.hpp");
+        let target = || Target {
+            directory: directory.clone(),
+            action: Action::Native {
+                program: PathBuf::from("g++.exe"),
+                compiler: Compiler::Gnu { cpp: true },
+                header: true,
+            },
+        };
+        let buttons = target().buttons();
+        assert!(buttons.check && !buttons.build && !buttons.run);
+        let (_, script) = target().script(&path, CHECK)?;
+        assert!(script.contains("'-x' 'c++' '-fsyntax-only'"));
+        assert!(script.contains(r"'C:\example project\header.hpp'"));
+        assert!(!script.contains("program.exe"));
+        assert!(target().script(&path, 1).is_err());
+
+        let msvc = Compiler::Msvc { cpp: false }.check(PathBuf::from("cl.exe"), &path)?;
+        assert!(msvc.args.contains(&OsString::from("/TC")));
+        assert!(msvc.args.contains(&OsString::from("/Zs")));
+        Ok(())
+    }
+
+    #[test]
+    fn project_and_standalone_commands_select_the_right_compiler_targets() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("Maker-targets-{}", std::process::id()));
+        let cargo_root = root.join("rust");
+        let dotnet_root = root.join("dotnet");
+        let single_root = root.join("single");
+        for folder in [&cargo_root, &dotnet_root, &single_root] {
+            fs::create_dir_all(folder)?;
+        }
+        let manifest = cargo_root.join("Cargo.toml");
+        let project = dotnet_root.join("Sample.csproj");
+        fs::write(&manifest, "")?;
+        fs::write(&project, "")?;
+
+        let tools = Tools::new();
+        for name in ["cargo.exe", "dotnet.exe"] {
+            tools
+                .programs
+                .borrow_mut()
+                .insert(name, Some(PathBuf::from(name)));
+        }
+        tools.dotnet_file_apps.set(true).unwrap();
+        let rust = cargo_root.join("examples").join("demo.rs");
+        let (cwd, check) = tools.target(&rust).unwrap().script(&rust, CHECK)?;
+        assert_eq!(cwd, cargo_root);
+        assert!(check.contains("'check' '--example' 'demo'"));
+
+        let source = dotnet_root.join("Program.cs");
+        let (cwd, check) = tools.target(&source).unwrap().script(&source, CHECK)?;
+        assert_eq!(cwd, dotnet_root);
+        assert!(check.contains("Sample.csproj") && check.contains("-t:Compile"));
+        let (_, run) = tools.target(&source).unwrap().script(&source, 1)?;
+        assert!(run.contains("'run' '--project'"));
+
+        let single = single_root.join("Standalone.cs");
+        let (_, run) = tools.target(&single).unwrap().script(&single, 1)?;
+        assert!(run.contains("'run' '--file'"));
+        let (_, build) = tools.target(&single).unwrap().script(&single, 0)?;
+        assert!(build.contains("'build'") && build.contains("Standalone.cs"));
+
+        fs::remove_file(manifest)?;
+        fs::remove_file(project)?;
+        for folder in [cargo_root, dotnet_root, single_root, root] {
+            fs::remove_dir(folder)?;
+        }
+        Ok(())
     }
 }

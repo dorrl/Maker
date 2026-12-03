@@ -122,6 +122,20 @@ impl PaneTree {
         }
     }
 
+    pub(super) fn remap_dividers(&mut self, ids: &mut impl Iterator<Item = usize>) {
+        if let Self::Split {
+            divider,
+            first,
+            second,
+            ..
+        } = self
+        {
+            *divider = ids.next().expect("each split has a free divider");
+            first.remap_dividers(ids);
+            second.remap_dividers(ids);
+        }
+    }
+
     pub fn remove(&mut self, pane: usize) -> bool {
         let Self::Split { first, second, .. } = self else {
             return false;

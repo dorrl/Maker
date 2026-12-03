@@ -3,7 +3,7 @@ mod markup;
 mod model;
 
 use super::*;
-use model::Model;
+use model::{Entry, Model};
 
 pub(super) const FIRST_MODE: usize = 3200;
 pub(super) const LAST_MODE: usize = FIRST_MODE + MAX_EDITOR_PANES * MODES.len() - 1;
@@ -172,7 +172,7 @@ impl View {
                 TREE_INPUT,
                 "EDIT",
                 "",
-                WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL,
+                WS_TABSTOP | WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
             )?;
             send(input, 0x00c5, model::MAX_INPUT, 0); // EM_SETLIMITTEXT
             for button in [expand, collapse, edit] {
@@ -255,7 +255,12 @@ impl View {
             repaint(self.pretty);
             return;
         }
-        send(self.pretty, EM_SETTARGETDEVICE, 0, 1);
+        send(
+            self.pretty,
+            EM_SETTARGETDEVICE,
+            0,
+            isize::from(!settings.wrap),
+        );
         swatches::invalidate(self.pretty);
         let font = Some((settings.font.as_str(), settings.points));
         char_format(self.pretty, 4, palette.foreground, None, font);
@@ -268,18 +273,12 @@ impl View {
         let tree = active && self.mode == ViewMode::Tree && self.data.is_some();
         let pretty = active && self.pretty_editor().is_some();
         let message = active && !tree && !pretty;
-        let editing = tree && self.editing.is_some();
         if let Some(area) = area.filter(|_| active) {
             let px = |n: i32| n * dpi / 96;
             if tree {
                 let toolbar = px(34).min(area.height());
                 let count = if self.editable { 3 } else { 2 };
                 let width = px(105).min((area.width() - px(6) * (count + 1)).max(0) / count);
-                let editor_height = if editing {
-                    px(104).min((area.height() - toolbar).max(0) / 2)
-                } else {
-                    0
-                };
                 for (index, button) in self.all.into_iter().enumerate() {
                     place(
                         button,
@@ -294,26 +293,8 @@ impl View {
                     area.left,
                     area.top + toolbar,
                     area.width(),
-                    area.height() - toolbar - editor_height,
+                    area.height() - toolbar,
                 );
-                if editing {
-                    let y = area.bottom - editor_height;
-                    let label = px(23).min(editor_height);
-                    place(
-                        self.notice,
-                        area.left + px(8),
-                        y,
-                        area.width() - px(16),
-                        label,
-                    );
-                    place(
-                        self.input,
-                        area.left + px(8),
-                        y + label,
-                        area.width() - px(16),
-                        (editor_height - label - px(4)).max(0),
-                    );
-                }
             } else if pretty {
                 place(
                     self.pretty,
@@ -334,8 +315,10 @@ impl View {
         }
         show(self.list, tree);
         show(self.pretty, pretty);
-        show(self.notice, message || editing);
-        show(self.input, editing);
+        show(self.notice, message);
+        if !tree {
+            show(self.input, false);
+        }
         for (index, button) in self.all.into_iter().enumerate() {
             show(button, tree && (index != 2 || self.editable));
         }
@@ -345,7 +328,7 @@ impl View {
         match self.mode {
             ViewMode::Raw => None,
             ViewMode::Pretty | ViewMode::Markdown => self.pretty_editor(),
-            ViewMode::Tree if self.data.is_some() => Some(if self.editing.is_some() {
+            ViewMode::Tree if self.data.is_some() => Some(if is_shown(self.input) {
                 self.input
             } else {
                 self.list
@@ -504,6 +487,70 @@ impl View {
         Some((row, *self.rows.get(row)?))
     }
 
+    fn edited_row(&self) -> Option<usize> {
+        self.rows.binary_search(&self.editing?).ok()
+    }
+
+    fn reveal_edited_row(&mut self) {
+        if self.edited_row().is_none()
+            && let Some((id, data)) = self.editing.zip(self.data.as_ref())
+        {
+            let mut parent = data.entries[id].parent;
+            while let Some(index) = parent {
+                self.open[index] = true;
+                parent = data.entries[index].parent;
+            }
+            let top = send(self.list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+            self.rebuild(Some(id), top);
+        }
+        if let Some(row) = self.edited_row() {
+            send(self.list, LB_SETCURSEL, row, 0);
+            reveal_list_row(self.list, row);
+        }
+    }
+
+    fn row_edit_rect(&self, parent: Handle, dpi: i32) -> Option<Rect> {
+        let item = list_item_rect(self.list, self.edited_row()?)?;
+        let viewport = bounds(self.list);
+        if item.top < viewport.top || item.bottom > viewport.bottom {
+            return None;
+        }
+        let entry = self.data.as_ref()?.entries.get(self.editing?)?;
+        let (_, _, value) = row_columns(item, entry, dpi);
+        let left = (value.left - 3 * dpi / 96).max(viewport.left);
+        let right = value.right.min(viewport.right);
+        if right - left < 20 * dpi / 96 {
+            return None;
+        }
+        let lines = send(self.input, EM_GETLINECOUNT, 0, 0).clamp(1, 4) as i32;
+        let height = (item.height() * lines).min(viewport.bottom - item.top) - 2;
+        let origin = map_point(
+            self.list,
+            parent,
+            Point {
+                x: left,
+                y: item.top + 1,
+            },
+        );
+        Some(Rect::from_size(origin.x, origin.y, right - left, height))
+    }
+
+    fn layout_row_edit(&self, parent: Handle, dpi: i32) {
+        if let Some(area) = is_shown(self.list)
+            .then(|| self.row_edit_rect(parent, dpi))
+            .flatten()
+        {
+            if !is_shown(self.input) || relative_rect(self.input, parent) != area {
+                show_overlay(self.input, area);
+            }
+        } else {
+            if unsafe { GetFocus() } == self.input && is_shown(self.list) {
+                unsafe { SetFocus(self.list) };
+            }
+            show(self.input, false);
+        }
+    }
+
     fn toggle(&mut self, row: usize, key: i32) {
         let Some(model) = &self.data else {
             return;
@@ -529,7 +576,8 @@ impl View {
         }
     }
 
-    fn paint_row(&self, item: &DrawItem, palette: Paint, px: impl Fn(i32) -> i32) {
+    fn paint_row(&self, item: &DrawItem, palette: Paint) {
+        let px = |n| n * palette.dpi / 96;
         let active = item.state & 1 != 0;
         let color = if active {
             palette.selected_rgb
@@ -547,8 +595,7 @@ impl View {
             return;
         };
         let node = &model.entries[index];
-        let indent = (px(14) * node.depth as i32).min(item.rect.width() / 2);
-        let start = item.rect.left + px(10) + indent;
+        let (start, key, value) = row_columns(item.rect, node, palette.dpi);
         if node.expandable(index) {
             chrome::chevron(
                 item.dc,
@@ -561,45 +608,57 @@ impl View {
                 palette.accent,
             );
         }
-        let key_left = start + px(21);
-        let value_left = if node.key.is_empty() {
-            key_left
-        } else {
-            let available = (item.rect.right - key_left).max(0);
-            let want = px(12)
-                + node
-                    .key
-                    .chars()
-                    .map(|c| px(if c.is_ascii() { 7 } else { 13 }))
-                    .sum::<i32>();
-            let value_left = key_left + want.min(available * 2 / 3);
+        if !node.key.is_empty() {
             draw_label(
                 item.dc,
-                Rect {
-                    left: key_left,
-                    right: value_left - px(6),
-                    ..item.rect
-                },
+                key,
                 &node.key,
                 palette.font,
                 palette.foreground,
                 false,
             );
-            value_left
-        };
+        }
         draw_label(
             item.dc,
-            Rect {
-                left: value_left,
-                right: item.rect.right - px(6),
-                ..item.rect
-            },
+            value,
             &node.value,
             palette.font,
             palette.highlight(node.color),
             false,
         );
     }
+}
+
+fn row_columns(row: Rect, entry: &Entry, dpi: i32) -> (i32, Rect, Rect) {
+    let px = |n| n * dpi / 96;
+    let indent = (px(14) * entry.depth as i32).min(row.width() / 2);
+    let start = row.left + px(10) + indent;
+    let key_left = start + px(21);
+    let available = (row.right - key_left).max(0);
+    let value_left = if entry.key.is_empty() {
+        key_left
+    } else {
+        let key_width = px(12)
+            + entry
+                .key
+                .chars()
+                .map(|ch| px(if ch.is_ascii() { 7 } else { 13 }))
+                .sum::<i32>();
+        key_left + key_width.min(available * 2 / 3)
+    };
+    (
+        start,
+        Rect {
+            left: key_left,
+            right: value_left - px(6),
+            ..row
+        },
+        Rect {
+            left: value_left,
+            right: row.right - px(6),
+            ..row
+        },
+    )
 }
 
 impl Drop for View {
@@ -643,7 +702,12 @@ impl App {
             return;
         };
         let doc = &mut self.documents[index];
-        doc.data_view.as_mut().unwrap().pretty_edited = true;
+        let view = doc.data_view.as_mut().unwrap();
+        let current = editor_text(sender);
+        let baseline = view.data.as_ref().and_then(|data| data.pretty.as_deref());
+        view.pretty_edited = baseline != Some(current.as_str())
+            && (editor_size(sender) != editor_size(doc.editor)
+                || current != editor_text(doc.editor));
         doc.revision = doc.revision.wrapping_add(1);
         self.update_document_dirty(index);
         self.queue_session_save();
@@ -681,30 +745,39 @@ impl App {
         }) else {
             return false;
         };
+        self.data_view_focus(list);
         let doc = &mut self.documents[index];
         let view = doc.data_view.as_mut().unwrap();
-        if view.editing.is_some() {
-            unsafe { SetFocus(view.input) };
+        let starting = view.editing.is_none();
+        if starting {
+            let Some((&id, model)) = view.rows.get(row).zip(view.data.as_ref()) else {
+                return false;
+            };
+            if model.entries[id].expandable(id) && !allow_container {
+                return false;
+            }
+            let Some(edit) = model.entries[id].edit.as_ref() else {
+                return false;
+            };
+            let source = editor_text(doc.editor);
+            title(view.input, &edit.input(&source).replace('\n', "\r\n"));
+            view.editing = Some(id);
+        }
+        view.reveal_edited_row();
+        view.layout_row_edit(self.window, self.dpi);
+        let input = view.input;
+        if !is_shown(input) {
+            if starting {
+                view.editing = None;
+            }
+            self.report(i18n::text("data.edit.no_space"));
             return true;
         }
-        let Some((&id, model)) = view.rows.get(row).zip(view.data.as_ref()) else {
-            return false;
-        };
-        if model.entries[id].expandable(id) && !allow_container {
-            return false;
-        }
-        let Some(edit) = model.entries[id].edit.as_ref() else {
-            return false;
-        };
-        let source = editor_text(doc.editor);
-        title(view.input, &edit.input(&source).replace('\n', "\r\n"));
-        title(view.notice, i18n::text("data.edit.hint"));
-        view.editing = Some(id);
-        let input = view.input;
-        send(list, LB_SETCURSEL, row, 0);
-        self.layout();
+        self.report(i18n::text("data.edit.hint"));
         unsafe { SetFocus(input) };
-        send(input, 0x00b1, 0, -1); // EM_SETSEL
+        if starting {
+            send(input, 0x00b1, 0, -1); // EM_SETSEL
+        }
         true
     }
 
@@ -756,9 +829,17 @@ impl App {
             view.rebuild(Some(id), top);
             self.replace_structured_source(index, &text);
         }
-        self.documents[index].data_view.as_mut().unwrap().editing = None;
-        self.layout();
+        self.finish_tree_edit(index);
         Ok(())
+    }
+
+    fn finish_tree_edit(&mut self, index: usize) {
+        let view = self.documents[index].data_view.as_mut().unwrap();
+        view.editing = None;
+        view.layout_row_edit(self.window, self.dpi);
+        if self.active == Some(index) {
+            self.report("");
+        }
     }
 
     pub(super) fn layout_data_buttons(&self, group: usize, area: Rect, visible: bool) -> i32 {
@@ -768,6 +849,7 @@ impl App {
             .filter(|doc| {
                 doc.browser.is_none()
                     && !doc.is_raster()
+                    && doc.pdf().is_none()
                     && supports(doc.language, doc.path.as_deref())
             });
         let markdown = doc.is_some_and(|doc| doc.language == Language::Markdown);
@@ -850,7 +932,10 @@ impl App {
         mode: ViewMode,
     ) -> io::Result<()> {
         let doc = &self.documents[index];
-        if doc.browser.is_some() || doc.is_raster() || !supports(doc.language, doc.path.as_deref())
+        if doc.browser.is_some()
+            || doc.is_raster()
+            || doc.pdf().is_some()
+            || !supports(doc.language, doc.path.as_deref())
         {
             return Ok(());
         }
@@ -960,6 +1045,20 @@ impl App {
         }
     }
 
+    pub(super) fn layout_tree_edits(&self, control: Option<Handle>) {
+        for view in self
+            .documents
+            .iter()
+            .filter_map(|doc| doc.data_view.as_ref())
+        {
+            if view.editing.is_some()
+                && control.is_none_or(|handle| handle == view.list || handle == view.input)
+            {
+                view.layout_row_edit(self.window, self.dpi);
+            }
+        }
+    }
+
     pub(super) fn data_view_focus(&mut self, handle: Handle) {
         if let Some(index) = self
             .documents
@@ -979,25 +1078,48 @@ impl App {
             .find(|view| view.list == handle)
         {
             view.toggle(row, 13);
+            view.layout_row_edit(self.window, self.dpi);
         }
     }
 
-    pub(super) fn keyboard_data_view(&mut self, handle: Handle, key: i32) -> bool {
+    pub(super) fn keyboard_data_view(
+        &mut self,
+        handle: Handle,
+        key: i32,
+        modifiers: KeyModifiers,
+    ) -> bool {
+        let KeyModifiers { ctrl, shift, alt } = modifiers;
+        if ctrl
+            && !alt
+            && matches!(key, 0x59 | 0x5a)
+            && self.documents.iter().any(|doc| {
+                doc.data_view.as_ref().is_some_and(|view| {
+                    view.pretty == handle
+                        && view.editable
+                        && view.mode == ViewMode::Pretty
+                        && view.preview_ready
+                })
+            })
+        {
+            let undo = key == 0x5a && !shift;
+            send(handle, if undo { EM_UNDO } else { EM_REDO }, 0, 0);
+            self.pretty_changed(handle);
+            return true;
+        }
         if let Some(index) = self.documents.iter().position(|doc| {
-            doc.data_view
-                .as_ref()
-                .is_some_and(|view| view.input == handle)
+            doc.data_view.as_ref().is_some_and(|view| {
+                view.input == handle || key == 0x1b && view.list == handle && view.editing.is_some()
+            })
         }) {
             match key {
-                13 if unsafe { GetKeyState(0x10) >= 0 } => {
+                13 if !shift => {
                     if let Err(error) = self.commit_tree_edit(index) {
                         self.report(&error.to_string());
                         return true;
                     }
                 }
                 0x1b => {
-                    self.documents[index].data_view.as_mut().unwrap().editing = None;
-                    self.layout();
+                    self.finish_tree_edit(index);
                 }
                 _ => return false,
             }
@@ -1027,6 +1149,7 @@ impl App {
         };
         if let Some((row, _)) = view.selected() {
             view.toggle(row, key);
+            view.layout_row_edit(self.window, self.dpi);
         }
         true
     }
@@ -1039,6 +1162,7 @@ impl App {
         {
             view.open.fill(open);
             view.rebuild(None, 0);
+            view.layout_row_edit(self.window, self.dpi);
             unsafe {
                 SetFocus(view.list);
             }
@@ -1052,7 +1176,7 @@ impl App {
             .filter_map(|doc| doc.data_view.as_ref())
             .find(|view| view.list == item.window)
         {
-            view.paint_row(item, palette, |n| self.px(n));
+            view.paint_row(item, palette);
         } else {
             fill(item.dc, item.rect, palette.background);
         }
@@ -1062,8 +1186,12 @@ impl App {
     pub(super) fn verify_editable_data_views(&mut self) -> io::Result<()> {
         let path =
             std::env::temp_dir().join(format!("maker-structured-edit-{}.json", std::process::id()));
-        let source = r#"{"count":1,"keep":"한글"}"#;
-        fs::write(&path, source)?;
+        let rows = (0..75)
+            .map(|i| format!(r#""row{i}":0"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let source = format!(r#"{{"count":1,"keep":"한글",{rows}}}"#);
+        fs::write(&path, &source)?;
         self.open_path(&path)?;
         let index = self.active.unwrap();
         let editor = self.documents[index].editor;
@@ -1106,10 +1234,28 @@ impl App {
 
         let list = wait_for(self, ViewMode::Tree)?;
         assert!(editor_text(editor).contains("\"count\": 2"));
+        let list_rect = relative_rect(list, self.window);
         assert!(self.start_tree_edit(list, 1, false));
         let input = self.documents[index].data_view.as_ref().unwrap().input;
         assert_eq!(caption(input), "2");
+        let row = list_item_rect(list, 1).unwrap();
+        let value = relative_rect(input, self.window);
+        assert!(relative_rect(list, self.window) == list_rect);
+        assert_eq!(value.top, list_rect.top + row.top + 1);
+        assert!(value.left > list_rect.left + self.px(50));
+        assert_eq!(value.height(), row.height() - 2);
+        title(input, "[\r\n42\r\n]");
+        self.layout_tree_edits(Some(input));
+        let multiline = relative_rect(input, self.window);
+        assert_eq!(multiline.top, value.top);
+        assert!(multiline.height() > value.height());
         title(input, "]");
+        send(list, LB_SETTOPINDEX, 30, 0);
+        self.redraw_scroll_position(list);
+        assert!(!is_shown(input));
+        assert!(self.start_tree_edit(list, 1, false));
+        assert!(is_shown(input));
+        assert_eq!(caption(input), "]");
         assert!(self.commit_tree_edit(index).is_err());
         assert!(editor_text(editor).contains("\"count\": 2"));
         title(input, "42");
@@ -1122,6 +1268,12 @@ impl App {
         assert!(self.save_document(index, false)?);
         assert!(!self.documents[index].modified());
         assert!(fs::read_to_string(&path)?.contains("\"count\": 72"));
+        assert_ne!(send(pretty, EM_UNDO, 0, 0), 0);
+        self.pretty_changed(pretty);
+        assert!(self.documents[index].modified());
+        assert_ne!(send(pretty, EM_REDO, 0, 0), 0);
+        self.pretty_changed(pretty);
+        assert!(!self.documents[index].modified());
         self.change_document_data_mode(index, ViewMode::Raw)?;
         assert!(editor_text(editor).contains("\"keep\": \"한글\""));
         self.remove_document(index, false);

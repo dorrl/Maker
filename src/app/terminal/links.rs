@@ -253,8 +253,8 @@ fn source_position(value: &str) -> (&str, Option<(usize, usize)>) {
     if let Some((start, numbers)) = value
         .strip_suffix(')')
         .and_then(|value| value.rsplit_once('('))
-        && let Some((row, column)) = numbers.split_once(',')
-        && let (Ok(row), Ok(column)) = (row.parse::<usize>(), column.parse::<usize>())
+        && let (row, column) = numbers.split_once(',').unwrap_or((numbers, "1"))
+        && let (Ok(row), Ok(column)) = (row.trim().parse::<usize>(), column.trim().parse::<usize>())
         && row > 0
         && column > 0
     {
@@ -478,6 +478,11 @@ mod tests {
                 path: base.join("./src/lib.rs"),
                 position: Some((27, 4))
             }
+        );
+        assert_eq!(source_position("main.cpp(27)"), ("main.cpp", Some((27, 1))));
+        assert_eq!(
+            source_position("Program.cs(27, 4)"),
+            ("Program.cs", Some((27, 4)))
         );
         assert_eq!(
             file_url("file:///C:/my%20notes.txt"),

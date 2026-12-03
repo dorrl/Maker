@@ -24,6 +24,7 @@ pub(super) const HERO: usize = 389;
 pub(super) const WORK_FOLDER: usize = 390;
 pub(super) const OPEN_FILE: usize = 391;
 pub(super) const RECENT_FILE: usize = 392;
+pub(super) const OPEN_TERMINAL: usize = 396;
 
 const MAX_ENTRIES: usize = 3000;
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
@@ -39,7 +40,7 @@ pub(super) struct Browser {
     pub query: Handle,
     frame: Handle,
     hero: Handle,
-    actions: [Handle; 3],
+    actions: [Handle; 4],
     input_height: Cell<i32>,
     pub list: Handle,
     base: PathBuf,
@@ -67,12 +68,13 @@ impl Browser {
             } else {
                 make(HERO, "STATIC", "", 0x000d)?
             };
-            let mut actions = [0; 3];
+            let mut actions = [0; 4];
             if !folder {
                 for (index, (id, label)) in [
                     (WORK_FOLDER, crate::i18n::text("ui.workspace")),
                     (OPEN_FILE, crate::i18n::text("ui.open.file")),
                     (RECENT_FILE, crate::i18n::text("ui.recently.closed")),
+                    (OPEN_TERMINAL, i18n::text("terminal.open")),
                 ]
                 .into_iter()
                 .enumerate()
@@ -147,11 +149,12 @@ impl Browser {
                 (24 * palette.dpi / 96) as isize,
             );
         }
-        for (button, key) in
-            self.actions
-                .into_iter()
-                .zip(["ui.workspace", "ui.open.file", "ui.recently.closed"])
-        {
+        for (button, key) in self.actions.into_iter().zip([
+            "ui.workspace",
+            "ui.open.file",
+            "ui.recently.closed",
+            "terminal.open",
+        ]) {
             if button != 0 {
                 title(button, i18n::text(key));
             }
@@ -231,9 +234,17 @@ impl Browser {
                 place(self.hero, x, y - px(77), width, px(66));
             }
         }
-        let actions = hero && width >= px(302) && caption(self.query).is_empty();
-        let button_width = width.min(px(390)) / 3;
-        let left = x + (width - button_width * 3) / 2;
+        let empty_query = !self.folder && caption(self.query).is_empty();
+        let action_y = y + height + px(13);
+        let fits_actions = action_y + px(30) <= area.bottom;
+        let actions = hero && width >= px(302) && empty_query && fits_actions;
+        let columns = if width >= px(420) || action_y + px(64) > area.bottom {
+            4
+        } else {
+            2
+        };
+        let button_width = (width / columns).min(px(134));
+        let left = x + (width - button_width * columns) / 2;
         for (i, control) in self
             .actions
             .into_iter()
@@ -243,13 +254,22 @@ impl Browser {
             if actions {
                 place(
                     control,
-                    left + i as i32 * button_width + px(4),
-                    y + height + px(13),
+                    left + (i as i32 % columns) * button_width + px(4),
+                    action_y + (i as i32 / columns) * px(34),
                     button_width - px(8),
                     px(30),
                 );
             }
-            show(control, actions);
+            let compact_terminal = !actions
+                && i == self.actions.len() - 1
+                && empty_query
+                && fits_actions
+                && width >= px(102);
+            if compact_terminal {
+                let button = width.min(px(140));
+                place(control, x + (width - button) / 2, action_y, button, px(30));
+            }
+            show(control, actions || compact_terminal);
         }
         let bottom = (area.bottom - y - height - px(10)).max(0);
         let results_height = if self.folder {
@@ -505,6 +525,15 @@ fn rank_matches(mut matches: Vec<Row>, name: &str) -> Vec<Row> {
 }
 
 impl App {
+    pub(super) fn active_new_tab(&self) -> Option<usize> {
+        self.active.filter(|&index| {
+            self.documents[index]
+                .browser
+                .as_ref()
+                .is_some_and(|view| view.folder().is_none())
+        })
+    }
+
     pub(super) fn new_browser(&mut self) -> io::Result<()> {
         let base = self
             .active
@@ -704,6 +733,7 @@ impl App {
                 self.follow_browser_path(query, path, false)
             }
             OPEN_FILE => self.perform(OPEN),
+            OPEN_TERMINAL => self.terminal_command(terminal::IN_PANE),
             _ => {
                 if self.recently_closed.is_empty() {
                     self.report(crate::i18n::text("ui.there.are.no.recently.closed.files"));
@@ -864,17 +894,16 @@ impl App {
         }
     }
 
-    pub(super) fn browser_key(&mut self, window: Handle, key: i32) -> bool {
+    pub(super) fn browser_key(&mut self, window: Handle, key: i32, ctrl: bool) -> bool {
         let Some(view) = self.browser_for(window) else {
             return false;
         };
         match key {
             13 => {
-                let new_tab = unsafe { GetKeyState(0x11) < 0 };
                 let result = if window == view.query {
-                    self.submit_browser(window, new_tab)
+                    self.submit_browser(window, ctrl)
                 } else if let Some(row) = list_caret(window) {
-                    self.browse_row(window, row, new_tab, false)
+                    self.browse_row(window, row, ctrl, false)
                 } else {
                     Ok(())
                 };
@@ -1008,18 +1037,7 @@ impl App {
                     self.activate(index, true);
                     return Ok(());
                 }
-                let browser = self.documents[index].editor;
-                let already_open = self.find_open_path(&path).is_some();
-                self.preview_path(&path, true)?;
-                if let Some(index) = self.documents.iter().position(|doc| doc.editor == browser)
-                    && self.active != Some(index)
-                {
-                    self.remove_document(index, false);
-                    if !already_open {
-                        self.move_document(self.documents.len() - 1, index);
-                    }
-                }
-                return Ok(());
+                return self.open_path_with_svg_preview(&path, true, Some(index));
             }
         }
         self.browse_path(&path)

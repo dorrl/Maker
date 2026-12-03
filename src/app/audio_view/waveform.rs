@@ -27,16 +27,19 @@ impl View {
     fn peak(&self, range: Range<usize>, channel: usize) -> (f64, f64) {
         let mut peak = (0.0_f64, 0.0_f64);
         let channels = self.wave.channels();
+        let overview = range.len() >= PEAK_BLOCK * 2;
         let mut frame = range.start;
         while frame < range.end {
-            let (next, (low, high)) = if frame % PEAK_BLOCK == 0 && frame + PEAK_BLOCK <= range.end
-            {
-                let (low, high) = self.peaks[frame / PEAK_BLOCK][channel];
-                (frame + PEAK_BLOCK, (f64::from(low), f64::from(high)))
-            } else {
-                let sample = self.wave.samples.at(frame * channels + channel);
-                (frame + 1, (sample, sample))
-            };
+            let block = frame / PEAK_BLOCK;
+            let boundary = (block + 1) * PEAK_BLOCK;
+            let (next, (low, high)) =
+                if overview || frame % PEAK_BLOCK == 0 && boundary <= range.end {
+                    let (low, high) = self.peaks[block][channel];
+                    (boundary, (f64::from(low), f64::from(high)))
+                } else {
+                    let sample = self.wave.samples.at(frame * channels + channel);
+                    (frame + 1, (sample, sample))
+                };
             peak.0 = peak.0.min(low);
             peak.1 = peak.1.max(high);
             frame = next;

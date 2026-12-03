@@ -357,7 +357,7 @@ impl Language {
             "py" | "pyi" | "pyw" => Self::Python,
             "go" => Self::Go,
             "java" => Self::Java,
-            "c" | "h" | "cpp" | "hpp" | "cxx" | "cc" | "hh" => Self::C,
+            "c" | "h" | "cpp" | "hpp" | "cxx" | "cc" | "hh" | "hxx" => Self::C,
             "cs" => Self::CSharp,
             "rb" => Self::Ruby,
             "php" => Self::Php,
@@ -1132,7 +1132,7 @@ pub fn highlighting(text: &str, lang: Language) -> Vec<Token> {
 
 pub fn highlighting_with_jsx(text: &str, lang: Language, jsx: bool) -> Vec<Token> {
     let syntax = language_tokens(text, lang, jsx);
-    let (brackets, _) = bracket_tokens(text, lang, &syntax);
+    let (brackets, _) = bracket_tokens(text, lang, &syntax, true);
     let mut syntax = syntax.into_iter().peekable();
     let mut highlights = Vec::new();
     for token in brackets {
@@ -1146,13 +1146,13 @@ pub fn highlighting_with_jsx(text: &str, lang: Language, jsx: bool) -> Vec<Token
 }
 
 pub fn brackets(text: &str, lang: Language) -> Vec<(usize, BracketIssue)> {
-    brackets_with_jsx(text, lang, false)
+    let mut issues = brackets_with_jsx(text, lang, false);
+    issues.truncate(160);
+    issues
 }
 
 pub fn brackets_with_jsx(text: &str, lang: Language, jsx: bool) -> Vec<(usize, BracketIssue)> {
-    let (_, mut issues) = bracket_tokens(text, lang, &language_tokens(text, lang, jsx));
-    issues.truncate(160);
-    issues
+    bracket_tokens(text, lang, &language_tokens(text, lang, jsx), false).1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1163,7 +1163,12 @@ pub enum BracketIssue {
 
 type BracketIssues = Vec<(usize, BracketIssue)>;
 
-fn bracket_tokens(text: &str, lang: Language, syntax: &[Token]) -> (Vec<Token>, BracketIssues) {
+fn bracket_tokens(
+    text: &str,
+    lang: Language,
+    syntax: &[Token],
+    highlight: bool,
+) -> (Vec<Token>, BracketIssues) {
     if matches!(
         lang,
         Language::Plain | Language::Diff | Language::Markdown | Language::Html | Language::Xml
@@ -1171,7 +1176,12 @@ fn bracket_tokens(text: &str, lang: Language, syntax: &[Token]) -> (Vec<Token>, 
         return (Vec::new(), Vec::new());
     }
     let mut syntax = syntax.iter().peekable();
-    let mut opens: Vec<(usize, usize, u8)> = Vec::new();
+    struct Opening {
+        position: usize,
+        kind: usize,
+        depth: u8,
+    }
+    let mut opens: Vec<Opening> = Vec::new();
     let mut open_counts = [0; 3];
     let mut styles: Vec<Token> = Vec::new();
     let mut issues = Vec::new();
@@ -1191,42 +1201,52 @@ fn bracket_tokens(text: &str, lang: Language, syntax: &[Token]) -> (Vec<Token>, 
         if syntax.peek().is_some_and(|token| token.start <= index) {
             continue;
         }
-        let position = styles.len();
-        if opening {
+        let color = if opening {
             let depth = (opens.len() % 3) as u8;
-            opens.push((position, kind, depth));
+            opens.push(Opening {
+                position: if highlight { styles.len() } else { index },
+                kind,
+                depth,
+            });
             open_counts[kind] += 1;
+            Color::UnmatchedBracket
         } else if open_counts[kind] > 0 {
             let mut other = opens.pop().expect("opening bracket exists");
-            while other.1 != kind {
-                open_counts[other.1] -= 1;
-                issues.push((styles[other.0].start, BracketIssue::Unclosed));
+            while other.kind != kind {
+                open_counts[other.kind] -= 1;
+                if !highlight {
+                    issues.push((other.position, BracketIssue::Unclosed));
+                }
                 other = opens.pop().expect("matching opening bracket exists");
             }
             open_counts[kind] -= 1;
-            let color = Color::Bracket(other.2);
-            styles[other.0].color = color;
+            let color = Color::Bracket(other.depth);
+            if highlight {
+                styles[other.position].color = color;
+            }
+            color
+        } else {
+            if !highlight {
+                issues.push((index, BracketIssue::UnmatchedClosing));
+            }
+            Color::UnmatchedBracket
+        };
+        if highlight {
             styles.push(Token {
                 start: index,
                 end: index + 1,
                 color,
             });
-            continue;
-        } else {
-            issues.push((index, BracketIssue::UnmatchedClosing));
         }
-        styles.push(Token {
-            start: index,
-            end: index + 1,
-            color: Color::UnmatchedBracket,
-        });
     }
-    issues.extend(
-        opens
-            .into_iter()
-            .map(|(position, _, _)| (styles[position].start, BracketIssue::Unclosed)),
-    );
-    issues.sort_unstable_by_key(|&(index, _)| index);
+    if !highlight {
+        issues.extend(
+            opens
+                .into_iter()
+                .map(|opening| (opening.position, BracketIssue::Unclosed)),
+        );
+        issues.sort_unstable_by_key(|&(index, _)| index);
+    }
     (styles, issues)
 }
 
