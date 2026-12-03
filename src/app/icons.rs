@@ -33,6 +33,7 @@ pub(super) enum Icon {
     PreviousPage,
     NextPage,
     Play,
+    Video,
     Pause,
     Stop,
     Record,
@@ -255,6 +256,10 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             filled = true;
             lines(&[(7., 4.), (20., 12.), (7., 20.)]);
             path.close();
+        }
+        Icon::Video => {
+            lines(&[(3., 5.), (21., 5.), (21., 19.), (3., 19.), (3., 5.)]);
+            lines(&[(9.5, 8.5), (15.5, 12.), (9.5, 15.5), (9.5, 8.5)]);
         }
         Icon::Stop => {
             filled = true;

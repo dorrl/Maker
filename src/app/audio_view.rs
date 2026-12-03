@@ -17,7 +17,7 @@ mod waveform;
 pub(super) use drag::DropLocation;
 use waveform::{surface_proc, waveform_rect};
 
-use media::FileFormat;
+pub(super) use media::FileFormat;
 use wave::{Precision, SampleSlice, Samples};
 pub(super) use wave::{Wave, is_draft, read_draft};
 pub(super) const NEW_AUDIO: usize = 710;
@@ -250,7 +250,19 @@ pub(super) fn blank_file(path: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
+pub(super) fn export_file(source: &Path, target: &Path) -> io::Result<()> {
+    let format = FileFormat::writable(target)
+        .ok_or_else(|| io::Error::other(i18n::text("audio.save.format")))?;
+    format.save(&open(source)?, target)
+}
+
 impl View {
+    pub(super) fn export(&self, target: &Path) -> io::Result<()> {
+        let format = FileFormat::writable(target)
+            .ok_or_else(|| io::Error::other(i18n::text("audio.save.format")))?;
+        format.save(&self.wave, target)
+    }
+
     fn new(parent: Handle, wave: Wave, dirty: bool, state: TabState) -> io::Result<Self> {
         const CLASS: &str = "MakerAudioWaveform";
         static REGISTERED: LazyLock<io::Result<()>> =

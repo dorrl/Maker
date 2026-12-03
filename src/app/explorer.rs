@@ -1,5 +1,7 @@
 use super::*;
 
+mod media;
+
 pub(super) const NEW_FILE: usize = 350;
 pub(super) const NEW_FOLDER: usize = 351;
 pub(super) const NAME: usize = 352;
@@ -15,8 +17,9 @@ const CONTEXT_COPY_PATH: usize = 526;
 const CONTEXT_COPY_RELATIVE_PATH: usize = 527;
 const CONTEXT_RENAME: usize = 528;
 const CONTEXT_DELETE: usize = 529;
+const CONTEXT_SAVE_FORMAT: usize = 530;
 pub(super) const CONTEXT_FIRST: usize = CONTEXT_OPEN;
-pub(super) const CONTEXT_LAST: usize = CONTEXT_DELETE;
+pub(super) const CONTEXT_LAST: usize = CONTEXT_SAVE_FORMAT;
 
 enum Edit {
     Create { parent: PathBuf, folder: bool },
@@ -153,6 +156,20 @@ impl App {
             if !executable && !matches!(item, Some(ListItem::Archive { .. })) {
                 rows.push((CONTEXT_OPEN_SIDE, tr("explorer.context.open_side")));
             }
+            if let Some(ListItem::File(path, Some(_))) = item
+                && media::Kind::of(path).is_some()
+            {
+                let label = if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+                    && video_view::opens_as_video(path)
+                {
+                    "explorer.media.save_first_frame"
+                } else {
+                    "explorer.context.save_format"
+                };
+                rows.push((CONTEXT_SAVE_FORMAT, tr(label)));
+            }
             rows.push((CONTEXT_REVEAL, tr("explorer.context.reveal")));
         }
         if single || empty {
@@ -221,6 +238,7 @@ impl App {
                 self.drop_path(path, dock::Destination::Right, Some(self.active_group()))?;
             }
             (CONTEXT_REVEAL, Some(path)) => reveal_in_explorer(&path)?,
+            (CONTEXT_SAVE_FORMAT, Some(path)) => self.export_explorer_media(&path)?,
             (CONTEXT_TERMINAL, path) => {
                 let directory = path
                     .as_deref()
@@ -476,7 +494,9 @@ impl App {
                 if *folder {
                     fs::create_dir(&target)?;
                 } else {
-                    let data = if audio_view::supported(&target) {
+                    let data = if video_view::supported(&target) {
+                        Vec::new()
+                    } else if audio_view::supported(&target) {
                         audio_view::blank_file(&target)?
                     } else {
                         image_view::blank_file(&target)?
@@ -498,7 +518,7 @@ impl App {
                 let target = path.with_file_name(&name);
                 if before.as_os_str() != target.as_os_str() {
                     let released = self.release_video_files(std::slice::from_ref(&before));
-                    let moved = move_path(&before, &target);
+                    let moved = media::rename(&before, &target);
                     if moved.is_ok() {
                         self.rebase_explorer_paths(&before, &target);
                     }

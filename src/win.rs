@@ -741,7 +741,10 @@ unsafe extern "system" {
     pub fn GetParent(window: Handle) -> Handle;
     pub fn SetParent(window: Handle, parent: Handle) -> Handle;
     pub fn SetCapture(window: Handle) -> Handle;
+    pub fn GetCapture() -> Handle;
     pub fn ReleaseCapture() -> i32;
+    pub fn GetForegroundWindow() -> Handle;
+    pub fn GetSystemMetrics(index: i32) -> i32;
     pub fn PostMessageW(window: Handle, message: u32, wp: usize, lp: isize) -> i32;
     fn SetCursor(cursor: Handle) -> Handle;
     fn TrackMouseEvent(track: *const TrackMouse) -> i32;
@@ -758,6 +761,7 @@ unsafe extern "system" {
     fn SetWindowPlacement(window: Handle, placement: *const WindowPlacement) -> i32;
     fn MessageBoxW(window: Handle, body: *const u16, title: *const u16, style: u32) -> i32;
     pub fn GetKeyState(key: i32) -> i16;
+    pub fn GetAsyncKeyState(key: i32) -> i16;
     pub fn SetTimer(window: Handle, id: usize, ms: u32, callback: usize) -> usize;
     pub fn KillTimer(window: Handle, id: usize) -> i32;
     fn InvalidateRect(window: Handle, rect: *const Rect, erase: i32) -> i32;

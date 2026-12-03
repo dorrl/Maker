@@ -145,6 +145,7 @@ pub(super) const SURFACE: &str = "MakerSurface";
 pub(super) const DIVIDER: usize = 310;
 pub(super) const POPUP: usize = 311;
 pub(super) const LAYOUT_RESIZE_TIMER: usize = 12;
+pub(super) const TAB_DRAG_TIMER: usize = 18;
 const FILE_SCROLL: usize = 320;
 const GRAPH_SCROLL: usize = 325;
 const TABS_FIRST: usize = 1000;
@@ -368,6 +369,16 @@ struct TabStrip {
     new_tab: Rect,
 }
 
+#[derive(Clone, Copy)]
+struct TabDrag {
+    group: usize,
+    editor: Handle,
+    origin: Point,
+    previous: Option<Handle>,
+    started: bool,
+    sample: Option<(i32, i32, Handle)>,
+}
+
 impl PaneChrome {
     fn new(window: Handle, group: usize) -> io::Result<Self> {
         let mut created = Vec::new();
@@ -413,7 +424,7 @@ pub(super) struct Chrome {
     pub(super) popup: Handle,
     pub(super) tips: Tooltips,
     panes: Vec<PaneChrome>,
-    tab_drag: Option<(usize, Point, Option<usize>)>,
+    tab_drag: Option<TabDrag>,
     divider_hover: bool,
     scroll_hover: Option<usize>,
     drag: Option<Drag>,
@@ -529,6 +540,27 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
                     .unwrap_or(false);
             cursor(if stacked { 32645 } else { 32644 });
             return 1;
+        }
+        WM_RBUTTONUP | WM_CONTEXTMENU if (TABS_FIRST..=TABS_LAST).contains(&id) => {
+            let point = match (message, lp) {
+                (WM_CONTEXTMENU, -1) => None,
+                (WM_CONTEXTMENU, _) => Some(map_point(0, window, Point::packed(lp))),
+                _ => Some(Point::packed(lp)),
+            };
+            with_app(|app| {
+                let group = id - TABS_FIRST;
+                let index = if let Some(point) = point {
+                    let viewport = app.tab_strip(group, bounds(window)).viewport;
+                    app.tab_target(group, point, viewport)
+                        .map(|(index, _)| index)
+                } else {
+                    app.group_document(group)
+                };
+                if let Some(index) = index {
+                    app.open_terminal_context(index, point, true);
+                }
+            });
+            return 0;
         }
         WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
         | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_CAPTURECHANGED => {
@@ -2025,6 +2057,80 @@ impl App {
         );
     }
 
+    pub(super) fn cancel_tab_drag(&mut self) -> bool {
+        let Some(drag) = self.chrome.tab_drag.take() else {
+            return false;
+        };
+        let tabs = self.chrome.tab_handle(drag.group);
+        unsafe {
+            KillTimer(self.window, TAB_DRAG_TIMER);
+            if GetCapture() == tabs {
+                ReleaseCapture();
+            }
+        }
+        self.clear_dock();
+        repaint(tabs);
+        true
+    }
+
+    pub(super) fn poll_tab_drag(&mut self) {
+        let Some(drag) = self.chrome.tab_drag else {
+            return;
+        };
+        let tabs = self.chrome.tab_handle(drag.group);
+        if drag.sample.is_none()
+            && unsafe { GetCapture() == tabs && GetForegroundWindow() == self.window }
+        {
+            return;
+        }
+        if unsafe { GetAsyncKeyState(0x1b) < 0 } {
+            self.cancel_tab_drag();
+            return;
+        }
+        let primary_button = if unsafe { GetSystemMetrics(23) } == 0 {
+            1
+        } else {
+            2
+        };
+        let held = unsafe { GetAsyncKeyState(primary_button) < 0 || GetAsyncKeyState(0x12) < 0 };
+        if let Some(screen) = cursor_position() {
+            let (window, _) = window_at(0, screen);
+            self.track_tab_drag_pointer(screen, window, held);
+        } else if !held {
+            self.cancel_tab_drag();
+        }
+    }
+
+    fn track_tab_drag_pointer(&mut self, screen: Point, window: Handle, held: bool) {
+        let Some(drag) = self.chrome.tab_drag else {
+            return;
+        };
+        let group = drag.group;
+        let tabs = self.chrome.tab_handle(group);
+        let point = map_point(0, tabs, screen);
+        let sample = (point.x, point.y, window);
+        if held {
+            if drag.sample == Some(sample) {
+                return;
+            }
+            self.chrome.tab_drag.as_mut().unwrap().sample = Some(sample);
+        }
+        if window != self.window && self.transfer_target(tabs, point).is_none() {
+            if held {
+                self.clear_dock();
+            } else {
+                self.cancel_tab_drag();
+            }
+            return;
+        }
+        self.tabs_mouse(
+            group,
+            if held { WM_MOUSEMOVE } else { WM_LBUTTONUP },
+            0,
+            point,
+        );
+    }
+
     fn tabs_mouse(&mut self, group: usize, message: u32, wp: usize, point: Point) {
         let tabs = self.chrome.tab_handle(group);
         let area = bounds(tabs);
@@ -2035,10 +2141,17 @@ impl App {
             new_tab,
         } = self.tab_strip(group, area);
         let on_arrow = |point: Point| max_scroll > 0 && area.has(point) && point.x >= new_tab.right;
-        if let Some((index, origin, previous)) = self.chrome.tab_drag {
-            let moved = (point.x - origin.x).abs().max((point.y - origin.y).abs()) >= self.px(7);
+        if let Some(drag) = self.chrome.tab_drag.filter(|drag| drag.group == group) {
+            let distance = (point.x - drag.origin.x)
+                .abs()
+                .max((point.y - drag.origin.y).abs());
+            let moved = drag.started || distance >= self.px(7);
             match message {
                 WM_MOUSEMOVE if moved => {
+                    self.chrome.tab_drag.as_mut().unwrap().started = true;
+                    if self.preview_tab_transfer(tabs, point, dock::TabKind::File) {
+                        return;
+                    }
                     let target_group = if area.has(point) {
                         Some(group)
                     } else {
@@ -2052,21 +2165,26 @@ impl App {
                         } else {
                             self.clear_dock();
                         }
-                    } else if !self.preview_tab_transfer(tabs, point, dock::TabKind::File) {
+                    } else {
                         let (target, pane) = self.docking_for_tab(tabs, point);
                         self.show_tab_dock(target, pane);
                     }
                     return;
                 }
                 WM_LBUTTONUP => {
-                    self.chrome.tab_drag = None;
-                    self.clear_dock();
-                    unsafe {
-                        ReleaseCapture();
-                    }
-                    if moved && index < self.documents.len() {
+                    self.cancel_tab_drag();
+                    if moved
+                        && let Some(index) = self
+                            .documents
+                            .iter()
+                            .position(|doc| doc.editor == drag.editor)
+                    {
                         self.pin_tab(index);
-                        if area.has(point) {
+                        if let Some(target) = self.transfer_target(tabs, point) {
+                            if let Err(error) = self.move_document_to_window(index, target) {
+                                self.show_error(error);
+                            }
+                        } else if area.has(point) {
                             if let Some(insertion) = self.tab_insertion(group, point) {
                                 self.move_document(index, insertion.index(index));
                             }
@@ -2075,10 +2193,6 @@ impl App {
                             let insertion =
                                 self.tab_insertion(other_group, map_point(tabs, strip, point));
                             self.move_to_group(index, other_group, insertion);
-                        } else if let Some(target) = self.transfer_target(tabs, point) {
-                            if let Err(error) = self.move_document_to_window(index, target) {
-                                self.show_error(error);
-                            }
                         } else {
                             let (target, pane) = self.docking_for_tab(tabs, point);
                             if target == dock::Destination::Window {
@@ -2086,6 +2200,9 @@ impl App {
                                     self.show_error(error);
                                 }
                             } else {
+                                let previous = drag.previous.and_then(|editor| {
+                                    self.documents.iter().position(|doc| doc.editor == editor)
+                                });
                                 self.split_document(index, target, previous, pane);
                             }
                         }
@@ -2093,10 +2210,8 @@ impl App {
                     repaint(tabs);
                     return;
                 }
-                WM_CAPTURECHANGED => {
-                    self.chrome.tab_drag = None;
-                    self.clear_dock();
-                }
+                // A foreground change can take capture while the button is still held.
+                WM_CAPTURECHANGED => return,
                 WM_MOUSEMOVE | WM_MOUSEWHEEL => self.clear_dock(),
                 _ => {}
             }
@@ -2191,11 +2306,19 @@ impl App {
                     if close || message == WM_MBUTTONDOWN {
                         self.close_document(index);
                     } else {
-                        let previous = self.active;
+                        let previous = self.active.map(|index| self.documents[index].editor);
                         self.activate(index, true);
-                        self.chrome.tab_drag = Some((index, point, previous));
+                        self.chrome.tab_drag = Some(TabDrag {
+                            group,
+                            editor: self.documents[index].editor,
+                            origin: point,
+                            previous,
+                            started: false,
+                            sample: None,
+                        });
                         unsafe {
                             SetCapture(tabs);
+                            SetTimer(self.window, TAB_DRAG_TIMER, 25, 0);
                         }
                     }
                 }
@@ -2233,7 +2356,11 @@ impl App {
         self.tabs_mouse(group, WM_LBUTTONDOWN, 0, from);
         self.tabs_mouse(group, WM_MOUSEMOVE, 0, to);
         assert!(is_shown(self.dock.guide));
-        self.tabs_mouse(group, WM_LBUTTONUP, 0, to);
+        self.tabs_mouse(group, WM_CAPTURECHANGED, 0, Point::default());
+        assert!(self.chrome.tab_drag.is_some());
+        let screen = map_point(self.chrome.tab_handle(group), 0, to);
+        self.track_tab_drag_pointer(screen, self.window, false);
+        assert!(self.chrome.tab_drag.is_none());
         assert!(!is_shown(self.dock.guide));
         assert_eq!(self.active, Some(first));
         assert_eq!(self.documents[first].editor, dragged_editor);
@@ -2871,10 +2998,15 @@ impl App {
     }
 }
 
+const VIDEO_FILE_ICON: usize = 23;
+
 pub(super) fn file_icon(path: Option<&Path>) -> usize {
     let Some(path) = path else {
         return 0;
     };
+    if video_view::supported(path) {
+        return VIDEO_FILE_ICON;
+    }
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or("");
     if name.eq_ignore_ascii_case("Cargo.toml") {
         return 15;
@@ -2906,7 +3038,7 @@ pub(super) fn file_icon(path: Option<&Path>) -> usize {
         "json" | "jsonc" | "toml" | "yaml" | "yml" | "ini" | "lock" | "xml" => 7,
         "html" | "htm" | "css" | "less" | "scss" => 8,
         "md" | "markdown" | "txt" | "rst" => 9,
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" | "bmp" | "svg" => 10,
+        "png" | "jpg" | "jpeg" | "webp" | "ico" | "bmp" | "svg" => 10,
         "zip" | "7z" | "rar" | "tar" | "gz" | "xz" => 17,
         "exe" | "msi" | "dll" | "com" => 18,
         "sh" | "ps1" | "cmd" | "bat" => 11,
@@ -3008,10 +3140,11 @@ pub(super) fn icon(dc: Handle, point: Point, code: usize, palette: Paint, dpi: i
         paint_file_mark(dc, rect, 17, palette, dpi);
     } else if matches!(code, 0 | 3 | 10 | 15..=19) {
         paint_file_mark(dc, rect, code, palette, dpi);
-    } else if matches!(code, 20..=22) {
+    } else if matches!(code, 20..=22 | VIDEO_FILE_ICON) {
         let (glyph, color) = match code {
             20 => (icons::Icon::Pitch, palette.icons[4]),
             21 => (icons::Icon::Component, palette.icons[5]),
+            VIDEO_FILE_ICON => (icons::Icon::Video, palette.icons[5]),
             _ => (icons::Icon::Component, palette.icons[3]),
         };
         icons::paint(dc, rect, glyph, color);
@@ -3476,6 +3609,64 @@ mod tests {
         APP.with_borrow_mut(|slot| slot.take());
         unsafe { DestroyWindow(window) };
         fs::remove_file(path)
+    }
+
+    #[test]
+    fn terminal_body_and_tab_contexts_target_the_clicked_terminal() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerTerminalContextTest";
+        setup(class, window_proc)?;
+        register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        app.new_document()?;
+        app.terminal_command(terminal::IN_PANE)?;
+        let index = app.active.unwrap();
+        let body = app.documents[index].editor;
+        let group = app.active_group();
+        let tabs = app.chrome.tab_handle(group);
+        APP.with_borrow_mut(|slot| *slot = Some(app));
+        show(window, true);
+
+        send(body, WM_RBUTTONUP, 0, 10 | (10 << 16));
+        with_app(|app| {
+            let menu = app.chrome.menu.as_ref().unwrap();
+            let labels = |key| menu.rows.iter().any(|row| row.1 == i18n::text(key));
+            assert!(labels("terminal.context.paste"));
+            assert!(!labels("terminal.context.copy"));
+            assert!(app.menu_key(0x1b));
+            app.activate(0, false);
+        })
+        .unwrap();
+
+        let click = with_app(|app| {
+            let cell = app.tab_cell(index).unwrap();
+            (cell.left as isize + 8) | (6 << 16)
+        })
+        .unwrap();
+        send(tabs, WM_RBUTTONUP, 0, click);
+        with_app(|app| {
+            assert_eq!(app.active, Some(index));
+            let menu = app.chrome.menu.as_ref().unwrap();
+            assert_eq!(menu.rows[0].1, i18n::text("terminal.context.rename"));
+            assert!(app.menu_key(0x24));
+            assert!(app.menu_key(0x28));
+            assert!(app.menu_key(13));
+            let split = app.active.unwrap();
+            assert!(app.documents[split].is_terminal());
+            assert_ne!(app.active_group(), group);
+            assert!(is_shown(body));
+            assert!(
+                app.pane_rect(group).unwrap().right
+                    < app.pane_rect(app.active_group()).unwrap().left
+            );
+        })
+        .unwrap();
+
+        APP.with_borrow_mut(|slot| slot.take());
+        unsafe { DestroyWindow(window) };
+        Ok(())
     }
 
     #[test]

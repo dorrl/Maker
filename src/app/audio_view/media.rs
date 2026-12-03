@@ -14,7 +14,7 @@ use windows::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FileFormat {
+pub(in crate::app) enum FileFormat {
     Wav,
     Mp3,
     Flac,
@@ -24,7 +24,7 @@ pub(super) enum FileFormat {
 }
 
 impl FileFormat {
-    pub(super) fn of(path: &Path) -> Option<Self> {
+    pub(in crate::app) fn of(path: &Path) -> Option<Self> {
         let extension = path.extension()?;
         [
             Self::Wav,
@@ -38,7 +38,7 @@ impl FileFormat {
         .find(|format| extension.eq_ignore_ascii_case(format.extension()))
     }
 
-    pub(super) fn extension(self) -> &'static str {
+    pub(in crate::app) fn extension(self) -> &'static str {
         match self {
             Self::Wav => "wav",
             Self::Mp3 => "mp3",
@@ -49,11 +49,15 @@ impl FileFormat {
         }
     }
 
-    pub(super) fn writable(path: &Path) -> Option<Self> {
+    pub(in crate::app) fn writable(path: &Path) -> Option<Self> {
         Self::of(path).filter(|format| *format != Self::Aac)
     }
 
-    pub(super) fn save_dialog(self, owner: Handle, name: &OsStr) -> io::Result<Option<PathBuf>> {
+    pub(in crate::app) fn save_dialog(
+        self,
+        owner: Handle,
+        name: &OsStr,
+    ) -> io::Result<Option<PathBuf>> {
         let filters = i18n::text("audio.save.filter");
         let index = match self {
             Self::Wav | Self::Aac => 1,

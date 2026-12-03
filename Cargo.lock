@@ -515,6 +515,7 @@ version = "0.2.12"
 dependencies = [
  "base64",
  "ego-tree",
+ "gif",
  "image",
  "pdfium-render",
  "proc-macro2",

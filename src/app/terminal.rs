@@ -12,6 +12,13 @@ pub(super) const NEW_CMD: usize = 142;
 pub(super) const IN_PANE: usize = 143;
 pub(super) const CLOSE_TAB: usize = 146;
 pub(super) const MENU: usize = 147;
+const CONTEXT_COPY: usize = 531;
+const CONTEXT_PASTE: usize = 532;
+const CONTEXT_RENAME: usize = 533;
+const CONTEXT_SPLIT_RIGHT: usize = 534;
+const CONTEXT_SPLIT_BELOW: usize = 535;
+pub(super) const CONTEXT_FIRST: usize = CONTEXT_COPY;
+pub(super) const CONTEXT_LAST: usize = CONTEXT_SPLIT_BELOW;
 pub(super) const TIMER: usize = 3;
 pub(super) const BODY: usize = 341;
 pub(super) const RENAME: usize = 342;
@@ -20,7 +27,6 @@ const CLASS: &str = "MakerTerminalPanel";
 const WM_CHAR: u32 = 0x0102;
 const WM_SETFOCUS: u32 = 7;
 const WM_KILLFOCUS: u32 = 8;
-const WM_RBUTTONUP: u32 = 0x0205;
 const IDC_IBEAM: usize = 32513;
 const IDC_HAND: usize = 32649;
 
@@ -338,8 +344,21 @@ extern "system" fn proc(window: Handle, msg: u32, wp: usize, lp: isize) -> isize
             }
             repaint(window);
         }
+        WM_RBUTTONUP | WM_CONTEXTMENU => {
+            let point = match (msg, lp) {
+                (WM_CONTEXTMENU, -1) => None,
+                (WM_CONTEXTMENU, _) => Some(map_point(0, window, Point::packed(lp))),
+                _ => Some(Point::packed(lp)),
+            };
+            with_app(|app| {
+                if let Some(index) = app.terminal_document(window) {
+                    app.open_terminal_context(index, point, false);
+                }
+            });
+            return 0;
+        }
         WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL
-        | WM_CAPTURECHANGED | WM_RBUTTONUP => {
+        | WM_CAPTURECHANGED => {
             let point = Point::packed(lp);
             let point = if msg == WM_MOUSEWHEEL {
                 map_point(0, window, point)
@@ -431,6 +450,93 @@ impl App {
             Shell::PowerShell
         };
         self.open_terminal_tab(shell, directory, None, None, id != IN_PANE)
+    }
+
+    pub(super) fn open_terminal_context(
+        &mut self,
+        index: usize,
+        point: Option<Point>,
+        on_tab: bool,
+    ) {
+        let Some(tab) = self.documents[index].terminal.as_ref() else {
+            return;
+        };
+        let tr = i18n::text;
+        let mut rows = Vec::new();
+        if !on_tab {
+            if tab.selection.is_some_and(|(first, last)| first != last) {
+                rows.push((CONTEXT_COPY, tr("terminal.context.copy")));
+            }
+            rows.extend([(CONTEXT_PASTE, tr("terminal.context.paste")), (0, "")]);
+        }
+        rows.extend([
+            (CONTEXT_RENAME, tr("terminal.context.rename")),
+            (CONTEXT_SPLIT_RIGHT, tr("terminal.context.split_right")),
+            (CONTEXT_SPLIT_BELOW, tr("terminal.context.split_below")),
+            (0, ""),
+            (CLOSE_TAB, tr("terminal.context.close")),
+        ]);
+        self.dismiss_completion();
+        self.close_menu(false);
+        self.activate(index, true);
+        let doc = &self.documents[index];
+        let (control, fallback) = if on_tab {
+            let Some(cell) = self.tab_cell(index) else {
+                return;
+            };
+            (
+                self.chrome.tab_handle(doc.group),
+                Point {
+                    x: cell.left,
+                    y: cell.bottom,
+                },
+            )
+        } else {
+            (doc.editor, self.terminal_text_origin(bounds(doc.editor)))
+        };
+        self.open_context_menu(
+            &rows,
+            map_point(control, self.window, point.unwrap_or(fallback)),
+            point.is_none(),
+        );
+    }
+
+    pub(super) fn terminal_context_command(&mut self, id: usize) -> io::Result<()> {
+        let Some(index) = self
+            .active
+            .filter(|&index| self.documents[index].is_terminal())
+        else {
+            return Ok(());
+        };
+        match id {
+            CONTEXT_COPY => {
+                self.copy_terminal(index);
+            }
+            CONTEXT_PASTE => self.paste_terminal(index),
+            CONTEXT_RENAME => self.start_terminal_rename(index),
+            CONTEXT_SPLIT_RIGHT | CONTEXT_SPLIT_BELOW => {
+                let doc = &self.documents[index];
+                let source = doc.group;
+                let tab = doc.terminal.as_ref().unwrap();
+                let shell = tab.shell;
+                let tab = Tab::new(shell, tab.directory.clone(), None)?;
+                let body = self.new_terminal_body()?;
+                let group = match self.create_editor_split(source, id == CONTEXT_SPLIT_BELOW, true)
+                {
+                    Ok((group, _)) => group,
+                    Err(error) => {
+                        unsafe { DestroyWindow(body) };
+                        return Err(error);
+                    }
+                };
+                let label = self.number_terminal(shell.label());
+                let index = self.attach_terminal(body, tab, label, group, None);
+                self.activate(index, true);
+                self.animate_editor_tab_open(index);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(super) fn open_terminal_at(&mut self, directory: PathBuf) -> io::Result<()> {
@@ -727,6 +833,21 @@ impl App {
             return Some(false);
         }
         let KeyModifiers { ctrl, shift, alt } = modifiers;
+        if !ctrl && !alt && (key == 0x5d || shift && key == 0x79) {
+            if let Some(index) = self.terminal_document(target) {
+                self.open_terminal_context(index, None, false);
+                return Some(true);
+            }
+            if let Some(index) = self
+                .chrome
+                .tab_group(target)
+                .and_then(|group| self.group_document(group))
+                && self.documents[index].is_terminal()
+            {
+                self.open_terminal_context(index, None, true);
+                return Some(true);
+            }
+        }
         if ctrl && !alt && key == 0xc0 {
             self.command(if shift { NEW } else { TOGGLE });
             return Some(true);
@@ -874,17 +995,12 @@ impl App {
         let Some(index) = self.terminal_document(body) else {
             return;
         };
-        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONUP) && self.active != Some(index) {
+        if msg == WM_LBUTTONDOWN && self.active != Some(index) {
             self.activate(index, true);
         }
         let area = bounds(body);
         match msg {
             WM_MOUSEWHEEL => self.terminal_scroll(index, ((wp >> 16) as i16 as i32) * 3 / 120),
-            WM_RBUTTONUP => {
-                if !self.copy_terminal(index) {
-                    self.paste_terminal(index);
-                }
-            }
             WM_LBUTTONDOWN => {
                 if wp & 0x0008 != 0
                     && let Some(target) = self.terminal_link_at(body, point)

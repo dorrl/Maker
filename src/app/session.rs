@@ -475,7 +475,7 @@ impl App {
                 && let Some(path) = entry
                     .path
                     .as_ref()
-                    .filter(|path| video_view::supported(path))
+                    .filter(|path| video_view::opens_as_video(path))
             {
                 let before = self.documents.len();
                 let playback = video_view::Playback::restore(entry.position, entry.scroll);

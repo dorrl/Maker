@@ -4,6 +4,7 @@ use std::sync::{LazyLock, atomic::AtomicUsize};
 use windows::Win32::{Foundation::RECT, Media::MediaFoundation::*};
 
 mod controls;
+mod gif_player;
 mod media;
 #[cfg(test)]
 mod tests;
@@ -59,11 +60,15 @@ impl Action {
 pub(super) fn supported(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
         [
-            "mp4", "m4v", "mov", "wmv", "avi", "mkv", "webm", "mpg", "mpeg", "m2ts", "3gp",
+            "mp4", "m4v", "mov", "wmv", "avi", "mkv", "webm", "mpg", "mpeg", "m2ts", "3gp", "gif",
         ]
         .iter()
         .any(|kind| extension.eq_ignore_ascii_case(kind))
     })
+}
+
+pub(super) fn opens_as_video(path: &Path) -> bool {
+    supported(path) && (!gif_player::is_gif(path) || gif_player::is_animated_or_empty(path))
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +126,7 @@ impl Drop for OwnedWindow {
 
 pub(super) struct View {
     media: Option<Media>,
+    gif: Option<gif_player::Player>,
     owner: Handle,
     panel: OwnedWindow,
     pub(super) surface: Handle,
@@ -130,6 +136,7 @@ pub(super) struct View {
     tips: Tooltips,
     fullscreen: Option<OwnedWindow>,
     token: usize,
+    empty: bool,
     playback: Playback,
     duration: f64,
     dimensions: (u32, u32),
@@ -145,7 +152,7 @@ pub(super) struct View {
 }
 
 impl View {
-    fn new(owner: Handle, playback: Playback) -> io::Result<Self> {
+    fn new(owner: Handle, mut playback: Playback, empty: bool) -> io::Result<Self> {
         static REGISTERED: LazyLock<io::Result<()>> = LazyLock::new(|| {
             register_class(PANEL, panel_proc)?;
             register_class(SCREEN, surface_proc)?;
@@ -187,8 +194,12 @@ impl View {
             chrome::watch_child_button(button, owner);
             buttons[index] = button;
         }
+        if empty {
+            playback.position = 0.0;
+        }
         let view = Self {
             media: None,
+            gif: None,
             owner,
             panel,
             surface,
@@ -198,6 +209,7 @@ impl View {
             tips,
             fullscreen: None,
             token: 0,
+            empty,
             playback,
             duration: 0.0,
             dimensions: (0, 0),
@@ -248,7 +260,9 @@ impl View {
 
     fn status(&self) -> String {
         let (width, height) = self.dimensions;
-        if width != 0 && height != 0 {
+        if self.empty {
+            i18n::text("video.empty").into()
+        } else if width != 0 && height != 0 {
             format!("{}  ·  {width} × {height}", i18n::text("video.title"))
         } else {
             i18n::text("video.title").into()
@@ -263,13 +277,13 @@ impl View {
             self.place_panel(area, dpi);
             show(self.panel.0, true);
         } else {
+            show(self.panel.0, false);
             if self.token != 0 {
-                show(self.panel.0, false);
                 self.suspend();
             }
             return;
         }
-        if self.token == 0 {
+        if !self.empty && self.token == 0 {
             self.request_open();
         }
     }
@@ -290,6 +304,12 @@ impl View {
             return;
         }
         self.size = (width, height, dpi);
+        if self.empty {
+            place(self.surface, 0, 0, width, height);
+            show(self.surface, true);
+            repaint(self.surface);
+            return;
+        }
         let px = |value: i32| (value * dpi / 96).max(1);
         let controls = px(36).min(height * 2 / 3);
         let progress = px(24).min(height - controls);
@@ -376,11 +396,19 @@ impl View {
         self.queued_seek = None;
         self.drag = None;
         self.media = None;
+        self.gif = None;
         self.refresh_buttons();
     }
 
     fn open(&mut self, path: &Path) {
         self.error = None;
+        if gif_player::is_gif(path) {
+            match gif_player::Player::open(self.owner, self.token, path.to_owned()) {
+                Ok(player) => self.gif = Some(player),
+                Err(error) => self.fail(error.to_string()),
+            }
+            return;
+        }
         match Media::open(self.owner, self.surface, self.token, path) {
             Ok(media) => {
                 self.media = Some(media);
@@ -388,6 +416,29 @@ impl View {
             }
             Err(error) => self.fail(error.to_string()),
         }
+    }
+
+    fn gif_event(&mut self) -> io::Result<()> {
+        let Some(gif) = &mut self.gif else {
+            return Ok(());
+        };
+        if !gif.receive(self.playback.position)? {
+            return Ok(());
+        }
+        if !self.ready
+            && let Some(info) = &gif.info
+        {
+            self.duration = info.duration();
+            self.dimensions = info.dimensions;
+            self.aspect = info.dimensions;
+            self.playback.position = self.playback.position.min(self.duration);
+            self.ready = true;
+            self.refresh_buttons();
+            self.refresh_progress();
+        }
+        self.gif.as_mut().unwrap().request(self.playback.position);
+        repaint(self.surface);
+        Ok(())
     }
 
     fn fail(&mut self, message: String) {
@@ -492,6 +543,15 @@ impl View {
     }
 
     fn seek(&mut self, time: f64) -> windows::core::Result<()> {
+        if self.ready
+            && let Some(gif) = &mut self.gif
+        {
+            self.playback.position = time.clamp(0.0, self.duration);
+            gif.reset_clock(self.playback.position, self.playing);
+            gif.request(self.playback.position);
+            self.refresh_progress();
+            return Ok(());
+        }
         if let Some(media) = &self.media
             && self.ready
             && self.duration > 0.0
@@ -510,6 +570,21 @@ impl View {
     }
 
     fn toggle_play(&mut self) -> windows::core::Result<()> {
+        if self.ready
+            && let Some(gif) = &mut self.gif
+        {
+            self.playing = !self.playing;
+            if self.playing && self.playback.position >= self.duration {
+                self.playback.position = 0.0;
+                gif.restart_loops();
+                self.refresh_progress();
+            }
+            let gif = self.gif.as_mut().unwrap();
+            gif.reset_clock(self.playback.position, self.playing);
+            gif.request(self.playback.position);
+            self.refresh_buttons();
+            return Ok(());
+        }
         if let Some(media) = &self.media
             && self.ready
         {
@@ -532,13 +607,17 @@ impl View {
     }
 
     fn set_rate(&mut self, rate: f64) -> windows::core::Result<()> {
-        if let Some(media) = &self.media
-            && self.ready
-        {
-            unsafe { media.engine.SetPlaybackRate(rate)? };
-            self.playback.rate = rate;
-            self.refresh_buttons();
+        if !self.ready {
+            return Ok(());
         }
+        if let Some(media) = &self.media {
+            unsafe { media.engine.SetPlaybackRate(rate)? };
+        }
+        if let Some(gif) = &mut self.gif {
+            gif.reset_clock(self.playback.position, self.playing);
+        }
+        self.playback.rate = rate;
+        self.refresh_buttons();
         Ok(())
     }
 
@@ -615,7 +694,7 @@ impl View {
                     self.ready && self.duration > 0.0,
                 ),
                 Action::Mute => {
-                    enable_control(button, self.ready);
+                    enable_control(button, self.ready && self.gif.is_none());
                     continue;
                 }
                 Action::Speed => (format!("{}×", self.playback.rate), self.ready),
@@ -640,7 +719,7 @@ impl View {
             }
             repaint(button);
         }
-        enable_control(self.volume_slider, self.ready);
+        enable_control(self.volume_slider, self.ready && self.gif.is_none());
         self.refresh_volume_controls();
         enable_control(self.timeline, self.ready && self.duration > 0.0);
     }
@@ -710,12 +789,28 @@ impl View {
             }
         } else {
             fill_color(dc, area, BLACK);
+            if let Some(bitmap) = self.gif.as_ref().and_then(|gif| gif.bitmap.as_ref())
+                && let Some(frame) = fit_video(area, self.aspect)
+            {
+                bitmap.draw(
+                    dc,
+                    Rect {
+                        left: frame.left,
+                        top: frame.top,
+                        right: frame.right,
+                        bottom: frame.bottom,
+                    },
+                );
+            }
         }
-        if let Some(message) = self
-            .error
-            .as_deref()
-            .or_else(|| (!self.ready).then(|| i18n::text("video.loading")))
-        {
+        let message = if self.empty {
+            Some(i18n::text("video.empty"))
+        } else {
+            self.error
+                .as_deref()
+                .or_else(|| (!self.ready).then(|| i18n::text("video.loading")))
+        };
+        if let Some(message) = message {
             let inset = (paint.dpi / 6).min(area.width() / 4);
             let text = Rect::from_size(inset, 0, area.width() - inset * 2, area.height());
             draw_label(dc, text, message, paint.font, rgb(240, 240, 240), true);
@@ -764,6 +859,7 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         self.media = None;
+        self.gif = None;
     }
 }
 
@@ -815,10 +911,11 @@ impl App {
         playback: Playback,
         replace: Option<usize>,
     ) -> io::Result<()> {
-        if !fs::metadata(&path)?.is_file() {
+        let metadata = fs::metadata(&path)?;
+        if !metadata.is_file() {
             return Err(io::Error::other(i18n::text("video.codec")));
         }
-        let view = View::new(self.window, playback)?;
+        let view = View::new(self.window, playback, metadata.len() == 0)?;
         self.add_document_with_media(
             Some(path),
             label,
@@ -827,6 +924,15 @@ impl App {
             Some(DocumentMedia::Video(Box::new(view))),
             replace,
         )
+    }
+
+    pub(super) fn save_blank_video(&mut self, index: usize, path: PathBuf) -> io::Result<bool> {
+        text::write_atomically(&path, |_| Ok(()))?;
+        let label = file_name(&path).into_owned();
+        self.add_video_document(path, label, Playback::default(), Some(index))?;
+        self.report(i18n::text("ui.saved"));
+        self.request_git_refresh();
+        Ok(true)
     }
 
     pub(super) fn layout_videos(&mut self) {
@@ -849,7 +955,7 @@ impl App {
         let mut released = false;
         for doc in &mut self.documents {
             if let Some(view) = &mut doc.video
-                && view.media.is_some()
+                && (view.media.is_some() || view.gif.is_some())
                 && doc
                     .path
                     .as_ref()
@@ -884,11 +990,11 @@ impl App {
     }
 
     pub(super) fn video_event(&mut self, token: usize, event: i32) {
-        let Some(index) = self
-            .documents
-            .iter()
-            .position(|doc| doc.video.as_ref().is_some_and(|view| view.token == token))
-        else {
+        let Some(index) = self.documents.iter().position(|doc| {
+            doc.video
+                .as_ref()
+                .is_some_and(|view| token != 0 && view.token == token)
+        }) else {
             return;
         };
         let doc = &mut self.documents[index];
@@ -896,6 +1002,14 @@ impl App {
         if event == OPEN_MEDIA {
             view.open(doc.path.as_deref().unwrap());
             repaint(view.surface);
+        } else if event == gif_player::READY_EVENT {
+            let was_ready = view.ready;
+            if let Err(error) = view.gif_event() {
+                view.fail(i18n::message("video.open_error", &[error.to_string()]));
+            }
+            if was_ready && view.ready {
+                return;
+            }
         } else {
             let result = view.event(MF_MEDIA_ENGINE_EVENT(event));
             self.video_result(result);
@@ -931,17 +1045,22 @@ impl App {
     }
 
     fn update_video_timer(&mut self) {
-        let playing = self
+        let interval = self
             .documents
             .iter()
-            .any(|doc| doc.video.as_ref().is_some_and(|view| view.playing));
-        if playing != self.video_timer_running {
-            if playing {
-                self.video_timer_running = unsafe { SetTimer(self.window, TIMER, 120, 0) } != 0;
-            } else {
-                unsafe { KillTimer(self.window, TIMER) };
-                self.video_timer_running = false;
-            }
+            .filter_map(|doc| doc.video.as_ref())
+            .filter(|view| view.playing)
+            .map(|view| if view.gif.is_some() { 15 } else { 120 })
+            .min()
+            .unwrap_or(0);
+        if interval == self.video_timer_interval {
+            return;
+        }
+        if interval == 0 {
+            unsafe { KillTimer(self.window, TIMER) };
+            self.video_timer_interval = 0;
+        } else if unsafe { SetTimer(self.window, TIMER, interval, 0) } != 0 {
+            self.video_timer_interval = interval;
         }
     }
 
@@ -952,12 +1071,23 @@ impl App {
             .filter_map(|doc| doc.video.as_mut())
             .filter(|view| view.playing)
         {
-            let position = view.position();
+            let position = if let Some(gif) = &mut view.gif {
+                let (position, ended) = gif.tick(view.playback.rate);
+                gif.request(position);
+                if ended {
+                    view.playing = false;
+                    view.refresh_buttons();
+                }
+                position
+            } else {
+                view.position()
+            };
             if position != view.playback.position {
                 view.playback.position = position;
                 view.refresh_progress();
             }
         }
+        self.update_video_timer();
     }
 
     fn video_action(&mut self, window: Handle, action: Action) {
@@ -966,6 +1096,9 @@ impl App {
         };
         self.focus_video(window);
         let view = self.documents[index].video.as_mut().unwrap();
+        if view.empty {
+            return;
+        }
         let result = match action {
             Action::Play if view.error.is_some() => {
                 view.request_open();
@@ -975,8 +1108,10 @@ impl App {
             Action::Back => view.seek(view.position() - 10.0),
             Action::Forward => view.seek(view.position() + 10.0),
             Action::Mute => {
-                view.playback.volume.toggle_mute();
-                view.refresh_volume();
+                if view.gif.is_none() {
+                    view.playback.volume.toggle_mute();
+                    view.refresh_volume();
+                }
                 Ok(())
             }
             Action::Fullscreen => {
@@ -1003,6 +1138,9 @@ impl App {
             return false;
         };
         let view = self.documents[index].video.as_mut().unwrap();
+        if view.empty {
+            return false;
+        }
         let fullscreen = view.fullscreen.is_some();
         if modifiers.ctrl || modifiers.alt {
             return fullscreen && !modifiers.alt;
@@ -1036,10 +1174,12 @@ impl App {
             0x27 | 0x4c => self.video_action(target, Action::Forward), // Right, L
             0x4d => self.video_action(target, Action::Mute), // M
             0x26 | 0x28 => {
-                let step = if key == 0x26 { 5 } else { -5 };
-                view.playback.volume.adjust(step);
-                view.refresh_volume();
-                self.queue_session_save();
+                if view.gif.is_none() {
+                    let step = if key == 0x26 { 5 } else { -5 };
+                    view.playback.volume.adjust(step);
+                    view.refresh_volume();
+                    self.queue_session_save();
+                }
             }
             0x24 | 0x23 | 0x30..=0x39 => {
                 let fraction = match key {

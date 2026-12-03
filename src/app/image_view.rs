@@ -47,6 +47,10 @@ pub(super) fn is_raster(path: &Path) -> bool {
     )
 }
 
+pub(super) fn export_raster(source: &Path, target: &Path) -> io::Result<()> {
+    Raster::new(edit::load_raster(source)?, false).save(target)
+}
+
 struct Pixels {
     width: i32,
     height: i32,
@@ -381,7 +385,7 @@ impl View {
             raster.save(target)
         } else {
             let source = source.ok_or_else(|| io::Error::other(i18n::text("image.error")))?;
-            Raster::new(edit::load_raster(source)?, false).save(target)
+            export_raster(source, target)
         }
     }
 

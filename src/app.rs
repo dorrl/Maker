@@ -594,7 +594,7 @@ struct App {
     pending_chord: bool,
     fresh_window: bool,
     fullscreen: Option<SavedWindow>,
-    video_timer_running: bool,
+    video_timer_interval: u32,
     preferences_window: Handle,
     recent_file_list: Handle,
     dpi: i32,
@@ -836,6 +836,7 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
         }
         WM_DESTROY => {
             with_app(|app| {
+                app.cancel_tab_drag();
                 app.clear_dock();
                 app.release_audio_output();
             });
@@ -941,6 +942,7 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                     app.flush_sidebar_resize();
                     app.flush_splitter_resize();
                 }
+                chrome::TAB_DRAG_TIMER => app.poll_tab_drag(),
                 COMPLETION_TIMER => app.tick_completion(),
                 SEARCH_TIMER => app.check_search(),
                 browser::TIMER => app.start_browser_searches(),
@@ -1310,7 +1312,7 @@ impl App {
             pending_chord: false,
             fresh_window: false,
             fullscreen: None,
-            video_timer_running: false,
+            video_timer_interval: 0,
             preferences_window: 0,
             recent_file_list: 0,
             dpi: unsafe { GetDpiForWindow(window) }.max(96) as i32,
@@ -2284,6 +2286,9 @@ impl App {
             let bytes = fs::read(&path)?;
             return self.add_pdf_document(Some(path), label, bytes, false, 0, replace);
         }
+        if video_view::opens_as_video(&path) {
+            return self.add_video_document(path, label, video_view::Playback::default(), replace);
+        }
         if image_view::is_raster(&path) {
             return self.add_raster_document(path, label, replace);
         }
@@ -2297,9 +2302,6 @@ impl App {
                 audio_view::TabState::default(),
                 replace,
             );
-        }
-        if video_view::supported(&path) {
-            return self.add_video_document(path, label, video_view::Playback::default(), replace);
         }
         let (code, encoding) = text::read(&path)?;
         if code.len() > 64 * 1024 * 1024 {
@@ -2912,6 +2914,13 @@ impl App {
             .is_none_or(|open| !same_path(open, &path));
         if audio_view::supported(&path) && !raster {
             return self.save_blank_audio(index, path);
+        }
+        if video_view::supported(&path)
+            && document.path.is_none()
+            && !raster
+            && editor_size(editor) == 0
+        {
+            return self.save_blank_video(index, path);
         }
         let blank_view = if document.path.is_none() && !raster && editor_size(editor) == 0 {
             if image_view::is_svg(&path) {
@@ -4282,6 +4291,9 @@ impl App {
             | terminal::NEW_CMD
             | terminal::IN_PANE
             | terminal::CLOSE_TAB => self.terminal_command(id)?,
+            terminal::CONTEXT_FIRST..=terminal::CONTEXT_LAST => {
+                self.terminal_context_command(id)?
+            }
             WELCOME_TERMINAL => self.terminal_command(terminal::IN_PANE)?,
             NEW | WELCOME_NEW => self.new_document()?,
             audio_view::NEW_AUDIO => self.new_audio()?,
@@ -4548,6 +4560,12 @@ impl App {
     }
 
     fn keyboard(&mut self, target: Handle, key: i32, modifiers: KeyModifiers) -> bool {
+        if modifiers.alt && key == 9 {
+            return false;
+        }
+        if key == 0x1b && self.cancel_tab_drag() {
+            return true;
+        }
         if self.keyboard_video(target, key, modifiers) {
             return true;
         }
