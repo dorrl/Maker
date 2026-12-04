@@ -301,6 +301,7 @@ pub(super) struct Playback {
     format: OutputFormat,
     source: Range<usize>,
     resampler: effects::Resampler,
+    mixer: Option<project::Mixer>,
     step: f64,
     cursor: usize,
     total: usize,
@@ -308,19 +309,28 @@ pub(super) struct Playback {
 }
 
 impl Playback {
-    pub fn start(wave: &Wave, source: Range<usize>, volume: u32) -> io::Result<Self> {
-        let format = (wave.rate(), wave.channels());
+    pub fn start(
+        wave: &Wave,
+        source: Range<usize>,
+        volume: u32,
+        project: Option<&project::Project>,
+    ) -> io::Result<Self> {
+        let format = if project.is_some() {
+            (project::RATE, 2)
+        } else {
+            (wave.rate(), wave.channels())
+        };
         let warm = output_ready(format);
         let idle = IDLE_OUTPUT.with_borrow_mut(Option::take).filter(|_| warm);
         if let Some(idle) = idle {
             if let Ok(playback) =
-                Self::start_with_device(wave, source.clone(), format, idle.device, volume)
+                Self::start_with_device(wave, source.clone(), format, idle.device, volume, project)
             {
                 return Ok(playback);
             }
             release_idle_output();
         }
-        Self::start_with_device(wave, source, format, open_output(format)?, volume)
+        Self::start_with_device(wave, source, format, open_output(format)?, volume, project)
     }
 
     fn start_with_device(
@@ -329,35 +339,51 @@ impl Playback {
         format: OutputFormat,
         device: Device,
         volume: u32,
+        project: Option<&project::Project>,
     ) -> io::Result<Self> {
-        let step = f64::from(wave.rate()) / f64::from(device.rate);
+        let step = f64::from(format.0) / f64::from(device.rate);
         let total = effects::converted_frames(source.len(), step);
+        let mixer = project.map(|project| project::Mixer::new(project, wave, device.rate));
         let mut playback = Self {
             device: Some(device),
             format,
             source,
-            resampler: effects::Resampler::new(step),
+            resampler: effects::Resampler::new(if mixer.is_some() { 1.0 } else { step }),
+            mixer,
             step,
             cursor: 0,
             total,
             played: 0,
         };
-        playback.submit(wave, STARTUP_BUFFERS, volume)?;
+        playback.submit(wave, STARTUP_BUFFERS, volume, project)?;
         Ok(playback)
     }
 
-    pub fn pump(&mut self, wave: &Wave, volume: u32) -> io::Result<bool> {
-        self.submit(wave, usize::MAX, volume)
+    pub fn pump(
+        &mut self,
+        wave: &Wave,
+        volume: u32,
+        project: Option<&project::Project>,
+    ) -> io::Result<bool> {
+        self.submit(wave, usize::MAX, volume, project)
     }
 
-    fn submit(&mut self, wave: &Wave, slots: usize, volume: u32) -> io::Result<bool> {
+    fn submit(
+        &mut self,
+        wave: &Wave,
+        slots: usize,
+        volume: u32,
+        project: Option<&project::Project>,
+    ) -> io::Result<bool> {
         let device = self.device.as_mut().unwrap();
-        let channels = wave.channels();
+        let channels = self.format.1;
         let output_channels = device.channels;
         let scale = f64::from(volume) / 100.0 * 32768.0;
-        let input = wave
-            .samples
-            .slice(self.source.start * channels..self.source.end * channels);
+        let input = project.is_none().then(|| {
+            wave.samples
+                .slice(self.source.start * channels..self.source.end * channels)
+        });
+        let mix_start = project::scale_frame(self.source.start, self.format.0, device.rate);
         for index in 0..slots.min(device.buffers.len()) {
             let buffer = &mut device.buffers[index];
             if buffer.queued {
@@ -377,13 +403,18 @@ impl Playback {
                 header.length = (frames * output_channels * 2) as u32;
                 for frame in 0..frames {
                     let source_frame = self.cursor + frame;
-                    let [left, right] = match input {
-                        wave::SampleSlice::Single(input) => {
-                            self.resampler.frame(input, channels, source_frame)
-                        }
-                        wave::SampleSlice::Double(input) => {
-                            self.resampler.frame(input, channels, source_frame)
-                        }
+                    let [left, right] = if let Some(project) = project {
+                        self.mixer
+                            .as_ref()
+                            .unwrap()
+                            .frame(project.sources(wave), mix_start + source_frame)
+                    } else {
+                        project::sample(
+                            &self.resampler,
+                            input.as_ref().unwrap(),
+                            channels,
+                            source_frame,
+                        )
                     };
                     let to_pcm = |sample: f64| (sample * scale).round() as i16;
                     header.data.add(frame * output_channels).write(to_pcm(left));
@@ -637,6 +668,7 @@ mod tests {
             format,
             Device::open(&MOCK, &[format])?,
             50,
+            None,
         )?;
         let block = 960;
         assert_eq!(playback.cursor, STARTUP_BUFFERS * block);
@@ -648,12 +680,12 @@ mod tests {
             .read()
         };
         assert_eq!(first_sample(&playback, 0), 4096);
-        assert!(!playback.pump(&wave, 0)?);
+        assert!(!playback.pump(&wave, 0, None)?);
         assert_eq!(first_sample(&playback, STARTUP_BUFFERS), 0);
         assert_eq!(playback.cursor, OUTPUT.count * block);
         drop(playback);
         assert!(output_ready(format));
-        let playback = Playback::start(&wave, 120..240, 100)?;
+        let playback = Playback::start(&wave, 120..240, 100, None)?;
         assert_eq!(first_sample(&playback, 0), 8192);
         let device = playback.device.as_ref().unwrap();
         assert_eq!(device.handle, 1);

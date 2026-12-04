@@ -1,6 +1,7 @@
 use super::*;
 use icons::Icon;
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     io::{Seek, SeekFrom},
     ops::Range,
@@ -11,13 +12,15 @@ mod device;
 mod drag;
 mod effects;
 mod media;
+mod project;
 mod wave;
 mod waveform;
 
 pub(super) use drag::DropLocation;
-use waveform::{surface_proc, waveform_rect};
+use waveform::surface_proc;
 
 pub(super) use media::FileFormat;
+pub(super) use project::{ProjectData, is_project, restore as restore_project, source_folder};
 use wave::{Precision, SampleSlice, Samples};
 pub(super) use wave::{Wave, is_draft, read_draft};
 pub(super) const NEW_AUDIO: usize = 710;
@@ -43,6 +46,12 @@ pub(super) const FIRST_SLIDER: usize = 727;
 pub(super) const LAST_SLIDER: usize = 729;
 pub(super) const VOLUME_SLIDER: usize = 730;
 pub(super) const VOLUME_BUTTON: usize = 731;
+pub(super) const NEW_PROJECT: usize = 732;
+pub(super) const ADD_TRACK: usize = 733;
+pub(super) const BLANK_TRACK: usize = 734;
+pub(super) const TRACK_LIST: usize = 735;
+pub(super) const TRACK_START: usize = 736;
+pub(super) const TRACK_START_LABEL: usize = 737;
 pub(super) const TIMER: usize = 14;
 pub(super) const OUTPUT_TIMER: usize = 15;
 pub(super) const READY: u32 = 0x8053;
@@ -215,6 +224,12 @@ pub(super) struct View {
     volume_button: Handle,
     volume_slider: Handle,
     volume: media_volume::Volume,
+    project: Option<project::Project>,
+    add_track: Handle,
+    blank_track: Handle,
+    track_list: Handle,
+    track_start: Handle,
+    track_start_label: Handle,
     settings: [EffectControls; PARAMETERS.len()],
     tips: Tooltips,
     peaks: Vec<[(f32, f32); 2]>,
@@ -260,7 +275,12 @@ impl View {
     pub(super) fn export(&self, target: &Path) -> io::Result<()> {
         let format = FileFormat::writable(target)
             .ok_or_else(|| io::Error::other(i18n::text("audio.save.format")))?;
-        format.save(&self.wave, target)
+        let wave = self.snapshot_wave()?;
+        if let Some(project) = &self.project {
+            format.save(&project::mix(project, &wave)?, target)
+        } else {
+            format.save(&wave, target)
+        }
     }
 
     fn new(parent: Handle, wave: Wave, dirty: bool, state: TabState) -> io::Result<Self> {
@@ -284,6 +304,12 @@ impl View {
             volume_button: 0,
             volume_slider: 0,
             volume: state.volume,
+            project: None,
+            add_track: 0,
+            blank_track: 0,
+            track_list: 0,
+            track_start: 0,
+            track_start_label: 0,
             settings: [EffectControls::default(); PARAMETERS.len()],
             tips: Tooltips::new(parent),
             peaks: Vec::new(),
@@ -326,6 +352,40 @@ impl View {
             ui::SliderBackground::Editor,
         )?;
         view.refresh_volume_controls();
+        for (slot, id, key) in [
+            (&mut view.add_track, ADD_TRACK, "audio.project.add"),
+            (&mut view.blank_track, BLANK_TRACK, "audio.project.blank"),
+        ] {
+            *slot = child(
+                parent,
+                id,
+                "BUTTON",
+                i18n::text(key),
+                BS_OWNERDRAW | WS_TABSTOP | BS_NOTIFY,
+            )?;
+            chrome::watch_control(*slot, true);
+        }
+        view.track_list = child(
+            parent,
+            TRACK_LIST,
+            "COMBOBOX",
+            "",
+            WS_TABSTOP | WS_VSCROLL | 3,
+        )?;
+        view.track_start = ui::input(
+            parent,
+            TRACK_START,
+            "",
+            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | 1,
+        )?;
+        send(view.track_start, 0x00c5, 14, 0);
+        view.track_start_label = child(
+            parent,
+            TRACK_START_LABEL,
+            "STATIC",
+            i18n::text("audio.project.start"),
+            SS_OWNERDRAW | SS_NOTIFY,
+        )?;
         for (index, (controls, spec)) in view.settings.iter_mut().zip(PARAMETERS).enumerate() {
             controls.label = child(
                 parent,
@@ -355,7 +415,11 @@ impl View {
     }
 
     pub fn dirty(&self) -> bool {
-        self.revision != self.saved
+        self.revision != self.saved || self.project.as_ref().is_some_and(project::Project::dirty)
+    }
+
+    pub(super) fn is_project(&self) -> bool {
+        self.project.is_some()
     }
 
     pub fn busy(&self) -> bool {
@@ -453,13 +517,20 @@ impl View {
         Ok(())
     }
 
-    pub(super) fn session_draft(&self) -> io::Result<String> {
+    fn snapshot_wave(&self) -> io::Result<Cow<'_, Wave>> {
         if let Some(cache) = &self.cache {
-            Wave {
+            Ok(Cow::Owned(Wave {
                 format: self.wave.format,
                 samples: Samples::map(cache.file.try_clone()?, cache.samples, cache.precision)?,
-            }
-            .draft()
+            }))
+        } else {
+            Ok(Cow::Borrowed(&self.wave))
+        }
+    }
+
+    pub(super) fn session_draft(&self) -> io::Result<String> {
+        if self.cache.is_some() {
+            self.snapshot_wave()?.draft()
         } else {
             self.wave.draft()
         }
@@ -476,7 +547,14 @@ impl View {
                     .iter()
                     .flat_map(|control| [control.slider, control.edit]),
             )
-            .chain([self.buttons[APPLY_INDEX], self.surface])
+            .chain([
+                self.buttons[APPLY_INDEX],
+                self.add_track,
+                self.blank_track,
+                self.track_list,
+                self.track_start,
+                self.surface,
+            ])
     }
 
     fn contains(&self, window: Handle) -> bool {
@@ -504,6 +582,7 @@ impl View {
             for window in self
                 .keyboard_controls()
                 .chain(self.settings.iter().map(|control| control.label))
+                .chain([self.track_start_label])
             {
                 show(window, false);
             }
@@ -615,6 +694,44 @@ impl View {
             self.buttons[APPLY_INDEX],
             slot(&mut x, &mut y, height, height, false),
         );
+        x = left;
+        y += height + px(4);
+        place_control(
+            self.add_track,
+            slot(&mut x, &mut y, height, height * 2 + px(4), false),
+        );
+        place_control(self.blank_track, slot(&mut x, &mut y, height, height, true));
+        if self.project.is_some() {
+            let rect = slot(&mut x, &mut y, px(230), px(230), true);
+            place_control(self.track_list, rect);
+            place(
+                self.track_list,
+                rect.left,
+                rect.top,
+                rect.width(),
+                height + px(190),
+            );
+            let start = slot(&mut x, &mut y, px(145), px(145), false);
+            let split = start.left + px(82).min(start.width() / 2);
+            place_control(
+                self.track_start_label,
+                Rect {
+                    right: split,
+                    ..start
+                },
+            );
+            place_control(
+                self.track_start,
+                Rect {
+                    left: split,
+                    ..start
+                },
+            );
+        } else {
+            for window in [self.track_list, self.track_start, self.track_start_label] {
+                show(window, false);
+            }
+        }
         let top = (y + height + padding).min((area.bottom - px(30)).max(area.top));
         place(
             self.surface,
@@ -632,7 +749,7 @@ impl View {
     fn refresh(&self) {
         let locked = self.busy();
         let has_selection = !self.cursor.range().is_empty();
-        let has_play_range = has_selection || self.cursor.frame < self.wave.frames();
+        let has_play_range = !self.play_range().is_empty();
         for (window, enabled) in self.buttons.into_iter().zip([
             !locked && (has_play_range || self.playback.is_some()),
             self.recording.is_some()
@@ -673,6 +790,20 @@ impl View {
                 self.tips.control(handle, text);
                 enable_control(handle, !locked);
             }
+        }
+        for (window, key) in [
+            (self.add_track, "audio.project.add"),
+            (self.blank_track, "audio.project.blank"),
+            (self.track_list, "audio.project.track"),
+            (self.track_start, "audio.project.start"),
+        ] {
+            self.tips.control(window, i18n::text(key));
+            let can_add = self
+                .project
+                .as_ref()
+                .is_none_or(|project| project.len() < project::MAX_TRACKS);
+            let is_add = window == self.add_track || window == self.blank_track;
+            enable_control(window, !locked && (!is_add || can_add));
         }
         repaint(self.surface);
     }
@@ -784,8 +915,45 @@ impl View {
     }
 
     fn after_edit(&mut self) {
+        if let Some(project) = &self.project {
+            project.touch();
+        }
         self.rebuild_peaks();
         self.reveal_cursor();
+    }
+
+    fn play_range(&self) -> Range<usize> {
+        if let Some(project) = &self.project {
+            return project.range(&self.wave, self.cursor);
+        }
+        let range = self.cursor.range();
+        if range.is_empty() {
+            self.cursor.frame..self.wave.frames()
+        } else {
+            range
+        }
+    }
+
+    fn output_format(&self) -> (u32, usize) {
+        if self.project.is_some() {
+            (project::RATE, 2)
+        } else {
+            (self.wave.rate(), self.wave.channels())
+        }
+    }
+
+    fn playhead(&self) -> Option<usize> {
+        let frame = self.playback.as_ref().map(device::Playback::position)?;
+        if let Some(project) = &self.project {
+            let relative = frame.checked_sub(project.start())?;
+            Some(project::scale_frame(
+                relative,
+                project::RATE,
+                self.wave.rate(),
+            ))
+        } else {
+            Some(frame)
+        }
     }
 
     fn status(&self) -> String {
@@ -824,6 +992,7 @@ impl Drop for View {
         for window in self
             .keyboard_controls()
             .chain(self.settings.iter().map(|control| control.label))
+            .chain([self.track_start_label])
             .filter(|&window| window != 0)
         {
             unsafe { DestroyWindow(window) };
@@ -844,6 +1013,17 @@ pub(super) fn paint_control(item: &DrawItem, palette: Paint) {
     }
     let px = |unit: i32| (unit * palette.dpi / 96).max(1);
     fill(item.dc, item.rect, palette.background);
+    if id == TRACK_START_LABEL {
+        draw_label(
+            item.dc,
+            item.rect,
+            i18n::text("audio.project.start"),
+            palette.font,
+            palette.muted,
+            false,
+        );
+        return;
+    }
     if matches!(id, PITCH_LABEL | SPEED_LABEL | GAIN_LABEL) {
         let (icon, unit) = match id {
             PITCH_LABEL => (Icon::Pitch, i18n::text("audio.pitch.unit")),
@@ -875,6 +1055,8 @@ pub(super) fn paint_control(item: &DrawItem, palette: Paint) {
         RECORD if caption(item.window) == i18n::text("audio.finish.recording") => {
             (Icon::Stop, true)
         }
+        ADD_TRACK => (Icon::AddTrack, false),
+        BLANK_TRACK => (Icon::Plus, false),
         _ => (BUTTONS[id - FIRST_BUTTON].1, false),
     };
     let tint = chrome::button_tint(item, palette, palette.control_rgb, active);
@@ -1015,8 +1197,8 @@ impl App {
         let view = self
             .active
             .and_then(|index| self.documents[index].audio.as_ref())?;
-        (view.wave.frames() > 0 && !view.busy() && !self.audio_is_playing())
-            .then(|| (view.wave.rate(), view.wave.channels()))
+        (!view.play_range().is_empty() && !view.busy() && !self.audio_is_playing())
+            .then(|| view.output_format())
     }
 
     pub(super) fn queue_audio_output(&self) {
@@ -1066,6 +1248,171 @@ impl App {
             TabState::default(),
             self.active_new_tab(),
         )
+    }
+
+    pub(super) fn new_sound_project(&mut self) -> io::Result<()> {
+        let name = self.blank_name();
+        let path = self.make_project_path(None, &name)?;
+        self.add_sound_document(
+            path,
+            format!("{name}.sound"),
+            ProjectData::blank(track_name(1)),
+            true,
+            TabState::default(),
+            self.active_new_tab(),
+        )
+    }
+
+    fn make_project_path(&self, source: Option<&Path>, label: &str) -> io::Result<PathBuf> {
+        let root = self
+            .root
+            .as_deref()
+            .or_else(|| source.and_then(project::source_folder));
+        if let Some(root) = root {
+            project::project_path(root, label)
+        } else {
+            project::project_path(&std::env::current_dir()?, label)
+        }
+    }
+
+    pub(super) fn add_sound_document(
+        &mut self,
+        path: PathBuf,
+        label: String,
+        data: ProjectData,
+        dirty: bool,
+        state: TabState,
+        replace: Option<usize>,
+    ) -> io::Result<()> {
+        let audio = project::Project::open(self.window, data, dirty, state)?;
+        self.add_document_with_media(
+            Some(path),
+            label,
+            "",
+            Encoding::default(),
+            Some(DocumentMedia::Audio(audio)),
+            replace,
+        )
+    }
+
+    pub(super) fn duplicate_sound_project(
+        &mut self,
+        source: &Path,
+        label: String,
+        data: ProjectData,
+        state: TabState,
+    ) -> io::Result<()> {
+        let name = Path::new(&label)
+            .file_stem()
+            .unwrap_or(source.as_os_str())
+            .to_string_lossy();
+        let path = self.make_project_path(Some(source), &name)?;
+        self.add_sound_document(path, label, data, true, state, None)
+    }
+
+    pub(super) fn add_audio_track(
+        &mut self,
+        index: usize,
+        path: Option<&Path>,
+        start: usize,
+    ) -> io::Result<()> {
+        let document = &self.documents[index];
+        let view = document.audio.as_ref().unwrap();
+        if view.busy() || self.audio_transfer_pending(document.editor) {
+            return Err(io::Error::other(i18n::text("audio.processing")));
+        }
+        let count = view.project.as_ref().map_or(1, project::Project::len);
+        if count >= project::MAX_TRACKS {
+            return Err(io::Error::other(i18n::text("audio.project.limit")));
+        }
+        let (label, wave) = if let Some(path) = path {
+            (file_name(path).into_owned(), open(path)?)
+        } else {
+            (track_name(count + 1), Wave::blank())
+        };
+        let new_path = if view.is_project() {
+            None
+        } else {
+            let name = Path::new(&document.label)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy();
+            Some((
+                self.make_project_path(document.path.as_deref(), &name)?,
+                format!("{name}.sound"),
+            ))
+        };
+        let document = &mut self.documents[index];
+        let view = document.audio.as_mut().unwrap();
+        let promoted = new_path.is_some();
+        if let Some((path, label)) = new_path {
+            project::Project::attach(view, document.label.clone());
+            document.path = Some(path);
+            document.label = label;
+        }
+        view.project.as_mut().unwrap().append(label, start, wave);
+        view.update_tracks();
+        let result = view.select_track(count);
+        self.layout_audio();
+        self.audio_changed(index);
+        if promoted {
+            self.refresh_tab();
+            self.update_status();
+        }
+        result.map(|_| ())
+    }
+
+    pub(super) fn choose_audio_track(&mut self, window: Handle) {
+        let Some(index) = self.audio_index(window) else {
+            return;
+        };
+        let selection = send(window, 0x0147, 0, 0); // CB_GETCURSEL
+        if selection >= 0 {
+            self.select_audio_track(index, selection as usize);
+        }
+    }
+
+    fn select_audio_track(&mut self, index: usize, track: usize) {
+        if self.audio_transfer_pending(self.documents[index].editor) {
+            self.documents[index]
+                .audio
+                .as_ref()
+                .unwrap()
+                .update_track_selection();
+            return;
+        }
+        let view = self.documents[index].audio.as_mut().unwrap();
+        match view.select_track(track) {
+            Ok(true) => self.audio_changed(index),
+            Ok(false) => view.update_track_selection(),
+            Err(error) => self.report(&error.to_string()),
+        }
+    }
+
+    pub(super) fn change_audio_track_start(&mut self, window: Handle) {
+        let Some(index) = self.audio_index(window) else {
+            return;
+        };
+        if self.audio_transfer_pending(self.documents[index].editor) {
+            return;
+        }
+        let view = self.documents[index].audio.as_mut().unwrap();
+        let input = caption(window);
+        let result = input.trim().replace(',', ".").parse().unwrap_or(f64::NAN);
+        let Some(project) = &mut view.project else {
+            return;
+        };
+        let previous = project.start();
+        let result = project.set_start(result);
+        if project.start() != previous {
+            view.playback = None;
+        }
+        view.update_track_start();
+        match result {
+            Ok(true) => self.audio_changed(index),
+            Ok(false) => {}
+            Err(error) => self.report(&error.to_string()),
+        }
     }
 
     pub(super) fn add_audio_document(
@@ -1232,6 +1579,17 @@ impl App {
                 frame: view.cursor.range().start,
             });
         }
+        if matches!(id, ADD_TRACK | BLANK_TRACK) {
+            let start = view.project.as_ref().map_or(0, project::Project::start)
+                + project::to_project(view.cursor.range().start, view.wave.rate());
+            if id == BLANK_TRACK {
+                return self.add_audio_track(index, None, start);
+            }
+            return self.open_media_picker(media_picker::Target::AudioTrack {
+                editor: self.documents[index].editor,
+                start,
+            });
+        }
         if matches!(id, PLAY | RECORD) {
             let was_playing = view.playback.is_some();
             for doc in &mut self.documents {
@@ -1262,16 +1620,13 @@ impl App {
         }
         match id {
             PLAY => {
-                let range = if range.is_empty() {
-                    view.cursor.frame..view.wave.frames()
-                } else {
-                    range
-                };
+                let range = view.play_range();
                 if !range.is_empty() {
                     view.playback = Some(device::Playback::start(
                         &view.wave,
                         range,
                         view.volume.output(),
+                        view.project.as_ref(),
                     )?);
                 }
             }
@@ -1310,6 +1665,20 @@ impl App {
             return true;
         }
         let view = self.documents[index].audio.as_mut().unwrap();
+        if window == view.track_start {
+            if key == 13 {
+                self.change_audio_track_start(window);
+                return true;
+            }
+            if key == 27 {
+                view.update_track_start();
+                return true;
+            }
+            return false;
+        }
+        if window == view.track_list {
+            return false;
+        }
         if !ctrl && (window == view.surface || window == view.volume_button) {
             match key {
                 0x26 | 0x28 => {
@@ -1373,7 +1742,7 @@ impl App {
         }
         let frame = view.cursor.frame;
         let frames = view.wave.frames();
-        let wave = waveform_rect(bounds(window), self.dpi);
+        let wave = view.waveform_rect(bounds(window), self.dpi);
         let step = if ctrl {
             1
         } else {
@@ -1498,7 +1867,7 @@ impl App {
                 continue;
             };
             if let Some(playback) = &mut view.playback {
-                let result = playback.pump(&view.wave, view.volume.output());
+                let result = playback.pump(&view.wave, view.volume.output(), view.project.as_ref());
                 running |= matches!(result, Ok(false));
                 if matches!(result, Ok(false)) {
                     repaint(view.surface);
@@ -1547,6 +1916,38 @@ impl App {
         self.finish_audio(index)?;
         let document = &self.documents[index];
         let view = document.audio.as_ref().unwrap();
+        if view.is_project() {
+            if save_as {
+                let suggestion = Path::new(&document.label).with_extension("wav");
+                let Some(path) =
+                    FileFormat::Wav.save_dialog(self.window, suggestion.as_os_str())?
+                else {
+                    return Ok(false);
+                };
+                if self.find_open_path(&path).is_some() {
+                    return Err(io::Error::other(i18n::text(
+                        "ui.this.file.is.already.open.in.another",
+                    )));
+                }
+                view.export(&path)?;
+                self.report(i18n::text("ui.saved"));
+                self.request_git_refresh();
+                return Ok(true);
+            }
+            if view.dirty() {
+                let document = &mut self.documents[index];
+                document
+                    .audio
+                    .as_mut()
+                    .unwrap()
+                    .save_project(document.path.as_deref().unwrap())?;
+                self.audio_changed(index);
+                self.refresh_tab();
+                self.report(i18n::text("ui.saved"));
+                self.request_git_refresh();
+            }
+            return Ok(true);
+        }
         let existing = document
             .path
             .as_ref()
@@ -1644,7 +2045,7 @@ impl App {
             }
             let controls: Vec<_> = view
                 .keyboard_controls()
-                .filter(|&control| control != surface)
+                .filter(|&control| control != surface && is_shown(control))
                 .chain(view.settings.map(|control| control.label))
                 .map(|control| relative_rect(control, self.window))
                 .collect();
@@ -1800,6 +2201,10 @@ impl App {
         fs::remove_file(path)?;
         Ok(())
     }
+}
+
+fn track_name(number: usize) -> String {
+    i18n::message("audio.project.number", &[number.to_string()])
 }
 
 #[cfg(test)]

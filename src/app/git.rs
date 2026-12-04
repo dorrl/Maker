@@ -29,6 +29,7 @@ pub(super) const REF_PICK_START: usize = 2000;
 pub(super) const REF_PICK_END: usize = 2399;
 pub(super) const READY: u32 = 0x8004;
 const MAX_DIFF: usize = 2 * 1024 * 1024;
+const PULL_ARGS: &[&str] = &["pull", "--ff-only", "--no-rebase", "--no-autostash"];
 
 thread_local! {
     static SIDEBAR_APPEARANCE: Cell<(usize, bool)> = const { Cell::new((EXPLORER_VIEW, false)) };
@@ -42,11 +43,18 @@ pub(super) struct Change {
     pub staged: bool,
 }
 
-#[derive(PartialEq, Eq)]
 struct Snapshot {
     root: PathBuf,
     branch: String,
+    upstream: Option<Upstream>,
     changes: Vec<Change>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Upstream {
+    name: String,
+    ahead: usize,
+    behind: usize,
 }
 
 #[derive(Default)]
@@ -109,31 +117,41 @@ enum Operation {
     Remote(RemoteAction),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum RemoteAction {
     Fetch,
     Pull,
     Push,
+    Sync { branch: String, upstream: String },
 }
 
 impl RemoteAction {
     const BUTTONS: [(usize, Self); 3] =
         [(FETCH, Self::Fetch), (PULL, Self::Pull), (PUSH, Self::Push)];
 
-    fn label(self) -> &'static str {
+    fn label(&self) -> &'static str {
         i18n::text(match self {
             Self::Fetch => "git.fetch",
             Self::Pull => "git.pull",
             Self::Push => "git.push",
+            Self::Sync { .. } => "git.sync",
         })
     }
 
-    const fn args(self) -> &'static [&'static str] {
-        match self {
+    fn run(&self, program: &Path, root: &Path) -> io::Result<Snapshot> {
+        let args: &[&str] = match self {
             Self::Fetch => &["fetch"],
-            Self::Pull => &["pull", "--ff-only", "--no-rebase", "--no-autostash"],
+            Self::Pull => PULL_ARGS,
             Self::Push => &["push"],
+            Self::Sync { branch, upstream } => {
+                return sync_changes(program, root, branch, upstream);
+            }
+        };
+        let output = command(program, root).args(args).output()?;
+        if !output.status.success() {
+            return Err(command_error(&output));
         }
+        status(program, root)
     }
 }
 
@@ -272,11 +290,63 @@ impl Panel {
         Ok(())
     }
 
-    fn refresh_remote_buttons(&self) {
-        let enabled = self.pending.is_none() && self.job.as_ref().is_none_or(|job| job.background);
+    pub(super) fn show_sync(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.changes.is_empty())
+    }
+
+    fn actions_ready(&self) -> bool {
+        self.pending.is_none() && self.job.as_ref().is_none_or(|job| job.background)
+    }
+
+    fn refresh_primary_button(&self) {
+        let sync = self.show_sync();
+        let upstream = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.upstream.as_ref());
+        let syncing = matches!(
+            self.pending,
+            Some(Operation::Remote(RemoteAction::Sync { .. }))
+        ) || self
+            .job
+            .as_ref()
+            .is_some_and(|job| matches!(job.remote, Some(RemoteAction::Sync { .. })));
+        let label = if sync {
+            if syncing {
+                format!("⟳ {}", i18n::text("git.sync_running"))
+            } else {
+                let mut label = format!("⟳ {}", i18n::text("git.sync"));
+                if let Some(upstream) = upstream {
+                    if upstream.behind > 0 {
+                        label.push_str(&format!(" {}↓", upstream.behind));
+                    }
+                    if upstream.ahead > 0 {
+                        label.push_str(&format!(" {}↑", upstream.ahead));
+                    }
+                }
+                label
+            }
+        } else {
+            i18n::text("ui.commit").to_owned()
+        };
+        if caption(self.commit) != label {
+            title(self.commit, &label);
+            repaint(self.commit);
+        }
+        enable_control(
+            self.commit,
+            self.actions_ready() && (!sync || upstream.is_some()),
+        );
+    }
+
+    fn refresh_action_buttons(&self) {
+        let enabled = self.actions_ready();
         for button in self.graph.remote {
             enable_control(button, enabled);
         }
+        self.refresh_primary_button();
     }
 }
 
@@ -288,7 +358,7 @@ fn spawn_job(
 ) -> io::Result<Job> {
     let background = matches!(operation, Operation::Status);
     let remote = match &operation {
-        Operation::Remote(action) => Some(*action),
+        Operation::Remote(action) => Some(action.clone()),
         _ => None,
     };
     let (sender, result) = mpsc::channel();
@@ -347,6 +417,37 @@ pub(super) fn paint_remote_button(item: &DrawItem, palette: Paint) {
     line(-5, 5 * direction, 6, 5 * direction);
 }
 
+pub(super) fn paint_primary_button(item: &DrawItem, palette: Paint, sync: bool) {
+    let enabled = unsafe { IsWindowEnabled(item.window) } != 0;
+    let face = if sync && enabled {
+        let tint = chrome::button_tint(item, palette, palette.accent, false);
+        motion::mix(palette.accent, tint, 0.35)
+    } else {
+        chrome::button_tint(item, palette, palette.control_rgb, false)
+    };
+    let text = if !enabled {
+        palette.muted
+    } else if sync {
+        let luma = (face & 255) * 299 + ((face >> 8) & 255) * 587 + ((face >> 16) & 255) * 114;
+        if luma >= 128_000 {
+            rgb(0, 0, 0)
+        } else {
+            rgb(255, 255, 255)
+        }
+    } else {
+        palette.foreground
+    };
+    fill_color(item.dc, item.rect, face);
+    draw_label(
+        item.dc,
+        item.rect,
+        &caption(item.window),
+        palette.font,
+        text,
+        true,
+    );
+}
+
 pub(super) fn paint_sidebar_tab(item: &DrawItem, palette: Paint) {
     let is_git = item.id as usize == CHANGES_VIEW;
     let (active_view, sidebar_right) = SIDEBAR_APPEARANCE.get();
@@ -401,13 +502,13 @@ pub(super) fn paint_sidebar_tab(item: &DrawItem, palette: Paint) {
 impl App {
     pub(super) fn refresh_git_locale(&self) {
         for (window, key) in [
-            (self.git.commit, "ui.commit"),
             (self.git.stage, "ui.stage"),
             (self.git.unstage, "ui.unstage"),
         ] {
             title(window, i18n::text(key));
         }
         edit_hint(self.git.message, i18n::text("ui.commit.message"));
+        self.git.refresh_primary_button();
         self.git.graph.refresh_locale();
     }
 
@@ -519,6 +620,7 @@ impl App {
             self.git.pending_preview = None;
             self.git.graph.reset();
             title(self.git.message, "");
+            self.git.refresh_primary_button();
             if self.git.open {
                 self.show_git_items();
             } else {
@@ -548,14 +650,23 @@ impl App {
             };
             let root = job.root.clone();
             let background = job.background;
-            let remote = job.remote;
+            let remote = job.remote.clone();
+            let syncing = matches!(&remote, Some(RemoteAction::Sync { .. }));
             self.git.job = None;
             if self.root.as_ref() == Some(&root) {
+                if syncing {
+                    self.files_stale = true;
+                }
+                let refresh_tree = syncing && result.is_ok() && self.sidebar && self.is_tree();
+                let rescan = syncing && result.is_err();
                 match result {
                     Ok(Reply::Status(snapshot, completed)) => {
                         let first = self.git.snapshot.is_none();
-                        let changed = self.git.snapshot.as_ref() != Some(&snapshot)
-                            || self.git.notice.is_some();
+                        let changed = self.git.snapshot.as_ref().is_none_or(|previous| {
+                            previous.root != snapshot.root
+                                || previous.branch != snapshot.branch
+                                || previous.changes != snapshot.changes
+                        }) || self.git.notice.is_some();
                         if changed {
                             self.git.badges = Badges::from_snapshot(&snapshot);
                         }
@@ -582,9 +693,12 @@ impl App {
                                 if first {
                                     self.layout();
                                 }
-                            } else {
+                            } else if !refresh_tree {
                                 self.update_explorer_badges();
                             }
+                        }
+                        if refresh_tree {
+                            self.show_files("");
                         }
                     }
                     Ok(Reply::Empty) => {
@@ -629,7 +743,8 @@ impl App {
                     }
                     Ok(Reply::Diff(..) | Reply::CommitPreview(..)) => unreachable!(),
                 }
-                self.git.next_scan = Instant::now() + Duration::from_secs(3);
+                self.git.next_scan =
+                    Instant::now() + Duration::from_secs(if rescan { 0 } else { 3 });
             }
         }
         if let Some(operation) = self.git.pending.take()
@@ -649,7 +764,7 @@ impl App {
             }
             self.git.next_scan = Instant::now() + Duration::from_secs(3);
         }
-        self.git.refresh_remote_buttons();
+        self.git.refresh_action_buttons();
         self.check_git_graph();
     }
 
@@ -737,18 +852,11 @@ impl App {
             REF_PICK_START..=REF_PICK_END => self.select_graph_ref(id - REF_PICK_START),
             REFRESH => self.request_git_refresh(),
             FETCH | PULL | PUSH => {
-                if self.git.has_repository()
-                    && self.git.pending.is_none()
-                    && self.git.job.as_ref().is_none_or(|job| job.background)
-                    && let Some((_, action)) = RemoteAction::BUTTONS
-                        .into_iter()
-                        .find(|&(button, _)| button == id)
+                if let Some((_, action)) = RemoteAction::BUTTONS
+                    .into_iter()
+                    .find(|&(button, _)| button == id)
                 {
-                    self.start_git_action(Operation::Remote(action))?;
-                    self.report(&i18n::message(
-                        "git.remote_running",
-                        &[action.label().to_owned()],
-                    ));
+                    self.start_git_remote(action)?;
                 }
             }
             STAGE | UNSTAGE => {
@@ -776,6 +884,16 @@ impl App {
                     self.start_git_action(Operation::Index { changes, stage })?;
                 }
             }
+            COMMIT if self.git.show_sync() => {
+                if let Some(snapshot) = &self.git.snapshot
+                    && let Some(upstream) = &snapshot.upstream
+                {
+                    self.start_git_remote(RemoteAction::Sync {
+                        branch: snapshot.branch.clone(),
+                        upstream: upstream.name.clone(),
+                    })?;
+                }
+            }
             COMMIT => {
                 let message = caption(self.git.message);
                 if message.trim().is_empty() {
@@ -788,6 +906,15 @@ impl App {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn start_git_remote(&mut self, action: RemoteAction) -> io::Result<()> {
+        if self.git.has_repository() && self.git.actions_ready() {
+            let label = action.label();
+            self.start_git_action(Operation::Remote(action))?;
+            self.report(&i18n::message("git.remote_running", &[label.to_owned()]));
         }
         Ok(())
     }
@@ -869,7 +996,7 @@ impl App {
         unsafe {
             SetTimer(self.window, TIMER, 400, 0);
         }
-        self.git.refresh_remote_buttons();
+        self.git.refresh_action_buttons();
         Ok(())
     }
 
@@ -890,7 +1017,7 @@ impl App {
         self.open_diff_tab((path, change.staged), label, content)
     }
 
-    fn open_diff_tab(
+    pub(super) fn open_diff_tab(
         &mut self,
         name: (PathBuf, bool),
         label: String,
@@ -1023,16 +1150,10 @@ fn run_at(program: &Path, root: &Path, operation: Operation) -> io::Result<Reply
                 Some(Completed::Commit),
             ))
         }
-        Operation::Remote(action) => {
-            let output = command(program, root).args(action.args()).output()?;
-            if !output.status.success() {
-                return Err(command_error(&output));
-            }
-            Ok(Reply::Status(
-                status(program, root)?,
-                Some(Completed::Remote(action)),
-            ))
-        }
+        Operation::Remote(action) => Ok(Reply::Status(
+            action.run(program, root)?,
+            Some(Completed::Remote(action)),
+        )),
         Operation::ShowCommit(id, subject) => {
             let mut git = command(program, root);
             git.args([
@@ -1144,6 +1265,7 @@ fn status(program: &Path, root: &Path) -> io::Result<Snapshot> {
             "--porcelain=v1",
             "-z",
             "--branch",
+            "--ahead-behind",
             "--untracked-files=all",
             "--renames",
         ])
@@ -1154,9 +1276,79 @@ fn status(program: &Path, root: &Path) -> io::Result<Snapshot> {
     Ok(parse_status(root, &output.stdout))
 }
 
+fn sync_status(program: &Path, root: &Path, branch: &str, upstream: &str) -> io::Result<Snapshot> {
+    let snapshot = status(program, root)?;
+    if snapshot.branch != branch
+        || snapshot
+            .upstream
+            .as_ref()
+            .map(|tracking| tracking.name.as_str())
+            != Some(upstream)
+    {
+        return Err(io::Error::other(i18n::text("git.sync_branch_changed")));
+    }
+    if !snapshot.changes.is_empty() {
+        return Err(io::Error::other(i18n::text("git.sync_dirty")));
+    }
+    Ok(snapshot)
+}
+
+fn sync_changes(program: &Path, root: &Path, branch: &str, upstream: &str) -> io::Result<Snapshot> {
+    sync_status(program, root, branch, upstream)?;
+    let local_ref = format!("refs/heads/{branch}");
+    let target = command(program, root)
+        .args([
+            "for-each-ref",
+            "--format=%(upstream:remotename)%00%(upstream:remoteref)",
+            "--",
+            &local_ref,
+        ])
+        .output()?;
+    if !target.status.success() {
+        return Err(command_error(&target));
+    }
+    let target = String::from_utf8_lossy(&target.stdout);
+    let (remote, remote_ref) = target
+        .trim_end_matches(['\r', '\n'])
+        .split_once('\0')
+        .filter(|(remote, reference)| !remote.is_empty() && reference.starts_with("refs/heads/"))
+        .ok_or_else(|| io::Error::other(i18n::text("git.sync_tracking_required")))?;
+
+    let pull = command(program, root)
+        .args(PULL_ARGS)
+        .args(["--", remote, remote_ref])
+        .output()?;
+    if !pull.status.success() {
+        return Err(command_error(&pull));
+    }
+
+    let snapshot = sync_status(program, root, branch, upstream)?;
+    if snapshot
+        .upstream
+        .as_ref()
+        .is_some_and(|tracking| tracking.ahead > 0)
+    {
+        let push = command(program, root)
+            .args([
+                "push",
+                "--no-follow-tags",
+                "--",
+                remote,
+                &format!("{local_ref}:{remote_ref}"),
+            ])
+            .output()?;
+        if !push.status.success() {
+            return Err(command_error(&push));
+        }
+        return status(program, root);
+    }
+    Ok(snapshot)
+}
+
 fn parse_status(root: &Path, bytes: &[u8]) -> Snapshot {
     let mut entries = bytes.split(|byte| *byte == 0);
     let mut branch = "HEAD".to_owned();
+    let mut upstream = None;
     let mut changes = Vec::new();
     while let Some(entry) = entries.next() {
         if let Some(raw) = entry.strip_prefix(b"## ") {
@@ -1164,7 +1356,28 @@ fn parse_status(root: &Path, bytes: &[u8]) -> Snapshot {
             let label = attempt
                 .strip_prefix("No commits yet on ")
                 .unwrap_or(&attempt);
-            branch = label.split("...").next().unwrap_or(label).to_owned();
+            if let Some((name, tracking)) = label.split_once("...") {
+                branch = name.to_owned();
+                let (name, counts) = tracking.split_once(" [").unwrap_or((tracking, ""));
+                let counts = counts.trim_end_matches(']');
+                if !name.is_empty() && counts != "gone" {
+                    let mut next = Upstream {
+                        name: name.to_owned(),
+                        ahead: 0,
+                        behind: 0,
+                    };
+                    for count in counts.split(", ") {
+                        if let Some(value) = count.strip_prefix("ahead ") {
+                            next.ahead = value.parse().unwrap_or(0);
+                        } else if let Some(value) = count.strip_prefix("behind ") {
+                            next.behind = value.parse().unwrap_or(0);
+                        }
+                    }
+                    upstream = Some(next);
+                }
+            } else {
+                branch = label.to_owned();
+            }
             continue;
         }
         if entry.len() < 4 || entry[2] != b' ' {
@@ -1219,6 +1432,7 @@ fn parse_status(root: &Path, bytes: &[u8]) -> Snapshot {
     Snapshot {
         root: root.to_owned(),
         branch,
+        upstream,
         changes,
     }
 }
@@ -1251,6 +1465,29 @@ fn command_error(output: &Output) -> io::Error {
 mod tests {
     use super::*;
 
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(name: &str) -> io::Result<Self> {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let parent = std::env::temp_dir().canonicalize()?;
+            let root = parent.join(format!("maker-git-{name}-{}-{nonce}", std::process::id()));
+            fs::create_dir(&root)?;
+            let root = root.canonicalize()?;
+            assert_eq!(root.parent(), Some(parent.as_path()));
+            Ok(Self(root))
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn explorer_badges_merge_git_states_and_mark_parent_folders() {
         let snapshot = parse_status(
@@ -1281,6 +1518,7 @@ mod tests {
         let snapshot = parse_status(Path::new("C:\\repo"),
             "## main...origin/main [ahead 1]\0MM 한글.txt\0R  new file.rs\0old file.rs\0?? space name.ts\0".as_bytes());
         assert_eq!(snapshot.branch, "main");
+        assert_eq!(snapshot.upstream.unwrap().ahead, 1);
         assert_eq!(snapshot.changes.len(), 4);
         assert_eq!(snapshot.changes[0].path, Path::new("한글.txt"));
         assert!(snapshot.changes[0].staged && !snapshot.changes[1].staged);
@@ -1292,28 +1530,166 @@ mod tests {
     }
 
     #[test]
+    fn clean_source_control_button_shows_sync_and_commit_counts() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerGitSyncButtonTest";
+        setup(class, window_proc)?;
+        chrome::register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        let root = Path::new("C:\\repo");
+        for (status, label, enabled) in [
+            (
+                b"## main...origin/main [ahead 1, behind 2]\0".as_slice(),
+                format!("⟳ {} 2↓ 1↑", i18n::text("git.sync")),
+                true,
+            ),
+            (
+                b"## main...origin/main\0".as_slice(),
+                format!("⟳ {}", i18n::text("git.sync")),
+                true,
+            ),
+            (
+                b"## main...origin/main [gone]\0".as_slice(),
+                format!("⟳ {}", i18n::text("git.sync")),
+                false,
+            ),
+            (
+                b"## HEAD (no branch)\0".as_slice(),
+                format!("⟳ {}", i18n::text("git.sync")),
+                false,
+            ),
+            (
+                b"## main...origin/main [ahead 1]\0?? new.txt\0".as_slice(),
+                i18n::text("ui.commit").to_owned(),
+                true,
+            ),
+            (
+                b"## main...origin/main\0A  staged.txt\0".as_slice(),
+                i18n::text("ui.commit").to_owned(),
+                true,
+            ),
+        ] {
+            app.git.snapshot = Some(parse_status(root, status));
+            app.git.refresh_primary_button();
+            assert_eq!(caption(app.git.commit), label);
+            assert_eq!(unsafe { IsWindowEnabled(app.git.commit) != 0 }, enabled);
+        }
+        unsafe { DestroyWindow(window) };
+        Ok(())
+    }
+
+    #[test]
+    fn sync_pulls_and_pushes_the_tracked_branch_and_preserves_diverged_history() -> io::Result<()> {
+        let program = match git_path() {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let dir = TestDirectory::new("sync")?;
+        let git = |root: &Path, args: &[&str]| -> io::Result<String> {
+            let output = command(&program, root).args(args).output()?;
+            if !output.status.success() {
+                return Err(command_error(&output));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        };
+        let commit = |root: &Path, file: &str| -> io::Result<String> {
+            fs::write(root.join(file), file)?;
+            git(root, &["add", "--", file])?;
+            git(root, &["commit", "-m", file])?;
+            git(root, &["rev-parse", "HEAD"])
+        };
+        let name = |root: &Path| -> io::Result<()> {
+            git(root, &["config", "user.name", "Maker Test"])?;
+            git(root, &["config", "user.email", "maker-test@example.com"])?;
+            git(root, &["config", "commit.gpgsign", "false"])?;
+            git(root, &["config", "core.hooksPath", ".git/hooks"])?;
+            Ok(())
+        };
+        let local = dir.0.join("local");
+        let remote = dir.0.join("remote.git");
+        let peer = dir.0.join("peer");
+        git(
+            &dir.0,
+            &[
+                "init",
+                "--bare",
+                "--template=",
+                "-b",
+                "shared",
+                "remote.git",
+            ],
+        )?;
+        git(
+            &dir.0,
+            &["init", "--template=", "-b", "local-work", "local"],
+        )?;
+        name(&local)?;
+        git(&local, &["remote", "add", "origin", "../remote.git"])?;
+        commit(&local, "initial.txt")?;
+        git(&local, &["push", "-u", "origin", "HEAD:refs/heads/shared"])?;
+        git(&local, &["config", "push.default", "nothing"])?;
+        git(&local, &["config", "status.aheadBehind", "false"])?;
+        let action = RemoteAction::Sync {
+            branch: "local-work".to_owned(),
+            upstream: "origin/shared".to_owned(),
+        };
+        let sync = || -> io::Result<Upstream> {
+            let Reply::Status(snapshot, Some(Completed::Remote(RemoteAction::Sync { .. }))) =
+                run_at(&program, &local, Operation::Remote(action.clone()))?
+            else {
+                panic!("expected a completed sync");
+            };
+            Ok(snapshot.upstream.unwrap())
+        };
+        let remote_head = || git(&remote, &["rev-parse", "refs/heads/shared"]);
+
+        let local_id = commit(&local, "local.txt")?;
+        assert_eq!(status(&program, &local)?.upstream.unwrap().ahead, 1);
+        fs::write(local.join("pending.txt"), "unsaved to Git")?;
+        assert_eq!(
+            sync().unwrap_err().to_string(),
+            i18n::text("git.sync_dirty")
+        );
+        assert_ne!(remote_head()?, local_id);
+        fs::remove_file(local.join("pending.txt"))?;
+        assert_eq!(sync()?.ahead, 0);
+        assert_eq!(remote_head()?, local_id);
+
+        git(&dir.0, &["clone", "--template=", "remote.git", "peer"])?;
+        name(&peer)?;
+        let peer_id = commit(&peer, "incoming.txt")?;
+        git(&peer, &["push"])?;
+        assert_eq!(sync()?.behind, 0);
+        assert_eq!(git(&local, &["rev-parse", "HEAD"])?, peer_id);
+        assert_eq!(
+            fs::read_to_string(local.join("incoming.txt"))?,
+            "incoming.txt"
+        );
+
+        let local_id = commit(&local, "diverged-local.txt")?;
+        let peer_id = commit(&peer, "diverged-peer.txt")?;
+        git(&peer, &["push"])?;
+        assert!(sync().is_err());
+        let snapshot = status(&program, &local)?;
+        let upstream = snapshot.upstream.unwrap();
+        assert_eq!((upstream.ahead, upstream.behind), (1, 1));
+        assert!(snapshot.changes.is_empty());
+        assert_eq!(git(&local, &["rev-parse", "HEAD"])?, local_id);
+        assert_eq!(remote_head()?, peer_id);
+        Ok(())
+    }
+
+    #[test]
     fn commit_only_auto_stages_when_the_index_has_no_changes() -> io::Result<()> {
         let program = match git_path() {
             Ok(path) => path,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let parent = std::env::temp_dir().canonicalize()?;
-        let root = parent.join(format!("maker-git-commit-{}-{nonce}", std::process::id()));
-        fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
-        assert_eq!(root.parent(), Some(parent.as_path()));
-        struct TestRepository(PathBuf);
-        impl Drop for TestRepository {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let repository = TestRepository(root);
+        let repository = TestDirectory::new("commit")?;
         let root = &repository.0;
         let git = |args: &[&str]| -> io::Result<String> {
             let output = command(&program, root).args(args).output()?;

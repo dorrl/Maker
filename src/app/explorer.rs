@@ -106,11 +106,16 @@ impl App {
             (list_at(list, packed), point)
         } else {
             let selected = list_selection(list);
-            let row = list_caret(list)
-                .filter(|&row| {
-                    row < self.list_items.len() && (selected.is_empty() || selected.contains(&row))
-                })
-                .or_else(|| selected.first().copied());
+            let row = if self.explorer_root_selected() && selected.is_empty() {
+                None
+            } else {
+                list_caret(list)
+                    .filter(|&row| {
+                        row < self.list_items.len()
+                            && (selected.is_empty() || selected.contains(&row))
+                    })
+                    .or_else(|| selected.first().copied())
+            };
             let y = row
                 .and_then(|row| {
                     reveal_list_row(list, row);
@@ -128,10 +133,10 @@ impl App {
             } else {
                 chrome::select_file_row(list, row);
             }
+            self.track_explorer_selection();
         } else {
-            send(list, LB_SETSEL, 0, -1);
+            self.select_explorer_root();
         }
-        self.track_explorer_selection();
         self.sync_scrollbars();
         self.dismiss_completion();
         self.close_menu(false);
@@ -501,15 +506,7 @@ impl App {
                     } else {
                         image_view::blank_file(&target)?
                     };
-                    let mut file = fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&target)?;
-                    if let Err(error) = std::io::Write::write_all(&mut file, &data) {
-                        drop(file);
-                        let _ = fs::remove_file(&target);
-                        return Err(error);
-                    }
+                    self.create_new_file(&target, &data)?;
                 }
                 (target, !folder)
             }
@@ -517,10 +514,17 @@ impl App {
                 let before = path.clone();
                 let target = path.with_file_name(&name);
                 if before.as_os_str() != target.as_os_str() {
-                    let released = self.release_video_files(std::slice::from_ref(&before));
-                    let moved = media::rename(&before, &target);
-                    if moved.is_ok() {
+                    video_edit::check_move(std::slice::from_ref(&before))?;
+                    let project = video_edit::project_path(self.root.as_deref(), &before);
+                    let released = self.release_video_files(&[before.clone(), project]);
+                    let moved = video_edit::rename(self.root.as_deref(), &before, &target, || {
+                        media::rename(&before, &target)
+                    });
+                    if let Ok(project) = &moved {
                         self.rebase_explorer_paths(&before, &target);
+                        if let Some((old, new)) = project {
+                            self.rebase_explorer_paths(old, new);
+                        }
                     }
                     if released {
                         self.layout_videos();
@@ -597,10 +601,60 @@ impl App {
             .unwrap_or(usize::MAX);
         if let Some(path) = self.list_items.get(row).and_then(row_path) {
             self.remember_tree_focus(path.to_owned());
-        } else {
-            self.explorer_selection = None;
-            self.queue_session_save();
+        } else if let Some(root) = self.root.clone() {
+            self.remember_tree_focus(root);
         }
+    }
+
+    pub(super) fn select_explorer_root(&mut self) {
+        for row in list_selection(self.list) {
+            send(self.list, LB_SETSEL, 0, row as isize);
+        }
+        self.track_explorer_selection();
+    }
+
+    pub(super) fn explorer_root_selected(&self) -> bool {
+        self.is_tree() && self.root.is_some() && self.explorer_selection == self.root
+    }
+
+    fn create_new_file(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        let written = std::io::Write::write_all(&mut file, bytes);
+        drop(file);
+        let result = written.and_then(|()| {
+            if video_view::supported(path) {
+                video_edit::initialize_project(self.root.as_deref(), path)
+            } else if image_view::is_raster(path) {
+                image_view::project::initialize(path)
+            } else {
+                Ok(())
+            }
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        result
+    }
+
+    pub(super) fn save_blank_media_file(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if path.try_exists()? {
+            text::write_atomically(path, |file| std::io::Write::write_all(file, bytes))?;
+        } else {
+            self.create_new_file(path, bytes)?;
+        }
+        self.files_stale = true;
+        if self.is_tree()
+            && self
+                .root
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root))
+        {
+            self.show_files("");
+        }
+        Ok(())
     }
 
     pub(super) fn delete_explorer_items(&mut self) -> io::Result<()> {
@@ -651,12 +705,26 @@ impl App {
         if ui::prompt(self.window, &prompt, MB_OKCANCEL | MB_ICONWARNING) != 1 {
             return Ok(());
         }
-        let released_video = self.release_video_files(&paths);
+        video_edit::check_move(&paths)?;
+        let mut media_paths = paths.clone();
+        media_paths.extend(
+            paths
+                .iter()
+                .map(|path| video_edit::project_path(self.root.as_deref(), path)),
+        );
+        let released_video = self.release_video_files(&media_paths);
         let result = recycle_paths(self.window, &paths);
         paths.retain(|path| {
             fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         });
-        let removed = |path: &Path| paths.iter().any(|parent| path.starts_with(parent));
+        let (projects, project_result) =
+            video_edit::remove_projects(self.window, self.root.as_deref(), &paths);
+        let removed = |path: &Path| {
+            paths
+                .iter()
+                .chain(&projects)
+                .any(|parent| path.starts_with(parent))
+        };
         if !paths.is_empty() {
             for index in (0..self.documents.len()).rev() {
                 let doc = &mut self.documents[index];
@@ -699,6 +767,7 @@ impl App {
             self.layout_videos();
         }
         let completed = result?;
+        project_result?;
         let deleted = paths.len();
         self.report(if completed && deleted == count {
             crate::i18n::text("ui.moved.to.the.recycle.bin")

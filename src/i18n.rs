@@ -43,6 +43,10 @@ pub fn select(locale: Locale) {
 }
 
 pub fn text(key: &'static str) -> &'static str {
+    lookup(key).unwrap_or(key)
+}
+
+pub(crate) fn lookup(key: &str) -> Option<&'static str> {
     let catalog = if ENGLISH.load(Ordering::Relaxed) {
         &*EN
     } else {
@@ -51,7 +55,7 @@ pub fn text(key: &'static str) -> &'static str {
     catalog
         .get(key)
         .or_else(|| KO.get(key))
-        .map_or(key, String::as_str)
+        .map(String::as_str)
 }
 
 pub fn message(key: &'static str, args: &[String]) -> String {

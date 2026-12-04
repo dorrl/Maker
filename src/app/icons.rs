@@ -43,11 +43,13 @@ pub(super) enum Icon {
     Pitch,
     Speed,
     AudioInsert,
+    AddTrack,
     Volume,
     Muted,
     Fullscreen,
     ExitFullscreen,
     Component,
+    Codex,
 }
 
 thread_local! {
@@ -316,6 +318,13 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             lines(&[(18., 8.), (18., 16.)]);
             lines(&[(14., 12.), (22., 12.)]);
         }
+        Icon::AddTrack => {
+            lines(&[(3., 6.), (20., 6.)]);
+            lines(&[(3., 12.), (10., 12.)]);
+            lines(&[(3., 18.), (10., 18.)]);
+            lines(&[(17., 11.), (17., 20.)]);
+            lines(&[(13., 15.5), (21., 15.5)]);
+        }
         Icon::Volume | Icon::Muted => {
             lines(&[
                 (3., 9.),
@@ -351,6 +360,21 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
                     (x(outer), y(inner)),
                 ]);
             }
+        }
+        Icon::Codex => {
+            lines(&[
+                (5., 4.),
+                (19., 4.),
+                (22., 8.),
+                (22., 16.),
+                (19., 20.),
+                (5., 20.),
+                (2., 16.),
+                (2., 8.),
+                (5., 4.),
+            ]);
+            lines(&[(7., 9.), (11., 12.), (7., 15.)]);
+            lines(&[(13., 15.), (17., 15.)]);
         }
         Icon::Component => {
             lines(&[(7., 6.), (2., 12.), (7., 18.)]);

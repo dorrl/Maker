@@ -281,6 +281,63 @@ impl Format {
 }
 
 impl Wave {
+    pub(super) fn write_track(&self, mut file: impl Write) -> io::Result<()> {
+        let format = self.format;
+        let mut header = [0; 40];
+        header[..2].copy_from_slice(&0xfffe_u16.to_le_bytes());
+        header[2..4].copy_from_slice(&(format.channels as u16).to_le_bytes());
+        header[4..8].copy_from_slice(&format.rate.to_le_bytes());
+        let alignment = format.channels as u16 * (format.bits / 8);
+        header[12..14].copy_from_slice(&alignment.to_le_bytes());
+        header[14..16].copy_from_slice(&format.bits.to_le_bytes());
+        header[16..18].copy_from_slice(&22_u16.to_le_bytes());
+        header[18..20].copy_from_slice(&format.valid_bits.to_le_bytes());
+        header[20..24].copy_from_slice(&format.channel_mask.unwrap_or(0).to_le_bytes());
+        header[24..26].copy_from_slice(&(if format.float { 3_u16 } else { 1 }).to_le_bytes());
+        header[26..].copy_from_slice(SUBFORMAT_SUFFIX);
+        file.write_all(&header)?;
+        file.write_all(&[
+            u8::from(format.channel_mask.is_some()),
+            self.samples.precision().bytes() as u8,
+        ])?;
+        file.write_all(&(self.samples.len() as u32).to_le_bytes())?;
+        self.samples.write_cache(file)
+    }
+
+    pub(super) fn read_track(mut file: impl Read) -> io::Result<Self> {
+        let mut header = [0; 46];
+        file.read_exact(&mut header)?;
+        let mut format = Format::read(&header[..40])?;
+        if header[40] == 0 {
+            format.channel_mask = None;
+        }
+        let precision = match header[41] {
+            4 => Precision::Single,
+            8 => Precision::Double,
+            _ => return Err(invalid()),
+        };
+        let len = u32::from_le_bytes(header[42..].try_into().unwrap()) as usize;
+        if len > format.max_samples() || len % format.channels != 0 {
+            return Err(invalid());
+        }
+        let bytes = len * precision.bytes();
+        let samples = if bytes >= tab_cache::MIN_BYTES {
+            let mut cache = tab_cache::file()?;
+            if io::copy(&mut file.take(bytes as u64), &mut cache)? != bytes as u64 {
+                return Err(invalid());
+            }
+            Samples::map(cache, len, precision)?
+        } else {
+            unsafe {
+                match precision {
+                    Precision::Single => Samples::Single(read_float_cache(&mut file, len)?),
+                    Precision::Double => Samples::Double(read_float_cache(&mut file, len)?),
+                }
+            }
+        };
+        Ok(Self { format, samples })
+    }
+
     pub(super) fn blank() -> Self {
         Self {
             format: Format {

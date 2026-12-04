@@ -23,9 +23,22 @@ fn new_video_files_open_empty_and_use_the_video_icon() -> io::Result<()> {
     let index = app.active.unwrap();
     let view = app.documents[index].video.as_ref().unwrap();
     assert_eq!(fs::metadata(&mp4)?.len(), 0);
+    let mp4_data = video_edit::project_path(Some(&root), &mp4);
+    let project: serde_json::Value =
+        serde_json::from_reader(fs::File::open(mp4_data.join("project.json"))?)?;
+    assert_eq!(project["length"], 10.0);
+    assert_eq!(project["clips"], serde_json::json!([]));
+    assert!(app.list_items.iter().any(|item| matches!(item,
+        ListItem::Folder { path, .. } if path == &root.join(".maker")
+    )));
     assert!(view.empty && view.media.is_none() && view.token == 0);
     assert!(is_shown(view.panel.0) && is_shown(view.surface));
-    assert!(view.buttons.iter().all(|&button| !is_shown(button)));
+    assert!(
+        view.buttons[..ACTIONS.len() - 1]
+            .iter()
+            .all(|&button| !is_shown(button))
+    );
+    assert!(is_shown(view.buttons[ACTIONS.len() - 1]));
     assert_eq!(view.status(), i18n::text("video.empty"));
 
     let icon = chrome::file_icon(Some(&mp4));
@@ -48,6 +61,8 @@ fn new_video_files_open_empty_and_use_the_video_icon() -> io::Result<()> {
     assert!(app.save_blank_video(empty_tab, gif.clone())?);
     assert_eq!(app.active, Some(empty_tab));
     assert_eq!(fs::metadata(&gif)?.len(), 0);
+    let gif_data = video_edit::project_path(Some(&root), &gif);
+    assert!(gif_data.join("project.json").is_file());
     assert!(app.documents[empty_tab].video.as_ref().unwrap().empty);
 
     app.remove_document(index, false);
@@ -57,6 +72,12 @@ fn new_video_files_open_empty_and_use_the_video_icon() -> io::Result<()> {
     drop(app);
     fs::remove_file(mp4)?;
     fs::remove_file(gif)?;
+    for data in [mp4_data, gif_data] {
+        fs::remove_file(data.join("project.json"))?;
+        fs::remove_dir(data)?;
+    }
+    fs::remove_dir(root.join(".maker").join("video"))?;
+    fs::remove_dir(root.join(".maker"))?;
     fs::remove_dir(root)
 }
 
@@ -169,7 +190,12 @@ fn animated_gif_plays_seeks_rewinds_and_releases_its_frame() -> io::Result<()> {
     drop(app);
     fs::remove_file(still)?;
     fs::remove_file(animated)?;
-    fs::remove_file(empty)?;
+    fs::remove_file(&empty)?;
+    let data = video_edit::project_path(Some(&root), &empty);
+    fs::remove_file(data.join("project.json"))?;
+    fs::remove_dir(data)?;
+    fs::remove_dir(root.join(".maker").join("video"))?;
+    fs::remove_dir(root.join(".maker"))?;
     fs::remove_dir(root)
 }
 

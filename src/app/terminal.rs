@@ -1,4 +1,5 @@
 mod links;
+pub(super) use links::file_url;
 mod pty;
 mod screen;
 

@@ -33,15 +33,17 @@ enum Action {
     Mute,
     Speed,
     Fullscreen,
+    Edit,
 }
 
-const ACTIONS: [Action; 6] = [
+const ACTIONS: [Action; 7] = [
     Action::Play,
     Action::Back,
     Action::Forward,
     Action::Mute,
     Action::Speed,
     Action::Fullscreen,
+    Action::Edit,
 ];
 
 impl Action {
@@ -53,6 +55,7 @@ impl Action {
             Self::Mute => "media.mute",
             Self::Speed => "video.speed",
             Self::Fullscreen => "video.fullscreen",
+            Self::Edit => "video.edit.title",
         })
     }
 }
@@ -143,6 +146,7 @@ pub(super) struct View {
     aspect: (u32, u32),
     error: Option<String>,
     playing: bool,
+    play_on_open: bool,
     ready: bool,
     seeking: Option<f64>,
     queued_seek: Option<f64>,
@@ -216,6 +220,7 @@ impl View {
             aspect: (0, 0),
             error: None,
             playing: false,
+            play_on_open: false,
             ready: false,
             seeking: None,
             queued_seek: None,
@@ -305,8 +310,18 @@ impl View {
         }
         self.size = (width, height, dpi);
         if self.empty {
-            place(self.surface, 0, 0, width, height);
+            let controls = (36 * dpi / 96).min(height);
+            place(self.surface, 0, 0, width, height - controls);
             show(self.surface, true);
+            let edit = self.buttons[ACTIONS.len() - 1];
+            place(
+                edit,
+                5,
+                height - controls,
+                (142 * dpi / 96).min(width - 10),
+                (controls - 4).max(0),
+            );
+            show(edit, true);
             repaint(self.surface);
             return;
         }
@@ -327,7 +342,7 @@ impl View {
         } else {
             available
         };
-        let compact = button_span < px(252);
+        let compact = button_span < px(366);
         let time_width = px(130).min(width * 2 / 5);
         let timeline_width = width - time_width - margin * 2;
         self.time = Rect::from_size(margin + timeline_width, video_height, time_width, progress);
@@ -349,6 +364,8 @@ impl View {
                     button_span * (index as i32 + 1) / count - button_span * index as i32 / count
                 } else if matches!(ACTIONS[index], Action::Speed) {
                     px(52)
+                } else if matches!(ACTIONS[index], Action::Edit) {
+                    px(114)
                 } else if index == MUTE_INDEX {
                     px(64)
                 } else {
@@ -707,6 +724,7 @@ impl View {
                     .into(),
                     true,
                 ),
+                Action::Edit => (Action::Edit.label().into(), true),
             };
             if caption(button) != label {
                 title(button, &label);
@@ -904,6 +922,17 @@ fn timestamp(seconds: f64) -> String {
 }
 
 impl App {
+    pub(super) fn open_rendered_preview(&mut self, path: &Path) -> io::Result<()> {
+        self.open_path(path)?;
+        if let Some(view) = self
+            .active
+            .and_then(|index| self.documents[index].video.as_mut())
+        {
+            view.play_on_open = true;
+        }
+        Ok(())
+    }
+
     pub(super) fn add_video_document(
         &mut self,
         path: PathBuf,
@@ -927,7 +956,7 @@ impl App {
     }
 
     pub(super) fn save_blank_video(&mut self, index: usize, path: PathBuf) -> io::Result<bool> {
-        text::write_atomically(&path, |_| Ok(()))?;
+        self.save_blank_media_file(&path, &[])?;
         let label = file_name(&path).into_owned();
         self.add_video_document(path, label, Playback::default(), Some(index))?;
         self.report(i18n::text("ui.saved"));
@@ -1012,6 +1041,10 @@ impl App {
             }
         } else {
             let result = view.event(MF_MEDIA_ENGINE_EVENT(event));
+            if view.ready && view.play_on_open {
+                view.play_on_open = false;
+                let _ = view.toggle_play();
+            }
             self.video_result(result);
         }
         self.update_video_status();
@@ -1096,6 +1129,19 @@ impl App {
         };
         self.focus_video(window);
         let view = self.documents[index].video.as_mut().unwrap();
+        if matches!(action, Action::Edit) {
+            if view.fullscreen.is_some() {
+                let _ = view.toggle_fullscreen(self.dpi);
+            }
+            if view.playing {
+                let _ = view.toggle_play();
+            }
+            if let Err(error) = self.open_video_editor(index) {
+                self.show_error(error);
+            }
+            self.layout();
+            return;
+        }
         if view.empty {
             return;
         }
@@ -1121,7 +1167,7 @@ impl App {
                 self.layout();
                 return;
             }
-            Action::Speed => return,
+            Action::Speed | Action::Edit => return,
         };
         self.video_result(result);
         self.update_video_timer();

@@ -68,6 +68,30 @@ impl PaneTree {
         self.split_leaf(target, new_pane, divider, stacked, after)
     }
 
+    pub(super) fn split_root(
+        &mut self,
+        new_pane: usize,
+        divider: usize,
+        stacked: bool,
+        after: bool,
+        ratio: i32,
+    ) {
+        debug_assert!(!self.contains(new_pane) && !self.has_divider(divider));
+        let previous = std::mem::replace(self, Self::Pane(new_pane));
+        let (first, second) = if after {
+            (previous, Self::Pane(new_pane))
+        } else {
+            (Self::Pane(new_pane), previous)
+        };
+        *self = Self::Split {
+            divider,
+            stacked,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+    }
+
     fn split_leaf(
         &mut self,
         target: usize,

@@ -75,6 +75,9 @@ impl Kind {
 
     fn export(self, source: &Path, target: &Path) -> io::Result<()> {
         if Self::of(target) == Some(self) {
+            if matches!(self, Self::Raster(_)) {
+                return image_view::project::copy(source, target);
+            }
             let mut original = fs::File::open(source)?;
             return text::write_atomically(target, |file| {
                 io::copy(&mut original, file).map(|_| ())
@@ -144,8 +147,16 @@ pub(super) fn rename(source: &Path, target: &Path) -> io::Result<()> {
     let Some(kind) = Kind::of(source) else {
         return move_path(source, target);
     };
-    if Kind::of(target) == Some(kind) || source.is_dir() {
+    if source.is_dir() {
         return move_path(source, target);
+    }
+    let raster = matches!(kind, Kind::Raster(_));
+    if Kind::of(target) == Some(kind) {
+        return if raster {
+            image_view::project::rename(source, target)
+        } else {
+            move_path(source, target)
+        };
     }
     if kind == Kind::Raster(ImageFormat::Gif) && video_view::opens_as_video(source) {
         return Err(io::Error::other(i18n::text("explorer.media.animated_gif")));
@@ -174,18 +185,39 @@ pub(super) fn rename(source: &Path, target: &Path) -> io::Result<()> {
         {
             return Err(io::Error::other(i18n::text("explorer.media.changed")));
         }
-        move_path(&staged, target)?;
+        let source_data = if raster {
+            let data = image_view::project::data_path(source)?;
+            image_view::project::rename(&staged, target)?;
+            data
+        } else {
+            None
+        };
+        if !raster {
+            move_path(&staged, target)?;
+        }
         if let Err(error) = fs::remove_file(source) {
+            let target_data = raster
+                .then(|| image_view::project::data_path(target).ok().flatten())
+                .flatten();
             if let Err(rollback) = fs::remove_file(target) {
                 return Err(io::Error::other(i18n::message(
                     "explorer.media.rollback",
                     &[error.to_string(), rollback.to_string()],
                 )));
             }
+            if let Some(target_data) = target_data {
+                let _ = fs::remove_file(target_data);
+            }
             return Err(error);
+        }
+        if let Some(source_data) = source_data {
+            let _ = fs::remove_file(source_data);
         }
         Ok(())
     })();
+    if raster {
+        image_view::project::discard_staging(&staged);
+    }
     if result.is_err() {
         let _ = fs::remove_file(&staged);
     }

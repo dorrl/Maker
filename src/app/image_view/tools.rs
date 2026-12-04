@@ -415,6 +415,11 @@ impl Controls {
         self.objects = None;
     }
 
+    pub(super) fn invalidate_layer_selection(&mut self) {
+        self.svg_elements = None;
+        self.clear_element_selection();
+    }
+
     pub(super) fn clear_guides(&mut self) {
         self.guides = Guides::default();
     }
@@ -470,12 +475,6 @@ impl Controls {
         };
         for &button in buttons {
             if svg && button == Button::Tool(Tool::Pick) {
-                continue;
-            }
-            if !svg
-                && (matches!(button, Button::BringForward | Button::SendBackward)
-                    || !pdf && button == Button::EditText)
-            {
                 continue;
             }
             let units = match button {
@@ -621,7 +620,14 @@ impl View {
                 .svg_selected
                 .filter(|id| self.tools.tool == Tool::Select && pdf.color(*id).is_some())
         } else {
-            self.selected_text()
+            self.tools.svg_selected.filter(|id| {
+                self.tools.tool == Tool::Select
+                    && self
+                        .tools
+                        .svg_elements
+                        .as_ref()
+                        .is_some_and(|elements| elements.colorable(*id))
+            })
         }
     }
 
@@ -630,7 +636,7 @@ impl View {
         if let Some(pdf) = &self.pdf {
             pdf.color(id)
         } else {
-            self.tools.svg_elements.as_ref()?.text_color(id)
+            self.tools.svg_elements.as_ref()?.element_color(id)
         }
     }
 
@@ -1020,7 +1026,7 @@ impl View {
         size: Position,
         palette: Paint,
     ) {
-        if !self.svg || !self.tools.editing || self.tools.tool != Tool::Select {
+        if !self.tools.editing || self.tools.tool != Tool::Select {
             return;
         }
         let Some(elements) = &self.tools.svg_elements else {
@@ -1385,10 +1391,32 @@ impl View {
     fn prepare_svg_elements(&mut self, editor: Handle) {
         if self.tools.svg_elements.is_none()
             && self.preview.is_some()
-            && editor_size(editor) <= SVG_SOURCE_LIMIT
+            && let Some(source) = self.object_source(editor)
         {
-            self.tools.svg_elements = Some(svg_edit::Elements::new(&editor_text(editor)));
+            self.tools.svg_elements = Some(svg_edit::Elements::new(&source));
         }
+    }
+
+    fn object_source(&self, editor: Handle) -> Option<Arc<str>> {
+        if self.svg {
+            (editor_size(editor) <= SVG_SOURCE_LIMIT).then(|| editor_text(editor).into())
+        } else {
+            self.raster.as_ref()?.layer_source()
+        }
+    }
+
+    fn drawing_source(&self, editor: Handle) -> Option<Arc<str>> {
+        self.object_source(editor).or_else(|| {
+            Some(project::Layers::blank(self.raster.as_ref()?.pixels.dimensions()).into())
+        })
+    }
+
+    fn has_objects(&self) -> bool {
+        self.vector_selection()
+            || self
+                .raster
+                .as_ref()
+                .is_some_and(|raster| raster.layers.is_some())
     }
 
     fn vector_selection(&self) -> bool {
@@ -1452,7 +1480,16 @@ impl View {
                 self.tools.objects = Some(snap::vector_objects(tree, preview.size));
             }
         } else if let Some(raster) = &self.raster {
-            self.tools.objects = Some(snap::raster_objects(&raster.pixels));
+            let mut objects = snap::raster_objects(&raster.pixels);
+            if let Some(elements) = &self.tools.svg_elements {
+                objects.extend(elements.regions());
+            } else if let Some(layers) = &raster.layers
+                && let Some(preview) = &self.preview
+                && let Ok(tree) = layers.tree()
+            {
+                objects.extend(snap::vector_objects(&tree, preview.size));
+            }
+            self.tools.objects = Some(objects);
         }
     }
 
@@ -1624,7 +1661,7 @@ impl App {
             let point = point
                 .filter(|&p| view.canvas(bounds(surface), dpi).has(p))
                 .and_then(|point| view.image_position(point, dpi, !sizing));
-            if view.vector_selection() && view.tools.editing && view.tools.tool == Tool::Select {
+            if view.has_objects() && view.tools.editing && view.tools.tool == Tool::Select {
                 let candidate = point.filter(|&point| {
                     (unsafe { GetKeyState(0x10) >= 0 })
                         && !view
@@ -1737,6 +1774,7 @@ impl App {
             let bitmap = view
                 .raster
                 .as_ref()
+                .filter(|_| view.tools.svg_selected.is_none())
                 .map(|raster| {
                     let thumb = raster.region_thumbnail(from);
                     let data = raster_pixels(thumb.dimensions(), thumb.into_raw());
@@ -1786,12 +1824,12 @@ impl App {
             return Ok(false);
         }
         if tool == Tool::Select {
-            let marquee = view.vector_selection() && unsafe { GetKeyState(0x10) < 0 };
+            let marquee = view.has_objects() && unsafe { GetKeyState(0x10) < 0 };
             let existing = view
                 .tools
                 .selected
                 .filter(|region| !marquee && region.contains(point));
-            let element = if view.vector_selection() && !marquee && existing.is_none() {
+            let element = if view.has_objects() && !marquee && existing.is_none() {
                 view.hit_document_object(doc.editor, point)
             } else {
                 None
@@ -1832,7 +1870,10 @@ impl App {
             style: view.tools.style,
             points: vec![point],
         });
-        if matches!(tool, Tool::Fill | Tool::Pick) || view.svg && tool == Tool::Eraser {
+        if matches!(tool, Tool::Fill | Tool::Pick)
+            || tool == Tool::Eraser
+                && (view.svg || view.hit_document_object(doc.editor, point).is_some())
+        {
             self.image_up(surface)?;
             return Ok(false);
         }
@@ -1891,11 +1932,13 @@ impl App {
             return Ok(());
         };
         let surface = view.surface;
-        if view.svg {
+        if view.svg || view.tools.selected.is_none() && view.raster.is_some() {
             let Some(size) = view.preview.as_ref().map(|preview| preview.size) else {
                 return Ok(());
             };
-            let source = editor_text(doc.editor);
+            let Some(source) = view.drawing_source(doc.editor) else {
+                return Ok(());
+            };
             let change = svg_edit::insert_text(&source, size, &text.layer.svg(point))?;
             self.replace_svg(index, &source, change)?;
             self.cancel_image_edit(surface);
@@ -1929,12 +1972,12 @@ impl App {
     fn image_insert_click(&mut self, index: usize, point: Position) -> io::Result<()> {
         let doc = &mut self.documents[index];
         let view = doc.image.as_mut().unwrap();
-        let Some(insertion) = &mut view.tools.insertion else {
+        let Some(insertion) = &view.tools.insertion else {
             return Ok(());
         };
         let surface = view.surface;
         if insertion.anchor.is_none() {
-            insertion.anchor = Some(if view.svg {
+            view.tools.insertion.as_mut().unwrap().anchor = Some(if view.svg {
                 point
             } else {
                 (point.0.floor(), point.1.floor())
@@ -1949,7 +1992,8 @@ impl App {
         };
         let width = (region.high.0 - region.low.0).round().max(1.0) as u32;
         let height = (region.high.1 - region.low.1).round().max(1.0) as u32;
-        let (sample_w, sample_h) = if view.svg {
+        let object = view.svg || view.tools.selected.is_none() && view.raster.is_some();
+        let (sample_w, sample_h) = if object {
             (
                 width.min(insertion.image.width()),
                 height.min(insertion.image.height()),
@@ -1967,7 +2011,7 @@ impl App {
                 image::imageops::FilterType::Triangle,
             ))
         };
-        if view.svg {
+        if object {
             let Some(preview) = &view.preview else {
                 return Ok(());
             };
@@ -1976,7 +2020,9 @@ impl App {
                 style: view.tools.style,
                 points: vec![region.low, region.high],
             };
-            let source = editor_text(doc.editor);
+            let Some(source) = view.drawing_source(doc.editor) else {
+                return Ok(());
+            };
             if let Some(change) = svg_edit::apply(&source, preview.size, &gesture, Some(&image))? {
                 self.replace_svg(index, &source, change)?;
             }
@@ -2289,7 +2335,9 @@ impl App {
             return Ok(());
         }
         view.prepare_svg_elements(doc.editor);
-        let source = editor_text(doc.editor);
+        let Some(source) = view.object_source(doc.editor) else {
+            return Ok(());
+        };
         let Some(change) = view
             .tools
             .svg_elements
@@ -2321,9 +2369,11 @@ impl App {
                     self.documents[index].image.as_mut().unwrap().tools.selected = Some(resize.to);
                 }
             }
-        } else if view.svg {
+        } else if view.svg || resize.element.is_some() {
             view.prepare_svg_elements(doc.editor);
-            let source = editor_text(doc.editor);
+            let Some(source) = view.object_source(doc.editor) else {
+                return Ok(());
+            };
             let selection = resize.element.map_or(
                 svg_edit::Selection::Area(resize.from),
                 svg_edit::Selection::Element,
@@ -2356,14 +2406,20 @@ impl App {
     fn reorder_svg_selection(&mut self, index: usize, forward: bool) -> io::Result<()> {
         let doc = &mut self.documents[index];
         let view = doc.image.as_mut().unwrap();
-        if !view.svg || view.tools.tool != Tool::Select || view.tools.resizing_selection() {
+        if !view.has_objects()
+            || view.pdf.is_some()
+            || view.tools.tool != Tool::Select
+            || view.tools.resizing_selection()
+        {
             return Ok(());
         }
         let Some(selection) = view.tools.svg_selection() else {
             return Ok(());
         };
         view.prepare_svg_elements(doc.editor);
-        let source = editor_text(doc.editor);
+        let Some(source) = view.object_source(doc.editor) else {
+            return Ok(());
+        };
         let Some(elements) = &view.tools.svg_elements else {
             return Ok(());
         };
@@ -2398,12 +2454,40 @@ impl App {
             if let Some(change) = svg_edit::apply(&source, size, gesture, None)? {
                 self.replace_svg(index, &source, change)?;
             }
-        } else if let Some(raster) = &mut view.raster {
+        } else if view.raster.is_some() {
             let (x, y) = (gesture.points[0].0 as u32, gesture.points[0].1 as u32);
+            if view.tools.selected.is_none() {
+                let change = match gesture.tool {
+                    Tool::Rectangle | Tool::Ellipse | Tool::Line | Tool::Curve => {
+                        let source = view.drawing_source(doc.editor).unwrap();
+                        let size = view.preview.as_ref().unwrap().size;
+                        svg_edit::apply(&source, size, gesture, None)?
+                            .map(|change| (source, change))
+                    }
+                    Tool::Fill | Tool::Eraser => {
+                        let hit = view.hit_document_object(doc.editor, gesture.points[0]);
+                        hit.and_then(|id| {
+                            let source = view.object_source(doc.editor)?;
+                            let elements = view.tools.svg_elements.as_ref()?;
+                            let change = if gesture.tool == Tool::Fill {
+                                elements.recolor(&source, id, gesture.style.color)?
+                            } else {
+                                elements.change(&source, id, None)?
+                            };
+                            Some((source, change))
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((source, change)) = change {
+                    return self.replace_svg(index, &source, change);
+                }
+            }
+            let raster = view.raster.as_mut().unwrap();
             let changed = match gesture.tool {
                 Tool::Fill => raster.fill(x, y, gesture.style.color, view.tools.selected),
                 Tool::Pick => {
-                    view.tools.style.color = *raster.pixels.get_pixel(x, y);
+                    view.tools.style.color = raster.sample(x, y)?;
                     false
                 }
                 _ => raster.draw(gesture, view.tools.selected),
@@ -2458,6 +2542,18 @@ impl App {
         if new_size > SVG_SOURCE_LIMIT {
             return Err(io::Error::other(i18n::text("image.edit.limit")));
         }
+        if let Some(raster) = self.documents[index]
+            .image
+            .as_mut()
+            .and_then(|view| view.raster.as_mut())
+        {
+            let mut updated = source.to_owned();
+            updated.replace_range(change.range, &change.replacement);
+            if raster.replace_layers(updated)? {
+                self.raster_changed(index)?;
+            }
+            return Ok(());
+        }
         let editor = self.documents[index].editor;
         select(
             editor,
@@ -2506,6 +2602,7 @@ impl App {
         let view = doc.image.as_mut().unwrap();
         doc.dirty = view.raster.as_ref().unwrap().dirty();
         doc.revision = doc.revision.wrapping_add(1);
+        view.tools.invalidate_layer_selection();
         let result = view.refresh_raster();
         self.refresh_tab();
         self.update_status();
@@ -2612,11 +2709,13 @@ impl App {
         let Some(id) = view.selected_text() else {
             return Ok(());
         };
-        let svg = view.svg;
+        let multiline = view.pdf.is_none();
         let value = if let Some(pdf) = &view.pdf {
             pdf.text(id)?
         } else {
-            let source = editor_text(doc.editor);
+            let Some(source) = view.object_source(doc.editor) else {
+                return Ok(());
+            };
             let Some(value) = view
                 .tools
                 .svg_elements
@@ -2627,7 +2726,8 @@ impl App {
             };
             value
         };
-        let Some(updated) = ui::edit_image_text_dialog(self.window, value.clone(), svg)? else {
+        let Some(updated) = ui::edit_image_text_dialog(self.window, value.clone(), multiline)?
+        else {
             return Ok(());
         };
         if updated == value {
@@ -2640,7 +2740,9 @@ impl App {
                 self.pdf_changed(index, pixels, (!updated.is_empty()).then_some(id))?;
             }
         } else {
-            let source = editor_text(doc.editor);
+            let Some(source) = view.object_source(doc.editor) else {
+                return Ok(());
+            };
             if let Some(change) = view
                 .tools
                 .svg_elements
@@ -2681,12 +2783,14 @@ impl App {
             let pixels = pdf.recolor(id, color)?;
             self.pdf_changed(index, pixels, Some(id))?;
         } else {
-            let source = editor_text(doc.editor);
+            let Some(source) = view.object_source(doc.editor) else {
+                return Ok(());
+            };
             if let Some(change) = view
                 .tools
                 .svg_elements
                 .as_ref()
-                .and_then(|elements| elements.recolor_text(&source, id, color))
+                .and_then(|elements| elements.recolor(&source, id, color))
             {
                 self.change_svg_text(index, id, &source, change)?;
             }
@@ -2890,7 +2994,7 @@ impl App {
                 return true;
             }
             0x25..=0x28 | 0x2e
-                if view.vector_selection()
+                if view.has_objects()
                     && view.tools.tool == Tool::Select
                     && view.tools.svg_selected.is_some()
                     && view.tools.selection_drag.is_none()
@@ -2924,8 +3028,8 @@ impl App {
             0x43 => Button::Color,
             0x48 => Button::Tool(Tool::Pan),
             _ if view.pdf.is_some() => return false,
-            0x21 if view.svg && view.tools.tool == Tool::Select => Button::BringForward,
-            0x22 if view.svg && view.tools.tool == Tool::Select => Button::SendBackward,
+            0x21 if view.has_objects() && view.tools.tool == Tool::Select => Button::BringForward,
+            0x22 if view.has_objects() && view.tools.tool == Tool::Select => Button::SendBackward,
             0x47 => Button::Shapes,
             0x42 => Button::Tool(Tool::Brush),
             0x44 => Button::Tool(Tool::Dots),
@@ -3085,6 +3189,127 @@ impl App {
         assert!(self.keyboard_image(surface, 0x42, false, false, false));
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_raster_objects_remain_selectable_after_reopening() -> io::Result<()> {
+    let _ole = Ole::init()?;
+    let class = "MakerRasterLayersTest";
+    setup(class, window_proc)?;
+    chrome::register()?;
+    terminal::register()?;
+    let window = main_window(class)?;
+    let mut app = App::new(window)?;
+    app.detached = true;
+    let folder = std::env::temp_dir().join(format!("maker-raster-objects-{}", std::process::id()));
+    fs::create_dir(&folder)?;
+    let path = folder.join("objects.png");
+    let result = (|| -> io::Result<()> {
+        let raster = Raster::new(RgbaImage::from_pixel(160, 120, Rgba([255; 4])), false);
+        app.add_raster_draft(Some(path.clone()), "objects.png".into(), raster)?;
+        let index = app.active.unwrap();
+        let surface = app.documents[index].image.as_ref().unwrap().surface;
+        assert!(app.keyboard_image(surface, 0x45, false, false, false));
+        let style = Style {
+            color: Rgba([175, 25, 90, 255]),
+            solid: true,
+            ..Default::default()
+        };
+        let at = |app: &App, (x, y): Position| {
+            let view = app.documents[app.active.unwrap()].image.as_ref().unwrap();
+            let size = view.preview.as_ref().unwrap().size;
+            let area = view.canvas(bounds(view.surface), app.dpi);
+            let target = view.image_rect(area, size, app.dpi);
+            Point {
+                x: target.left + (x * target.width() as f64 / size.0).round() as i32,
+                y: target.top + (y * target.height() as f64 / size.1).round() as i32,
+            }
+        };
+        app.apply_image_gesture(
+            index,
+            &Gesture {
+                tool: Tool::Rectangle,
+                style,
+                points: vec![(8.0, 8.0), (35.0, 35.0)],
+            },
+        )?;
+        app.begin_image_text(
+            index,
+            ui::ImageText {
+                value: "Before".into(),
+                family: "Arial".into(),
+                size: 16,
+                weight: 700,
+            },
+        )?;
+        assert!(!app.image_down(surface, at(&app, (65.0, 30.0)), false)?);
+        assert!(app.save_document(index, false)?);
+        app.remove_document(index, false);
+        app.open_path(&path)?;
+        let index = app.active.unwrap();
+        let surface = app.documents[index].image.as_ref().unwrap().surface;
+        assert!(app.keyboard_image(surface, 0x45, false, false, false));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while app.documents[index]
+            .image
+            .as_ref()
+            .unwrap()
+            .raster
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "image editing data did not load"
+            );
+            app.complete_image(surface);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.keyboard_image(surface, 0x4d, false, false, false));
+        let point = at(&app, (20.0, 20.0));
+        app.image_hover(surface, Some(point));
+        assert!(app.image_down(surface, point, false)?);
+        app.image_up(surface)?;
+        let view = app.documents[index].image.as_ref().unwrap();
+        let id = view.tools.svg_selected.unwrap();
+        assert_eq!(view.selected_color(), Some(style.color));
+        let before = view.object_bounds(id).unwrap();
+        assert!(app.keyboard_image(surface, 0x27, false, true, false));
+        assert!(
+            app.documents[index]
+                .image
+                .as_ref()
+                .unwrap()
+                .object_bounds(id)
+                .unwrap()
+                .low
+                .0
+                > before.low.0
+        );
+        app.recolor_selected_object(index, id, Rgba([36, 172, 100, 255]))?;
+        assert!(app.save_document(index, false)?);
+        let stored = project::open(&path)?;
+        let source = stored.layer_source().unwrap();
+        let elements = svg_edit::Elements::new(&source);
+        assert_eq!(elements.text(&source, 0).as_deref(), Some("Before"));
+        assert_eq!(elements.element_color(id), Some(Rgba([36, 172, 100, 255])));
+        Ok(())
+    })();
+    unsafe { DestroyWindow(window) };
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    let data = folder.join(".maker/image/objects.png");
+    if data.is_dir() {
+        for file in fs::read_dir(&data)? {
+            fs::remove_file(file?.path())?;
+        }
+        fs::remove_dir(data)?;
+        fs::remove_dir(folder.join(".maker/image"))?;
+        fs::remove_dir(folder.join(".maker"))?;
+    }
+    fs::remove_dir(folder)?;
+    result
 }
 
 #[cfg(test)]

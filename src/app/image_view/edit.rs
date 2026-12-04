@@ -9,6 +9,7 @@ use tiny_skia::{Paint as Ink, PathBuilder, Pixmap, Rect as InkRect, Stroke, Tran
 
 const HISTORY_BYTES: usize = 64 * 1024 * 1024;
 const DRAFT_PREFIX: &str = "\0Maker image PNG\n";
+const PROJECT_DRAFT_PREFIX: &str = "\0Maker image layers\n";
 const DEFAULT_WIDTH: u32 = 1024;
 const DEFAULT_HEIGHT: u32 = 768;
 const RASTER_MAX_SIDE: u32 = 16_384;
@@ -267,6 +268,7 @@ struct Patch {
     origin: Option<(u32, u32)>,
     data: RgbaImage,
     revision: u64,
+    layers: Option<Option<Arc<str>>>,
 }
 
 struct CachedPixels {
@@ -321,6 +323,8 @@ fn resize_pixels(pixels: &RgbaImage, width: u32, height: u32) -> RgbaImage {
 
 pub(in crate::app) struct Raster {
     pub(super) pixels: RgbaImage,
+    pub(super) layers: Option<project::Layers>,
+    pub(super) project: bool,
     undo: VecDeque<Patch>,
     redo: Vec<Patch>,
     revision: u64,
@@ -333,6 +337,8 @@ impl Raster {
     pub fn new(pixels: RgbaImage, dirty: bool) -> Self {
         Self {
             pixels,
+            layers: None,
+            project: false,
             undo: VecDeque::new(),
             redo: Vec::new(),
             revision: 0,
@@ -346,16 +352,22 @@ impl Raster {
         self.saved != Some(self.revision)
     }
     pub fn saved(&mut self) {
+        self.project |= self.dirty();
         self.saved = Some(self.revision);
     }
     pub fn copy_draft(&self) -> Self {
-        Self::new(self.pixels.clone(), true)
+        let mut draft = Self::new(self.pixels.clone(), true);
+        draft.layers = self.layer_source().map(project::Layers::restored);
+        draft
     }
     pub(super) fn has_history(&self) -> bool {
         !self.undo.is_empty() || !self.redo.is_empty()
     }
 
     pub(super) fn suspend(&mut self) -> io::Result<()> {
+        if let Some(layers) = &mut self.layers {
+            layers.release_preview();
+        }
         let patches = self.undo.iter().chain(&self.redo);
         let bytes = self.pixels.len() + patches.map(|patch| patch.data.len()).sum::<usize>();
         if self.cache.is_some() || bytes < tab_cache::MIN_BYTES {
@@ -418,7 +430,14 @@ impl Raster {
                 || self
                     .undo
                     .iter()
-                    .map(|patch| patch.data.len())
+                    .map(|patch| {
+                        patch.data.len()
+                            + patch
+                                .layers
+                                .as_ref()
+                                .and_then(Option::as_ref)
+                                .map_or(0, |source| source.len())
+                    })
                     .sum::<usize>()
                     > HISTORY_BYTES)
         {
@@ -432,6 +451,7 @@ impl Raster {
             origin: Some((x, y)),
             data,
             revision: self.revision,
+            layers: None,
         }
     }
 
@@ -448,8 +468,13 @@ impl Raster {
             for (x, y, pixel) in patch.data.enumerate_pixels_mut() {
                 std::mem::swap(self.pixels.get_pixel_mut(left + x, top + y), pixel);
             }
-        } else {
+        } else if !patch.data.is_empty() {
             std::mem::swap(&mut self.pixels, &mut patch.data);
+        }
+        if let Some(layers) = &mut patch.layers {
+            let current = self.layer_source();
+            self.layers = layers.take().map(project::Layers::restored);
+            *layers = current;
         }
         std::mem::swap(&mut self.revision, &mut patch.revision);
         if redo {
@@ -471,14 +496,68 @@ impl Raster {
         if self.pixels.dimensions() == (width, height) || !valid_raster_size(width, height) {
             return false;
         }
+        let old_layers = self.layer_source();
+        if let Some(layers) = &self.layers {
+            let Ok(resized) = layers.resized(self.pixels.dimensions(), (width, height)) else {
+                return false;
+            };
+            self.layers = Some(resized);
+        }
         let resized = resize_pixels(&self.pixels, width, height);
         let original = std::mem::replace(&mut self.pixels, resized);
         self.record(Patch {
             origin: None,
             data: original,
             revision: self.revision,
+            layers: old_layers.map(Some),
         });
         true
+    }
+
+    pub(super) fn layer_source(&self) -> Option<Arc<str>> {
+        self.layers
+            .as_ref()
+            .map(|layers| Arc::clone(&layers.source))
+    }
+
+    pub(super) fn replace_layers(&mut self, source: String) -> io::Result<bool> {
+        if self
+            .layers
+            .as_ref()
+            .is_some_and(|layers| layers.source.as_ref() == source)
+        {
+            return Ok(false);
+        }
+        let before = self.layer_source();
+        self.layers = Some(project::Layers::new(source.into())?);
+        self.record(Patch {
+            origin: None,
+            data: RgbaImage::new(0, 0),
+            revision: self.revision,
+            layers: Some(before),
+        });
+        Ok(true)
+    }
+
+    pub(super) fn composite(&self) -> io::Result<RgbaImage> {
+        let mut image = self.pixels.clone();
+        if let Some(layers) = &self.layers {
+            layers.composite(&mut image, Transform::identity())?;
+        }
+        Ok(image)
+    }
+
+    pub(super) fn sample(&self, x: u32, y: u32) -> io::Result<Rgba<u8>> {
+        let mut pixel = *self.pixels.get_pixel(x, y);
+        if let Some(layers) = &self.layers {
+            let mut image = RgbaImage::from_pixel(1, 1, pixel);
+            layers.composite(
+                &mut image,
+                Transform::from_translate(-(x as f32), -(y as f32)),
+            )?;
+            pixel = *image.get_pixel(0, 0);
+        }
+        Ok(pixel)
     }
 
     pub(super) fn draw(&mut self, gesture: &Gesture, selection: Option<Region>) -> bool {
@@ -762,6 +841,22 @@ impl Raster {
     }
 
     pub fn draft(&self) -> io::Result<String> {
+        if self.layers.is_some() {
+            let mut output = Cursor::new(Vec::new());
+            if let Some(cache) = &self.cache {
+                let mut file = &cache.file;
+                file.rewind()?;
+                let mut raster = Self::new(read_cached_pixels(file, cache.size)?, true);
+                raster.layers = self.layer_source().map(project::Layers::restored);
+                project::write_data(&mut output, &raster)?;
+            } else {
+                project::write_data(&mut output, self)?;
+            }
+            return Ok(format!(
+                "{PROJECT_DRAFT_PREFIX}{}",
+                STANDARD.encode(output.into_inner())
+            ));
+        }
         let bytes = if let Some(cache) = &self.cache {
             let mut file = &cache.file;
             file.seek(SeekFrom::Start(0))?;
@@ -773,17 +868,21 @@ impl Raster {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let format = writable_format(path)
-            .ok_or_else(|| io::Error::other(i18n::text("image.save.format")))?;
-        text::write_atomically(path, |file| encode(file, &self.pixels, format))
+        project::save(self, path)
     }
 }
 
 pub(in crate::app) fn is_draft(draft: &str) -> bool {
-    draft.starts_with(DRAFT_PREFIX)
+    draft.starts_with(DRAFT_PREFIX) || draft.starts_with(PROJECT_DRAFT_PREFIX)
 }
 
 pub(in crate::app) fn read_draft(draft: &str) -> io::Result<Raster> {
+    if let Some(data) = draft.strip_prefix(PROJECT_DRAFT_PREFIX) {
+        return project::read_data(
+            Cursor::new(STANDARD.decode(data).map_err(io::Error::other)?),
+            true,
+        );
+    }
     let data = draft
         .strip_prefix(DRAFT_PREFIX)
         .ok_or_else(|| io::Error::other("Invalid image draft"))?;
@@ -803,7 +902,7 @@ pub(in crate::app) fn writable_format(path: &Path) -> Option<ImageFormat> {
         })
 }
 
-fn encode(
+pub(super) fn encode(
     writer: &mut (impl Write + std::io::Seek),
     pixels: &RgbaImage,
     format: ImageFormat,

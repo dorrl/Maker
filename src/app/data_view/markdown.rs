@@ -1,16 +1,27 @@
 use super::*;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::fmt::Write;
 
-pub(super) struct Preview(String);
+pub(in crate::app) struct Preview(String);
 
 impl Preview {
     pub fn parse(source: &str) -> io::Result<Self> {
+        Self::parse_with_colors(source, false)
+    }
+
+    pub fn parse_colored(source: &str) -> io::Result<Self> {
+        Self::parse_with_colors(source, true)
+    }
+
+    fn parse_with_colors(source: &str, color_code: bool) -> io::Result<Self> {
         if source.len() > model::MAX_INPUT {
             return Err(io::Error::other(i18n::text("markdown.too_large")));
         }
         let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-        let mut renderer = Renderer::default();
+        let mut renderer = Renderer {
+            color_code,
+            ..Renderer::default()
+        };
         for event in Parser::new_ext(source, options) {
             renderer.event(event);
             if renderer.body.len() > model::MAX_OUTPUT {
@@ -21,24 +32,8 @@ impl Preview {
     }
 
     pub fn show(&self, editor: Handle, palette: Paint) -> io::Result<()> {
-        let mut rtf = String::with_capacity(self.0.len() + 256);
-        rtf.push_str(r"{\rtf1\ansi\uc1\deff0{\fonttbl{\f0 Segoe UI;}{\f1 Consolas;}}{\colortbl ;");
-        for color in [
-            palette.foreground,
-            palette.accent,
-            palette.highlight(Color::String),
-            palette.control_rgb,
-            palette.muted,
-        ] {
-            let _ = write!(
-                rtf,
-                r"\red{}\green{}\blue{};",
-                color & 255,
-                (color >> 8) & 255,
-                (color >> 16) & 255
-            );
-        }
-        rtf.push_str(r"}\f0\fs22\cf1 ");
+        let mut rtf = document(palette);
+        rtf.reserve(self.0.len() + 1);
         rtf.push_str(&self.0);
         rtf.push('}');
         let range = selection(editor);
@@ -50,6 +45,35 @@ impl Preview {
         send(editor, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
         result
     }
+
+    pub fn body(&self) -> &str {
+        &self.0
+    }
+}
+
+pub(in crate::app) fn document(palette: Paint) -> String {
+    let mut rtf =
+        String::from(r"{\rtf1\ansi\uc1\deff0{\fonttbl{\f0 Segoe UI;}{\f1 Consolas;}}{\colortbl ;");
+    for color in [
+        palette.foreground,
+        palette.accent,
+        palette.highlight(Color::String),
+        palette.control_rgb,
+        palette.muted,
+    ]
+    .into_iter()
+    .chain(palette.syntax_colors)
+    {
+        let _ = write!(
+            rtf,
+            r"\red{}\green{}\blue{};",
+            color & 255,
+            (color >> 8) & 255,
+            (color >> 16) & 255
+        );
+    }
+    rtf.push_str(r"}\f0\fs22\cf1 ");
+    rtf
 }
 
 #[derive(Default)]
@@ -58,6 +82,8 @@ struct Renderer {
     lists: Vec<Option<u64>>,
     quotes: usize,
     paragraph: bool,
+    color_code: bool,
+    code_language: Option<Language>,
 }
 
 impl Renderer {
@@ -96,7 +122,16 @@ impl Renderer {
                     self.end_paragraph();
                     self.quotes += 1;
                 }
-                Tag::CodeBlock(_) | Tag::HtmlBlock => {
+                Tag::CodeBlock(kind) => {
+                    self.begin_paragraph(false);
+                    if self.color_code
+                        && let CodeBlockKind::Fenced(info) = kind
+                    {
+                        self.code_language = Some(fenced_language(&info));
+                    }
+                    self.body.push_str(r"{\f1\cf3\highlight4 ");
+                }
+                Tag::HtmlBlock => {
                     self.begin_paragraph(false);
                     self.body.push_str(r"{\f1\cf3\highlight4 ");
                 }
@@ -123,6 +158,7 @@ impl Renderer {
             Event::End(tag) => match tag {
                 TagEnd::Paragraph | TagEnd::Item => self.end_paragraph(),
                 TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::HtmlBlock => {
+                    self.code_language = None;
                     self.end_paragraph();
                     self.body.push('}');
                 }
@@ -140,7 +176,11 @@ impl Renderer {
                 _ => {}
             },
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
-                escape(&mut self.body, &text);
+                if let Some(language) = self.code_language {
+                    highlight_code(&mut self.body, &text, language);
+                } else {
+                    escape(&mut self.body, &text);
+                }
             }
             Event::Code(code) => {
                 self.body.push_str(r"{\f1\cf3\highlight4 ");
@@ -163,7 +203,37 @@ impl Renderer {
     }
 }
 
-fn escape(output: &mut String, text: &str) {
+fn fenced_language(label: &str) -> Language {
+    let name = label.split_whitespace().next().unwrap_or_default();
+    let extension = match name {
+        "rust" => "rs",
+        "python" => "py",
+        "javascript" => "js",
+        "typescript" => "ts",
+        "csharp" | "c#" => "cs",
+        "c++" => "cpp",
+        "shell" | "powershell" | "pwsh" | "console" => "sh",
+        "ruby" => "rb",
+        "diff" => return Language::Diff,
+        other => other,
+    };
+    Language::from_path(Path::new(&format!("code.{extension}")))
+}
+
+pub(in crate::app) fn highlight_code(out: &mut String, source: &str, language: Language) {
+    let mut offset = 0;
+    for token in text::highlighting(source, language) {
+        escape(out, &source[offset..token.start]);
+        let color = 6 + crate::theme::syntax_index(token.color);
+        let _ = write!(out, r"{{\cf{color} ");
+        escape(out, &source[token.start..token.end]);
+        out.push('}');
+        offset = token.end;
+    }
+    escape(out, &source[offset..]);
+}
+
+pub(in crate::app) fn escape(output: &mut String, text: &str) {
     for unit in text.encode_utf16() {
         match unit {
             9 => output.push_str(r"\tab "),

@@ -101,6 +101,7 @@ fn paint_button(item: &DrawItem, paint: Paint, action: Action) {
         } else {
             Icon::Fullscreen
         }),
+        Action::Edit if item.rect.width() < paint.dpi * 72 / 96 => Some(Icon::Edit),
         _ => None,
     };
     if let Some(icon) = icon {

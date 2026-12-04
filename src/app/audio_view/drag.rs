@@ -114,7 +114,7 @@ impl App {
         if !is_shown(view.surface) {
             return None;
         }
-        let area = waveform_rect(bounds(view.surface), self.dpi);
+        let area = view.waveform_rect(bounds(view.surface), self.dpi);
         let local = map_point(self.window, view.surface, point);
         area.has(local).then(|| DropLocation {
             surface: view.surface,
@@ -199,7 +199,7 @@ impl App {
         let editor = self.documents[index].editor;
         let pending = self.audio_transfer_pending(editor);
         let view = self.documents[index].audio.as_mut().unwrap();
-        let area = waveform_rect(bounds(window), self.dpi);
+        let area = view.waveform_rect(bounds(window), self.dpi);
         if view.busy() || pending || !area.has(point) {
             return false;
         }
@@ -240,7 +240,7 @@ impl App {
         let Some(mut gesture) = view.gesture.take() else {
             return false;
         };
-        let area = waveform_rect(bounds(window), self.dpi);
+        let area = view.waveform_rect(bounds(window), self.dpi);
         let frame = view.frame_at(point.x, area);
         let threshold = 6 * self.dpi / 96;
         let mut drop_range = None;
@@ -405,7 +405,7 @@ impl App {
             anchor: 1,
             frame: 3,
         };
-        let area = waveform_rect(bounds(source_audio), self.dpi);
+        let area = waveform::waveform_rect(bounds(source_audio), self.dpi);
         let start = Point {
             x: view.x_at(2, area),
             y: area.top + area.height() / 2,
@@ -432,7 +432,7 @@ impl App {
             samples
         );
 
-        let area = waveform_rect(bounds(target_audio), self.dpi);
+        let area = waveform::waveform_rect(bounds(target_audio), self.dpi);
         let insertion = map_point(
             target_audio,
             self.window,

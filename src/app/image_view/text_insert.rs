@@ -2,7 +2,7 @@ use super::{edit::Position, *};
 use image::{Rgba, RgbaImage};
 use std::{collections::BTreeSet, fmt::Write};
 
-pub(super) fn families() -> Vec<String> {
+pub(in crate::app) fn families() -> Vec<String> {
     svg_fonts()
         .faces()
         .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
@@ -44,7 +44,7 @@ fn shape(input: &ui::ImageText, [r, g, b, alpha]: [u8; 4]) -> String {
     shape
 }
 
-pub(super) struct TextLayer {
+pub(in crate::app) struct TextLayer {
     shape: String,
     tree: Arc<usvg::Tree>,
     origin: Position,

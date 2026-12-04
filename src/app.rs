@@ -3,6 +3,7 @@ mod audio_view;
 mod browser;
 mod build;
 mod chrome;
+mod codex;
 mod data_view;
 mod diagnostics;
 mod dock;
@@ -25,6 +26,7 @@ mod swatches;
 mod tab_cache;
 mod terminal;
 mod ui;
+mod video_edit;
 mod video_view;
 
 use crate::{
@@ -73,6 +75,7 @@ const BUTTONS: &[(usize, &str, i32)] = &[
     (TOOLS, "ui.view", 43),
     (terminal::MENU, "ui.terminal", 62),
     (PREFERENCES, "ui.settings", 43),
+    (codex::OPEN, "codex.title", 62),
 ];
 
 const NEW: usize = 100;
@@ -339,6 +342,8 @@ struct Document {
     video: Option<Box<video_view::View>>,
     terminal: Option<terminal::Tab>,
     terminal_move: Option<dock::MovingTerminal>,
+    codex: Option<codex::Tab>,
+    codex_external_change: bool,
     build_buttons: build::Buttons,
 }
 
@@ -382,6 +387,8 @@ impl Document {
             video: None,
             terminal: None,
             terminal_move: None,
+            codex: None,
+            codex_external_change: false,
         }
     }
 
@@ -399,6 +406,7 @@ impl Document {
             && self.image.is_none()
             && self.audio.is_none()
             && self.video.is_none()
+            && self.codex.is_none()
             && !self.is_terminal()
             && self.data_mode() == data_view::ViewMode::Raw
     }
@@ -418,7 +426,7 @@ impl Document {
     }
 
     fn modified(&self) -> bool {
-        if self.is_terminal() || self.video.is_some() {
+        if self.is_terminal() || self.video.is_some() || self.codex.is_some() {
             false
         } else if let Some(view) = &self.audio {
             view.dirty()
@@ -650,12 +658,15 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
                     GetDlgCtrlID(hovered) as usize,
                     image_view::SURFACE | audio_view::SURFACE | terminal::BODY
                 ) && GetParent(hovered) == window
+                    || GetDlgCtrlID(hovered) as usize == codex::TRANSCRIPT_ID
+                        && GetParent(GetParent(hovered)) == window
             } {
                 message.window = hovered;
             }
             if matches!(
                 unsafe { GetDlgCtrlID(message.window) } as usize,
-                EDITOR | data_view::PRETTY_EDITOR | GUTTER_FIRST..=GUTTER_LAST
+                EDITOR | data_view::PRETTY_EDITOR | codex::TRANSCRIPT_ID | GUTTER_FIRST
+                    ..=GUTTER_LAST
             ) {
                 merge_queued_wheel(&mut message);
             }
@@ -670,16 +681,8 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
                 }
             });
             with_app(|app| {
-                if app.menu_owner().is_some()
-                    && message.window != app.chrome.popup
-                    && (app.context_menu_open()
-                        || !app
-                            .toolbar
-                            .iter()
-                            .any(|&(handle, _)| handle == message.window))
-                {
-                    app.close_menu(true);
-                }
+                app.dismiss_codex_usage(message.window);
+                app.dismiss_menu_at(message.window, message.point);
                 if ![
                     app.explorer.input,
                     app.explorer.file,
@@ -702,6 +705,13 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
         let used = if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
             media_picker::key(message.window, message.wparam as i32)
                 .or_else(|| image_view::picker_key(message.window, message.wparam as i32))
+                .or_else(|| {
+                    video_edit::keyboard(
+                        message.window,
+                        message.wparam as i32,
+                        KeyModifiers::current(),
+                    )
+                })
                 .unwrap_or_else(|| {
                     with_app(|app| {
                         if preferences::has_focus(app.preferences_window, message.window) {
@@ -828,6 +838,7 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             with_app(|app| {
                 if wp & 0xffff == 0 {
                     app.close_menu(false);
+                    app.dismiss_codex_usage(0);
                     app.release_audio_output();
                 } else {
                     app.queue_audio_output();
@@ -937,6 +948,7 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             }
             with_app(|app| match wp {
                 COLOR_TIMER => app.repaint_editor(),
+                codex::TIMER => app.codex_tick(),
                 VIEWPORT_TIMER => app.repaint_viewport(),
                 chrome::LAYOUT_RESIZE_TIMER => {
                     app.flush_sidebar_resize();
@@ -1040,6 +1052,14 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             if let Some(palette) = PAINT.get() {
                 let id = unsafe { GetDlgCtrlID(lp) } as usize;
                 let (brush, background, foreground) = match id {
+                    codex::FIRST_CONTROL..=codex::LAST_CONTROL => {
+                        (palette.control, palette.control_rgb, palette.foreground)
+                    }
+                    SIDEBAR_TITLE
+                        if with_app(|app| app.explorer_root_selected()).unwrap_or(false) =>
+                    {
+                        (palette.panel, palette.panel_rgb, palette.accent)
+                    }
                     SIDEBAR_TITLE | LIST | git::GRAPH_LIST | browser::RESULTS => {
                         (palette.panel, palette.panel_rgb, palette.foreground)
                     }
@@ -1073,6 +1093,9 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             if let Some(palette) = PAINT.get() {
                 let item = unsafe { &*(lp as *const DrawItem) };
                 match item.id as usize {
+                    codex::FIRST_CONTROL..=codex::LAST_CONTROL => {
+                        codex::paint_button(item, palette)
+                    }
                     data_view::TREE => with_app(|app| app.paint_data_row(item, palette))
                         .unwrap_or_else(|| fill(item.dc, item.rect, palette.background)),
                     browser::RESULTS => chrome::paint_file_row(item, palette, palette.dpi),
@@ -1086,6 +1109,11 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                         git::paint_sidebar_tab(item, palette);
                     }
                     git::FETCH | git::PULL | git::PUSH => git::paint_remote_button(item, palette),
+                    git::COMMIT => git::paint_primary_button(
+                        item,
+                        palette,
+                        with_app(|app| app.git.show_sync()).unwrap_or(false),
+                    ),
                     EDITOR_TOOLS => {
                         let shade = motion::value(
                             motion::Key::control(item.window, motion::Effect::Reveal),
@@ -1149,6 +1177,9 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                     | audio_view::PITCH_LABEL
                     | audio_view::SPEED_LABEL
                     | audio_view::GAIN_LABEL
+                    | audio_view::ADD_TRACK
+                    | audio_view::BLANK_TRACK
+                    | audio_view::TRACK_START_LABEL
                     | audio_view::VOLUME_BUTTON => {
                         audio_view::paint_control(item, palette);
                     }
@@ -1529,7 +1560,8 @@ impl App {
                 pane.height().min(bar),
             );
             let breadcrumb_height = (pane.height() - bar).clamp(0, self.px(23));
-            let show_breadcrumb = visible && breadcrumb_height >= self.px(18);
+            let show_breadcrumb =
+                visible && breadcrumb_height >= self.px(18) && self.group_has_breadcrumb(group);
             let breadcrumb_rect =
                 Rect::from_size(pane.left, pane.top + bar, pane.width(), breadcrumb_height);
             let breadcrumb_width =
@@ -1552,10 +1584,7 @@ impl App {
                 breadcrumb_height,
             );
             show(tabs, visible);
-            show(
-                breadcrumb,
-                show_breadcrumb && self.group_document(group).is_some(),
-            );
+            show(breadcrumb, show_breadcrumb);
         }
         self.layout_welcome(self.pane_content(self.active_group()));
         let gutter_width = PAINT.get().map_or(self.px(52), |paint| paint.gutter_width);
@@ -1574,6 +1603,13 @@ impl App {
                 continue;
             }
             let pane = self.pane_content(document.group);
+            if let Some(tab) = &document.codex {
+                let visible = self.group_document(document.group) == Some(index)
+                    && pane.width() > 0
+                    && pane.height() > 0;
+                tab.layout(pane, self.dpi, visible);
+                continue;
+            }
             let visible = Some(index) == self.group_document(document.group)
                 && document.source_visible()
                 && pane.width() > 0
@@ -1683,11 +1719,16 @@ impl App {
         Ok(())
     }
 
+    fn group_has_breadcrumb(&self, group: usize) -> bool {
+        self.group_document(group)
+            .is_some_and(|index| self.documents[index].codex.is_none())
+    }
+
     fn pane_content(&self, group: usize) -> Rect {
         let Some(pane) = self.pane_rect(group) else {
             return Rect::default();
         };
-        let header = self.px(if self.group_document(group).is_some() {
+        let header = self.px(if self.group_has_breadcrumb(group) {
             57
         } else {
             34
@@ -1862,6 +1903,13 @@ impl App {
     }
 
     fn refresh_locale_labels(&mut self) {
+        for tab in self
+            .documents
+            .iter_mut()
+            .filter_map(|doc| doc.codex.as_mut())
+        {
+            tab.relabel();
+        }
         for ((handle, width), &(_, key, minimum)) in self.toolbar.iter_mut().zip(BUTTONS) {
             let text = i18n::text(key);
             title(*handle, text);
@@ -1982,7 +2030,9 @@ impl App {
             if let Some(data) = &self.documents[index].data_view {
                 data.apply_style(&self.settings);
             }
-            if let Some(view) = &self.documents[index].browser {
+            if let Some(tab) = &self.documents[index].codex {
+                tab.apply_style(paint);
+            } else if let Some(view) = &self.documents[index].browser {
                 view.apply_font();
             } else {
                 self.format(index, true);
@@ -2020,6 +2070,9 @@ impl App {
             .or_else(|| {
                 self.active.and_then(|index| {
                     let doc = &self.documents[index];
+                    if let Some(tab) = &doc.codex {
+                        return Some(tab.focus());
+                    }
                     if doc.is_terminal() {
                         return Some(doc.editor);
                     }
@@ -2303,6 +2356,17 @@ impl App {
                 replace,
             );
         }
+        if audio_view::is_project(&path) {
+            let data = audio_view::ProjectData::read(&path)?;
+            return self.add_sound_document(
+                path,
+                label,
+                data,
+                false,
+                audio_view::TabState::default(),
+                replace,
+            );
+        }
         let (code, encoding) = text::read(&path)?;
         if code.len() > 64 * 1024 * 1024 {
             return Err(io::Error::other(crate::i18n::text(
@@ -2424,6 +2488,7 @@ impl App {
             self.report("");
         }
         if self.active != Some(index) {
+            self.dismiss_codex_usage(0);
             self.dismiss_completion();
         }
         if self.showing_issues && self.active != Some(index) {
@@ -2458,7 +2523,9 @@ impl App {
 
     fn update_status(&self) {
         let label = if let Some(document) = self.active.map(|index| &self.documents[index]) {
-            if let Some(tab) = &document.terminal {
+            if let Some(tab) = &document.codex {
+                title(self.location, &tab.root().display().to_string());
+            } else if let Some(tab) = &document.terminal {
                 title(self.location, &tab.directory().display().to_string());
             } else if let Some(view) = &document.browser {
                 title(self.location, &view.base().display().to_string());
@@ -2529,7 +2596,7 @@ impl App {
     }
 
     fn format(&mut self, index: usize, full: bool) {
-        if self.documents[index].is_terminal() {
+        if self.documents[index].is_terminal() || self.documents[index].codex.is_some() {
             return;
         }
         self.refresh_syntax_errors(index);
@@ -2833,7 +2900,16 @@ impl App {
     }
 
     fn save_document(&mut self, index: usize, save_as: bool) -> io::Result<bool> {
-        if self.documents[index].is_terminal() {
+        if self.documents[index].is_terminal() || self.documents[index].codex.is_some() {
+            return Ok(false);
+        }
+        if !save_as
+            && self.documents[index]
+                .path
+                .as_deref()
+                .is_some_and(|path| self.codex_blocks_save(path))
+        {
+            self.report(i18n::text("codex.wait_save"));
             return Ok(false);
         }
         if self.documents[index].video.is_some() {
@@ -2885,10 +2961,32 @@ impl App {
             } else {
                 suggestion
             };
-            let Some(mut path) = file_dialog(self.window, true, suggestion.as_os_str())?
-                .into_iter()
-                .next()
-            else {
+            let chosen = if raster {
+                let (index, extension) = match image_view::writable_format(&suggestion) {
+                    Some(image::ImageFormat::Jpeg) => (2, "jpg"),
+                    Some(image::ImageFormat::Bmp) => (3, "bmp"),
+                    Some(image::ImageFormat::WebP) => (4, "webp"),
+                    _ => (1, "png"),
+                };
+                let without_extension = suggestion.with_extension("");
+                let name = if without_extension.extension().is_none() {
+                    &without_extension
+                } else {
+                    &suggestion
+                };
+                save_file_dialog(
+                    self.window,
+                    name.as_os_str(),
+                    i18n::text("image.save.filter"),
+                    index,
+                    extension,
+                )?
+            } else {
+                file_dialog(self.window, true, suggestion.as_os_str())?
+                    .into_iter()
+                    .next()
+            };
+            let Some(mut path) = chosen else {
                 return Ok(false);
             };
             if raster && path.extension().is_none() {
@@ -2896,6 +2994,23 @@ impl App {
             }
             path
         };
+        if self.codex_blocks_save(&path) {
+            self.report(i18n::text("codex.wait_save"));
+            return Ok(false);
+        }
+        if document.codex_external_change
+            && document
+                .path
+                .as_deref()
+                .is_some_and(|saved| same_path(saved, &path))
+            && ui::prompt(
+                self.window,
+                i18n::text("codex.overwrite"),
+                MB_YESNOCANCEL | MB_ICONWARNING,
+            ) != 6
+        {
+            return Ok(false);
+        }
         if self.documents.iter().enumerate().any(|(i, other)| {
             i != index
                 && other
@@ -2935,7 +3050,7 @@ impl App {
         };
         if let Some(view) = &blank_view {
             let bytes = image_view::blank_file(&path)?;
-            text::write_atomically(&path, |file| std::io::Write::write_all(file, &bytes))?;
+            self.save_blank_media_file(&path, &bytes)?;
             if view.svg {
                 let (source, _) = text::decode(&bytes)?;
                 set_editor_text(editor, &source);
@@ -2984,6 +3099,7 @@ impl App {
         }
         document.path = Some(path);
         document.dirty = false;
+        document.codex_external_change = false;
         if !document.is_raster() {
             document.saved_text = Some(tab_cache::SavedText::capture(editor));
             send(editor, EM_STOPGROUPTYPING, 0, 0);
@@ -3009,6 +3125,14 @@ impl App {
     }
 
     fn confirm_document(&mut self, index: usize) -> bool {
+        if self.documents[index]
+            .codex
+            .as_ref()
+            .is_some_and(codex::Tab::busy)
+        {
+            self.report(i18n::text("codex.stop_first"));
+            return false;
+        }
         if let Err(error) = self.finish_audio(index) {
             self.show_error(error);
             return false;
@@ -3099,6 +3223,7 @@ impl App {
     }
 
     fn dispose_document(&mut self, mut document: Document, remember: bool) -> bool {
+        video_edit::close_for(document.editor);
         media_picker::close_for(document.editor);
         let audio_closed = document.audio.take().is_some();
         self.dock.forget_window_move(document.editor);
@@ -3428,7 +3553,11 @@ impl App {
     }
 
     fn remember_tree_focus(&mut self, path: PathBuf) {
+        let root_selected = self.explorer_root_selected();
         self.explorer_selection = Some(path);
+        if root_selected != self.explorer_root_selected() {
+            repaint(self.sidebar_title);
+        }
         self.explorer_top = send(self.list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
         self.queue_session_save();
     }
@@ -4127,10 +4256,21 @@ impl App {
 
     fn on_command(&mut self, id: usize, event: u16, sender: Handle) {
         match (id, event) {
-            (audio_view::VOLUME_BUTTON, 0) => self.toggle_audio_mute(sender),
-            (audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON, 0) => {
-                self.audio_command(sender, id)
+            (codex::FIRST_CONTROL..=codex::LAST_CONTROL, _) => {
+                self.codex_control(id, event, sender)
             }
+            (audio_view::VOLUME_BUTTON, 0) => self.toggle_audio_mute(sender),
+            (
+                audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON
+                | audio_view::ADD_TRACK
+                | audio_view::BLANK_TRACK,
+                0,
+            ) => self.audio_command(sender, id),
+            (audio_view::TRACK_LIST, 1) => self.choose_audio_track(sender), // CBN_SELCHANGE
+            (audio_view::TRACK_LIST, 3) => self.focus_audio(sender),        // CBN_SETFOCUS
+            (audio_view::TRACK_START, 0x0200) => self.change_audio_track_start(sender), // EN_KILLFOCUS
+            (audio_view::TRACK_START, EN_SETFOCUS) => self.focus_audio(sender),
+            (audio_view::ADD_TRACK | audio_view::BLANK_TRACK, 6) => self.focus_audio(sender),
             (audio_view::FIRST_BUTTON..=audio_view::LAST_BUTTON | audio_view::VOLUME_BUTTON, 6)
             | (
                 audio_view::FIRST_SLIDER..=audio_view::LAST_SLIDER
@@ -4246,6 +4386,8 @@ impl App {
 
     fn perform(&mut self, id: usize) -> io::Result<()> {
         match id {
+            codex::OPEN => self.open_codex()?,
+            codex::MENU_FIRST..=codex::MENU_LAST => self.pick_codex_menu(id - codex::MENU_FIRST)?,
             build::FIRST..=build::LAST => self.run_build_action(id)?,
             data_view::FIRST_MODE..=data_view::LAST_MODE => self.change_data_mode(id)?,
             data_view::OPEN_WEB_FIRST..=data_view::OPEN_WEB_LAST => {
@@ -4297,6 +4439,7 @@ impl App {
             WELCOME_TERMINAL => self.terminal_command(terminal::IN_PANE)?,
             NEW | WELCOME_NEW => self.new_document()?,
             audio_view::NEW_AUDIO => self.new_audio()?,
+            audio_view::NEW_PROJECT => self.new_sound_project()?,
             NEW_WINDOW => {
                 self.new_window_sender()?
                     .send(dock::Transfer::Empty)
@@ -4457,6 +4600,7 @@ impl App {
                 (browser::NEW_TAB, crate::i18n::text("ui.new.tab_2")),
                 (NEW, crate::i18n::text("ui.new.file_2")),
                 (audio_view::NEW_AUDIO, i18n::text("audio.new")),
+                (audio_view::NEW_PROJECT, i18n::text("audio.project.new")),
                 (NEW_WINDOW, crate::i18n::text("ui.new.window")),
                 (OPEN, crate::i18n::text("ui.open.file_2")),
                 (FOLDER, crate::i18n::text("ui.open.folder")),
@@ -4566,6 +4710,9 @@ impl App {
         if key == 0x1b && self.cancel_tab_drag() {
             return true;
         }
+        if key == 0x1b && self.dismiss_codex_usage(0) {
+            return true;
+        }
         if self.keyboard_video(target, key, modifiers) {
             return true;
         }
@@ -4573,6 +4720,9 @@ impl App {
         if key == 0x7a && !ctrl && !alt {
             self.command(FULLSCREEN);
             return true;
+        }
+        if let Some(handled) = self.keyboard_codex(target, key, modifiers) {
+            return handled;
         }
         if matches!(key, 0x43 | 0x56) && self.workspace_list(target) && ctrl && !alt {
             if let Err(error) = self.file_clipboard(
@@ -4591,7 +4741,9 @@ impl App {
             return true;
         }
         if target == self.git.message && key == 13 {
-            self.command(git::COMMIT);
+            if !self.git.show_sync() {
+                self.command(git::COMMIT);
+            }
             return true;
         }
         if self.git.open && key == 0x74 {
@@ -5421,6 +5573,7 @@ mod tests {
         markdown_preview_keeps_unsaved_source(&mut app)?;
         image_tabs_keep_source_and_files(&mut app)?;
         app.verify_audio_editing()?;
+        app.verify_sound_project()?;
         app.verify_preferences_controls()?;
         app.verify_audio_drag()?;
         app.verify_media_picker()?;
@@ -5951,11 +6104,11 @@ mod tests {
 
         let group = app.active_group();
         let key = motion::Key::control(app.dock.guide, motion::Effect::DropGuide);
-        app.show_tab_dock(dock::Destination::Left, Some(group));
+        app.show_tab_dock(dock::Destination::Left, Some(group), None);
         let left = relative_rect(app.dock.guide, app.window);
         assert!(is_shown(app.dock.guide));
         assert!(motion::active(key));
-        app.show_tab_dock(dock::Destination::Right, Some(group));
+        app.show_tab_dock(dock::Destination::Right, Some(group), None);
         let right = relative_rect(app.dock.guide, app.window);
         assert!(motion::active(key));
         assert!(left.right < right.left);

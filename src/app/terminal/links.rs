@@ -220,7 +220,7 @@ fn web(value: &str) -> Option<String> {
     }
 }
 
-fn file_url(value: &str) -> Option<PathBuf> {
+pub(in crate::app) fn file_url(value: &str) -> Option<PathBuf> {
     if !value.get(..7)?.eq_ignore_ascii_case("file://") {
         return None;
     }

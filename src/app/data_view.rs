@@ -1,4 +1,4 @@
-mod markdown;
+pub(super) mod markdown;
 mod markup;
 mod model;
 

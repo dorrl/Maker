@@ -534,6 +534,69 @@ impl Elements {
         matches!(self.node(element), Some(usvg::Node::Text(_)))
     }
 
+    pub fn regions(&self) -> impl Iterator<Item = edit::Region> + '_ {
+        (0..self.entries.len()).filter_map(|id| self.bounds(id))
+    }
+
+    pub fn colorable(&self, element: usize) -> bool {
+        matches!(
+            self.node(element),
+            Some(usvg::Node::Text(_) | usvg::Node::Path(_))
+        )
+    }
+
+    pub fn element_color(&self, element: usize) -> Option<Rgba<u8>> {
+        let (paint, opacity) = match self.node(element)? {
+            usvg::Node::Text(_) => return self.text_color(element),
+            usvg::Node::Path(path) => {
+                if let Some(fill) = path.fill() {
+                    (fill.paint(), fill.opacity())
+                } else {
+                    let stroke = path.stroke()?;
+                    (stroke.paint(), stroke.opacity())
+                }
+            }
+            _ => return None,
+        };
+        let usvg::Paint::Color(color) = paint else {
+            return None;
+        };
+        Some(Rgba([
+            color.red,
+            color.green,
+            color.blue,
+            (opacity.get() * 255.0).round() as u8,
+        ]))
+    }
+
+    pub fn recolor(&self, source: &str, element: usize, color: Rgba<u8>) -> Option<Change> {
+        match self.node(element)? {
+            usvg::Node::Text(_) => self.recolor_text(source, element, color),
+            usvg::Node::Path(path) => {
+                let location = &self.entries.get(element)?.0;
+                let xml = parse_editable_xml(source)?;
+                let node = xml
+                    .descendants()
+                    .find(|node| node.is_element() && node.range() == location.range)?;
+                let property = if path.fill().is_some() {
+                    "fill"
+                } else {
+                    "stroke"
+                };
+                Some(paint_style(
+                    source,
+                    node,
+                    property,
+                    edit::Style {
+                        color,
+                        ..Default::default()
+                    },
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub fn text_color(&self, element: usize) -> Option<Rgba<u8>> {
         let usvg::Node::Text(text) = self.node(element)? else {
             return None;
@@ -1081,8 +1144,18 @@ fn combine_changes(source: &str, mut changes: Vec<Change>) -> Option<Change> {
 }
 
 fn fill_style(source: &str, node: roxmltree::Node<'_, '_>, style: edit::Style) -> Change {
+    paint_style(source, node, "fill", style)
+}
+
+fn paint_style(
+    source: &str,
+    node: roxmltree::Node<'_, '_>,
+    property: &str,
+    style: edit::Style,
+) -> Change {
     let (color, opacity) = color(style);
-    let paint = format!(";fill:{color} !important;fill-opacity:{opacity:.4} !important");
+    let alpha = format!("{property}-opacity");
+    let paint = format!(";{property}:{color} !important;{alpha}:{opacity:.4} !important");
     if let Some(attribute) = node.attribute_node("style") {
         let range = attribute.range_value();
         let mut value = attribute
@@ -1091,7 +1164,7 @@ fn fill_style(source: &str, node: roxmltree::Node<'_, '_>, style: edit::Style) -
             .filter(|declaration| {
                 !declaration
                     .split_once(':')
-                    .is_some_and(|(name, _)| matches!(name.trim(), "fill" | "fill-opacity"))
+                    .is_some_and(|(name, _)| name.trim() == property || name.trim() == alpha)
             })
             .collect::<Vec<_>>()
             .join(";");

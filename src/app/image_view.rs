@@ -5,9 +5,10 @@ use std::sync::LazyLock;
 mod edit;
 pub(super) mod pdf;
 pub(super) mod picker;
+pub(super) mod project;
 mod snap;
 mod svg_edit;
-mod text_insert;
+pub(super) mod text_insert;
 mod tools;
 
 pub(super) use edit::valid_raster_size;
@@ -48,7 +49,7 @@ pub(super) fn is_raster(path: &Path) -> bool {
 }
 
 pub(super) fn export_raster(source: &Path, target: &Path) -> io::Result<()> {
-    Raster::new(edit::load_raster(source)?, false).save(target)
+    project::open(source)?.save(target)
 }
 
 struct Pixels {
@@ -58,7 +59,7 @@ struct Pixels {
     bgra: Vec<u8>,
     transparent: bool,
     svg_tree: Option<Arc<usvg::Tree>>,
-    raster: Option<image::RgbaImage>,
+    raster: Option<Raster>,
     source: Option<Arc<RasterSource>>,
     tile: Option<TileRegion>,
 }
@@ -187,16 +188,18 @@ fn raster_pixels((width, height): (u32, u32), mut bgra: Vec<u8>) -> Pixels {
 }
 
 fn decode_raster(path: PathBuf, edit: bool) -> io::Result<Pixels> {
+    if edit {
+        let raster = project::open(&path)?;
+        let mut pixels = raster_overview(&raster.pixels, raster.layers.as_ref())?;
+        pixels.raster = Some(raster);
+        return Ok(pixels);
+    }
     let image = edit::load_raster(&path)?;
     let size = image.dimensions();
-    if edit {
-        let mut pixels = raster_overview(&image);
-        pixels.raster = Some(image);
-        Ok(pixels)
-    } else if size.0.max(size.1) > RASTER_OVERVIEW_SIDE
+    if size.0.max(size.1) > RASTER_OVERVIEW_SIDE
         && let Ok(data) = tab_cache::Mapped::store(image.as_raw())
     {
-        let mut pixels = raster_overview(&image);
+        let mut pixels = raster_overview(&image, None)?;
         pixels.source = Some(Arc::new(RasterSource {
             data,
             size: (size.0 as i32, size.1 as i32),
@@ -207,20 +210,40 @@ fn decode_raster(path: PathBuf, edit: bool) -> io::Result<Pixels> {
     }
 }
 
-fn raster_overview(image: &image::RgbaImage) -> Pixels {
+fn raster_overview(
+    image: &image::RgbaImage,
+    layers: Option<&project::Layers>,
+) -> io::Result<Pixels> {
     let size = image.dimensions();
     let side = size.0.max(size.1);
-    if side <= RASTER_OVERVIEW_SIDE {
-        return raster_pixels(size, image.as_raw().clone());
-    }
     let bound = |n: u32| (n * RASTER_OVERVIEW_SIDE / side).max(1);
-    let overview = image::imageops::thumbnail(image, bound(size.0), bound(size.1));
+    let mut overview = if side <= RASTER_OVERVIEW_SIDE {
+        image.clone()
+    } else {
+        image::imageops::thumbnail(image, bound(size.0), bound(size.1))
+    };
+    if let Some(layers) = layers {
+        let transform = tiny_skia::Transform::from_scale(
+            overview.width() as f32 / size.0 as f32,
+            overview.height() as f32 / size.1 as f32,
+        );
+        layers.composite(&mut overview, transform)?;
+    }
     let mut pixels = raster_pixels(overview.dimensions(), overview.into_raw());
     pixels.size = (f64::from(size.0), f64::from(size.1));
-    pixels
+    Ok(pixels)
 }
 
 fn raster_tile(bytes: &[u8], region: TileRegion, display: Rect) -> Pixels {
+    raster_tile_with_layers(bytes, region, display, None).expect("plain raster tile")
+}
+
+fn raster_tile_with_layers(
+    bytes: &[u8],
+    region: TileRegion,
+    display: Rect,
+    layers: Option<&project::Layers>,
+) -> io::Result<Pixels> {
     let crop = region.area;
     let width = display.width().clamp(1, crop.width()) as usize;
     let height = display.height().clamp(1, crop.height()) as usize;
@@ -234,9 +257,25 @@ fn raster_tile(bytes: &[u8], region: TileRegion, display: Rect) -> Pixels {
             rgba.extend_from_slice(&bytes[start..start + 4]);
         }
     }
+    if let Some(layers) = layers {
+        let mut image =
+            image::RgbaImage::from_raw(width as u32, height as u32, rgba).expect("tile dimensions");
+        let sx = width as f32 / crop.width() as f32;
+        let sy = height as f32 / crop.height() as f32;
+        let transform = tiny_skia::Transform::from_row(
+            sx,
+            0.0,
+            0.0,
+            sy,
+            -crop.left as f32 * sx,
+            -crop.top as f32 * sy,
+        );
+        layers.composite(&mut image, transform)?;
+        rgba = image.into_raw();
+    }
     let mut pixels = raster_pixels((width as u32, height as u32), rgba);
     pixels.tile = Some(region);
-    pixels
+    Ok(pixels)
 }
 
 fn svg_fonts() -> &'static Arc<usvg::fontdb::Database> {
@@ -509,7 +548,13 @@ impl View {
             debug_assert_eq!(source.size, basis);
             self.queue_render(move || Ok(raster_tile(source.data.bytes(), region, display)))
         } else if let Some(raster) = &self.raster {
-            self.set_preview(raster_tile(raster.pixels.as_raw(), region, display))
+            raster_tile_with_layers(
+                raster.pixels.as_raw(),
+                region,
+                display,
+                raster.layers.as_ref(),
+            )
+            .and_then(|pixels| self.set_preview(pixels))
         } else {
             return false;
         };
@@ -532,7 +577,8 @@ impl View {
         match result {
             Ok(Ok(mut pixels)) => {
                 if let Some(raster) = pixels.raster.take() {
-                    self.raster = Some(Raster::new(raster, false));
+                    self.raster = Some(raster);
+                    self.tools.invalidate_layer_selection();
                 }
                 self.failed = self.set_preview(pixels).is_err();
             }
@@ -571,7 +617,7 @@ impl View {
         let Some(raster) = &self.raster else {
             return Ok(());
         };
-        self.set_preview(raster_overview(&raster.pixels))?;
+        self.set_preview(raster_overview(&raster.pixels, raster.layers.as_ref())?)?;
         let dpi = PAINT.get().map_or(96, |paint| paint.dpi);
         self.update_tile(self.canvas(bounds(self.surface), dpi), dpi);
         repaint(self.surface);
@@ -658,6 +704,7 @@ impl View {
                 .is_some_and(|raster| !raster.dirty() && !raster.has_history())
             {
                 self.raster = None;
+                self.tools.invalidate_layer_selection();
             }
         }
         show(self.surface, area.is_some());

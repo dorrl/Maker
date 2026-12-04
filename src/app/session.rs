@@ -184,6 +184,7 @@ impl App {
         let split = matches!(self.dock.tree, PaneTree::Split { .. });
         let save = |doc: &Document| {
             !doc.is_preview()
+                && doc.codex.is_none()
                 && doc.terminal_move.is_none()
                 && (split || doc.browser.is_none() || session_path(doc).is_some())
         };
@@ -335,12 +336,16 @@ impl App {
             let mut scroll = Point::default();
             send(editor, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
             let draft = if let Some(view) = &doc.audio {
-                let needs_draft = view.dirty()
-                    || doc
-                        .path
-                        .as_deref()
-                        .is_none_or(|path| !audio_view::supported(path));
-                needs_draft.then(|| view.session_draft()).transpose()?
+                if view.is_project() {
+                    Some(view.project_draft(path.unwrap())?)
+                } else {
+                    let needs_draft = view.dirty()
+                        || doc
+                            .path
+                            .as_deref()
+                            .is_none_or(|path| !audio_view::supported(path));
+                    needs_draft.then(|| view.session_draft()).transpose()?
+                }
             } else if !doc.modified() {
                 None
             } else if doc.is_raster() {
@@ -506,6 +511,35 @@ impl App {
                             bytes,
                             dirty,
                             entry.position.start,
+                            None,
+                        )
+                    })
+                    .is_ok();
+                index_map.push(opened.then_some(before));
+                skipped += usize::from(!opened);
+                continue;
+            }
+            if let Some(path) = entry
+                .path
+                .as_deref()
+                .filter(|path| audio_view::is_project(path))
+            {
+                let before = self.documents.len();
+                let tab = audio_view::TabState {
+                    cursor: audio_view::Cursor {
+                        anchor: entry.position.start.max(0) as usize,
+                        frame: entry.position.end.max(0) as usize,
+                    },
+                    volume: media_volume::Volume::restore(entry.scroll).unwrap_or_default(),
+                };
+                let opened = audio_view::restore_project(path, entry.draft.as_deref())
+                    .and_then(|(data, dirty)| {
+                        self.add_sound_document(
+                            path.to_owned(),
+                            entry.label,
+                            data,
+                            dirty,
+                            tab,
                             None,
                         )
                     })
@@ -765,6 +799,15 @@ impl App {
     }
 
     pub(super) fn prepare_session_exit(&mut self) -> bool {
+        if self
+            .documents
+            .iter()
+            .filter_map(|doc| doc.codex.as_ref())
+            .any(codex::Tab::busy)
+        {
+            self.report(i18n::text("codex.stop_first"));
+            return false;
+        }
         if self.explorer.archive.is_extracting() {
             self.report(crate::i18n::text(
                 "ui.you.can.close.the.window.when.extraction",

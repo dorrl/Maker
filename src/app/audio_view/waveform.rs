@@ -12,6 +12,119 @@ pub(super) fn waveform_rect(area: Rect, dpi: i32) -> Rect {
 }
 
 impl View {
+    fn lanes_rect(&self, area: Rect, dpi: i32) -> Option<Rect> {
+        let project = self.project.as_ref()?;
+        let row = (22 * dpi / 96).max(1);
+        let lanes = project.visible_lanes().len() as i32;
+        if area.height() < lanes * row + 80 * dpi / 96 {
+            return None;
+        }
+        let inset = (10 * dpi / 96).min(area.width() / 8);
+        Some(Rect::from_size(
+            area.left + inset,
+            area.top,
+            area.width() - 2 * inset,
+            row * lanes,
+        ))
+    }
+
+    pub(super) fn track_at(&self, point: Point, area: Rect, dpi: i32) -> Option<usize> {
+        let lanes = self
+            .lanes_rect(area, dpi)
+            .filter(|lanes| lanes.has(point))?;
+        let tracks = self.project.as_ref()?.visible_lanes();
+        let row = lanes.height() / tracks.len() as i32;
+        Some(tracks.start + ((point.y - lanes.top) / row) as usize)
+    }
+
+    pub(super) fn waveform_rect(&self, mut area: Rect, dpi: i32) -> Rect {
+        if let Some(lanes) = self.lanes_rect(area, dpi) {
+            area.top = lanes.bottom;
+        }
+        waveform_rect(area, dpi)
+    }
+
+    fn paint_lanes(&self, dc: Handle, area: Rect, palette: Paint) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let Some(lanes) = self.lanes_rect(area, palette.dpi) else {
+            return;
+        };
+        let tracks = project.visible_lanes();
+        let row = lanes.height() / tracks.len() as i32;
+        let split = lanes.left + (146 * palette.dpi / 96).min(lanes.width() / 2);
+        let end = project
+            .lanes(&self.wave)
+            .map(|(_, _, range)| range.end)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let x = |frame: usize| {
+            split + (frame.min(end) as u64 * (lanes.right - split) as u64 / end as u64) as i32
+        };
+        for (index, name, range) in project
+            .lanes(&self.wave)
+            .skip(tracks.start)
+            .take(tracks.len())
+        {
+            let top = lanes.top + (index - tracks.start) as i32 * row;
+            let active = index == project.active();
+            let background = Rect::from_size(lanes.left, top, lanes.width(), row - 1);
+            fill(
+                dc,
+                background,
+                if active {
+                    palette.control
+                } else {
+                    palette.panel
+                },
+            );
+            draw_label(
+                dc,
+                Rect {
+                    left: lanes.left + 4,
+                    right: split - 4,
+                    ..background
+                },
+                name,
+                palette.font,
+                if active {
+                    palette.foreground
+                } else {
+                    palette.muted
+                },
+                false,
+            );
+            if !range.is_empty() {
+                let left = x(range.start);
+                let right = x(range.end).max(left + 1).min(lanes.right);
+                fill_color(
+                    dc,
+                    Rect::from_size(left, top + row / 4, right - left, row / 2),
+                    if active {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    },
+                );
+            }
+        }
+        let cursor = project.start() + project::to_project(self.cursor.frame, self.wave.rate());
+        let playhead = self
+            .playback
+            .as_ref()
+            .map_or(cursor, device::Playback::position);
+        let caret = x(playhead).min(lanes.right - 1);
+        if caret >= split {
+            fill_color(
+                dc,
+                Rect::from_size(caret, lanes.top, 1, lanes.height()),
+                palette.foreground,
+            );
+        }
+    }
+
     pub(super) fn frame_at(&self, x: i32, area: Rect) -> usize {
         let width = area.width().saturating_sub(1).max(1) as usize;
         let offset = (x - area.left).clamp(0, width as i32) as usize;
@@ -48,7 +161,8 @@ impl View {
     }
 
     fn paint(&self, dc: Handle, area: Rect, palette: Paint, drop_at: Option<usize>) {
-        let wave = waveform_rect(area, palette.dpi);
+        self.paint_lanes(dc, area, palette);
+        let wave = self.waveform_rect(area, palette.dpi);
         if wave.width() == 0 || wave.height() == 0 {
             return;
         }
@@ -125,11 +239,15 @@ impl View {
                 }
             }
         }
-        let playhead = self
-            .playback
-            .as_ref()
-            .map_or(self.cursor.frame, device::Playback::position);
-        if (self.first..=end).contains(&playhead) && self.wave.frames() != 0 {
+        let playhead = if self.playback.is_some() {
+            self.playhead()
+        } else {
+            Some(self.cursor.frame)
+        };
+        if let Some(playhead) =
+            playhead.filter(|frame| (self.first..=end.min(self.wave.frames())).contains(frame))
+            && self.wave.frames() != 0
+        {
             fill_color(
                 dc,
                 Rect::from_size(self.x_at(playhead, wave), wave.top, 1, wave.height()),
@@ -158,10 +276,23 @@ impl View {
             )
         } else if self.effect.is_some() {
             i18n::text("audio.processing").to_owned()
+        } else if let Some(playback) = &self.playback
+            && self.is_project()
+        {
+            i18n::message(
+                "audio.cursor",
+                &[timestamp(playback.position(), project::RATE)],
+            )
         } else if self.wave.frames() == 0 {
             i18n::text("audio.empty").to_owned()
         } else if range.is_empty() || self.playback.is_some() {
-            i18n::message("audio.cursor", &[timestamp(playhead, self.wave.rate())])
+            i18n::message(
+                "audio.cursor",
+                &[timestamp(
+                    playhead.unwrap_or(self.cursor.frame),
+                    self.wave.rate(),
+                )],
+            )
         } else {
             i18n::message(
                 "audio.selection",
@@ -248,8 +379,21 @@ pub(super) extern "system" fn surface_proc(
         WM_LBUTTONDOWN => {
             unsafe { SetFocus(window) };
             let point = Point::packed(lp);
-            let started = with_app(|app| app.start_audio_gesture(window, point, wp & 4 != 0))
-                .unwrap_or(false);
+            let started = with_app(|app| {
+                if let Some(index) = app.audio_index(window)
+                    && let Some(track) = app.documents[index].audio.as_ref().unwrap().track_at(
+                        point,
+                        bounds(window),
+                        app.dpi,
+                    )
+                {
+                    app.select_audio_track(index, track);
+                    false
+                } else {
+                    app.start_audio_gesture(window, point, wp & 4 != 0)
+                }
+            })
+            .unwrap_or(false);
             if started {
                 unsafe { SetCapture(window) };
             }
@@ -273,12 +417,8 @@ pub(super) extern "system" fn surface_proc(
                 if let Some(index) = app.audio_index(window) {
                     let view = app.documents[index].audio.as_mut().unwrap();
                     if view.gesture.is_none() {
-                        view.zoom_at(
-                            point.x,
-                            wheel,
-                            wp & 4 != 0,
-                            waveform_rect(bounds(window), app.dpi),
-                        );
+                        let area = view.waveform_rect(bounds(window), app.dpi);
+                        view.zoom_at(point.x, wheel, wp & 4 != 0, area);
                         repaint(window);
                     }
                 }

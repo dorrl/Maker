@@ -331,6 +331,7 @@ enum Drag {
 pub(super) struct Menu {
     owner: usize,
     anchor: Option<Point>,
+    dropdown: Option<Handle>,
     rows: Vec<(usize, String)>,
     active: Option<usize>,
     scroll: i32,
@@ -634,7 +635,7 @@ fn wheel_movement(window: Handle, wp: usize) -> (i32, bool) {
     (steps, lines == u32::MAX)
 }
 
-fn scroll_editor_wheel(window: Handle, wp: usize) {
+pub(super) fn scroll_editor_wheel(window: Handle, wp: usize) {
     let (steps, page) = wheel_movement(window, wp);
     if steps == 0 {
         return;
@@ -774,6 +775,24 @@ extern "system" fn control_proc(
     let browser_list = id == browser::RESULTS;
     let data_list = id == data_view::TREE;
     let row_list = list || browser_list || data_list || id == git::GRAPH_LIST;
+    if list
+        && matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+        && wp & 0x0c == 0
+        && bounds(window).has(Point::packed(lp))
+        && list_at(window, lp).is_none()
+        && with_app(|app| {
+            if !app.explorer_context_available() {
+                return false;
+            }
+            app.select_explorer_root();
+            true
+        })
+        .unwrap_or(false)
+    {
+        MODIFIED_LIST_CLICK.set(false);
+        unsafe { SetFocus(window) };
+        return 0;
+    }
     if list
         && matches!(message, WM_RBUTTONDOWN | WM_RBUTTONUP | WM_CONTEXTMENU)
         && with_app(|app| {
@@ -1178,6 +1197,8 @@ impl App {
                 let document = &self.documents[index];
                 if document.source_visible() {
                     Some((document.editor, !self.settings.wrap))
+                } else if let Some(tab) = &document.codex {
+                    Some((tab.transcript_window(), false))
                 } else {
                     document
                         .data_view
@@ -1265,7 +1286,9 @@ impl App {
         let position = thumb.position(coord.saturating_sub(grab));
         if bar.explorer {
             send(bar.target, LB_SETTOPINDEX, position as usize, 0);
-        } else if thumb.range > u16::MAX.into() {
+        } else if thumb.range > u16::MAX.into()
+            || unsafe { GetDlgCtrlID(bar.target) } as usize == codex::TRANSCRIPT_ID
+        {
             let mut scroll = Point {
                 x: scrollbar(bar.target, true).map_or(0, |bar| bar.position),
                 y: scrollbar(bar.target, false).map_or(0, |bar| bar.position),
@@ -1912,7 +1935,9 @@ impl App {
                             x: start + self.px(11),
                             y: (rect.height() + slide) / 2,
                         },
-                        if document.is_terminal() {
+                        if document.codex.is_some() {
+                            CODEX_TAB_ICON
+                        } else if document.is_terminal() {
                             11
                         } else {
                             file_icon(document.path.as_deref())
@@ -2167,11 +2192,16 @@ impl App {
                         }
                     } else {
                         let (target, pane) = self.docking_for_tab(tabs, point);
-                        self.show_tab_dock(target, pane);
+                        let moving = self
+                            .documents
+                            .iter()
+                            .position(|doc| doc.editor == drag.editor);
+                        self.show_tab_dock(target, pane, moving);
                     }
                     return;
                 }
                 WM_LBUTTONUP => {
+                    let (target, pane) = self.docking_for_tab(tabs, point);
                     self.cancel_tab_drag();
                     if moved
                         && let Some(index) = self
@@ -2194,7 +2224,6 @@ impl App {
                                 self.tab_insertion(other_group, map_point(tabs, strip, point));
                             self.move_to_group(index, other_group, insertion);
                         } else {
-                            let (target, pane) = self.docking_for_tab(tabs, point);
                             if target == dock::Destination::Window {
                                 if let Err(error) = self.detach_document(index) {
                                     self.show_error(error);
@@ -2380,7 +2409,7 @@ impl App {
             self.close_menu(true);
             return;
         }
-        self.show_action_menu(owner, rows, None, false);
+        self.show_action_menu(owner, rows, None, None, false);
     }
 
     pub(super) fn open_context_menu(
@@ -2389,7 +2418,56 @@ impl App {
         anchor: Point,
         keyboard: bool,
     ) {
-        self.show_action_menu(0, rows, Some(anchor), keyboard);
+        self.show_action_menu(0, rows, Some(anchor), None, keyboard);
+    }
+
+    pub(super) fn open_dropdown(&mut self, control: Handle, rows: &[(usize, &str)]) {
+        if self
+            .chrome
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.dropdown == Some(control))
+        {
+            self.close_menu(true);
+            return;
+        }
+        let anchor = relative_rect(control, self.window);
+        self.show_action_menu(
+            0,
+            rows,
+            Some(Point {
+                x: anchor.left,
+                y: anchor.bottom,
+            }),
+            Some(control),
+            true,
+        );
+    }
+
+    pub(super) fn dismiss_menu_at(&mut self, target: Handle, screen: Point) {
+        let Some(menu) = self.chrome.menu.as_ref() else {
+            return;
+        };
+        let point = map_point(0, self.window, screen);
+        if target == self.chrome.popup
+            && self
+                .chrome
+                .popup_bounds
+                .get()
+                .is_some_and(|rect| rect.has(point))
+        {
+            return;
+        }
+        if let Some(control) = menu.dropdown {
+            if relative_rect(control, self.window).has(point) {
+                return;
+            }
+        } else if !self.context_menu_open()
+            && self.toolbar.iter().any(|&(control, _)| control == target)
+        {
+            return;
+        }
+        self.close_menu(menu.dropdown.is_none());
     }
 
     fn show_action_menu(
@@ -2397,6 +2475,7 @@ impl App {
         owner: usize,
         rows: &[(usize, &str)],
         anchor: Option<Point>,
+        dropdown: Option<Handle>,
         keyboard: bool,
     ) {
         let previous_focus = self
@@ -2412,6 +2491,7 @@ impl App {
         self.chrome.menu = Some(Menu {
             owner,
             anchor,
+            dropdown,
             rows: rows
                 .iter()
                 .map(|&(id, text)| (id, text.to_owned()))
@@ -2427,7 +2507,9 @@ impl App {
         if owner != 0 {
             self.animate_menu_button(owner, true);
         }
-        self.animate_menu_reveal(true);
+        if dropdown.is_none() {
+            self.animate_menu_reveal(true);
+        }
         unsafe {
             SetFocus(self.chrome.popup);
         }
@@ -2464,6 +2546,7 @@ impl App {
         self.chrome.menu = Some(Menu {
             owner: 0,
             anchor: None,
+            dropdown: None,
             rows,
             active: selected.or(Some(0)),
             scroll: 0,
@@ -2538,7 +2621,25 @@ impl App {
         };
         let available = bounds(self.window);
         let (width, height) = self.menu_geometry(menu);
-        let rect = if let Some(point) = menu.anchor {
+        let rect = if let Some(control) = menu.dropdown {
+            let anchor = relative_rect(control, self.window);
+            let gap = self.px(3);
+            let below = (available.bottom - anchor.bottom - gap).max(0);
+            let above = (anchor.top - gap).max(0);
+            let opens_above = height > below && above > below;
+            let height = height.min(if opens_above { above } else { below });
+            let top = if opens_above {
+                anchor.top - gap - height
+            } else {
+                anchor.bottom + gap
+            };
+            Rect::from_size(
+                anchor.left.clamp(0, available.right - width),
+                top,
+                width,
+                height,
+            )
+        } else if let Some(point) = menu.anchor {
             let height = height.min(available.height());
             let left = if point.x + width > available.right && point.x >= width {
                 point.x - width
@@ -2621,11 +2722,13 @@ impl App {
             } else if restore {
                 self.focus_editor();
             }
-            if motion::enabled() {
+            if motion::enabled() && menu.dropdown.is_none() {
                 self.chrome.closing_menu = Some(menu);
                 self.animate_menu_reveal(false);
                 self.finish_chrome_motion();
             } else {
+                self.chrome.closing_menu = None;
+                motion::clear(self.chrome.popup);
                 show(self.chrome.popup, false);
             }
         }
@@ -2999,6 +3102,7 @@ impl App {
 }
 
 const VIDEO_FILE_ICON: usize = 23;
+const CODEX_TAB_ICON: usize = 24;
 
 pub(super) fn file_icon(path: Option<&Path>) -> usize {
     let Some(path) = path else {
@@ -3019,7 +3123,7 @@ pub(super) fn file_icon(path: Option<&Path>) -> usize {
     if name.to_ascii_lowercase().starts_with("readme") {
         return 19;
     }
-    if audio_view::supported(path) {
+    if audio_view::supported(path) || audio_view::is_project(path) {
         return 20;
     }
     match path
@@ -3140,11 +3244,12 @@ pub(super) fn icon(dc: Handle, point: Point, code: usize, palette: Paint, dpi: i
         paint_file_mark(dc, rect, 17, palette, dpi);
     } else if matches!(code, 0 | 3 | 10 | 15..=19) {
         paint_file_mark(dc, rect, code, palette, dpi);
-    } else if matches!(code, 20..=22 | VIDEO_FILE_ICON) {
+    } else if matches!(code, 20..=22 | VIDEO_FILE_ICON | CODEX_TAB_ICON) {
         let (glyph, color) = match code {
             20 => (icons::Icon::Pitch, palette.icons[4]),
             21 => (icons::Icon::Component, palette.icons[5]),
             VIDEO_FILE_ICON => (icons::Icon::Video, palette.icons[5]),
+            CODEX_TAB_ICON => (icons::Icon::Codex, palette.accent),
             _ => (icons::Icon::Component, palette.icons[3]),
         };
         icons::paint(dc, rect, glyph, color);
@@ -3763,6 +3868,7 @@ mod tests {
         });
         assert!(list_selection(list).is_empty());
         with_app(|app| {
+            assert!(app.explorer_root_selected());
             let menu = app.chrome.menu.as_ref().unwrap();
             assert!(has_action(menu, "explorer.context.terminal"));
             assert!(has_action(menu, "ui.new.file"));
@@ -3774,8 +3880,28 @@ mod tests {
         })
         .unwrap();
 
+        list_select(list, 0);
+        with_app(App::track_explorer_selection).unwrap();
+        let blank = 20 | ((viewport.bottom as isize - 4) << 16);
+        send(list, WM_LBUTTONDOWN, 1, blank);
+        send(list, WM_LBUTTONUP, 0, blank);
+        assert!(list_selection(list).is_empty());
+        let raster = root.join("canvas.png");
+        with_app(|app| {
+            assert!(app.explorer_root_selected());
+            app.new_explorer_item(false)?;
+            title(app.explorer.input, "canvas.png");
+            app.commit_explorer_edit()
+        })
+        .unwrap()?;
+        assert!(image_view::project::data_path(&raster)?.is_some());
+
         APP.with_borrow_mut(|slot| slot.take());
         unsafe { DestroyWindow(window) };
+        image_view::project::discard_staging(&raster);
+        fs::remove_file(raster)?;
+        fs::remove_dir(root.join(".maker").join("image"))?;
+        fs::remove_dir(root.join(".maker"))?;
         fs::remove_file(path)?;
         fs::remove_dir(folder)?;
         fs::remove_dir(root)

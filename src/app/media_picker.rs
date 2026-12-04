@@ -9,6 +9,7 @@ const FILES: usize = 4;
 const NATIVE: usize = 5;
 const INSERT: usize = 6;
 const CANCEL: usize = 7;
+const DRAW: usize = 8;
 const LB_GETCURSEL: u32 = 0x0188;
 const LB_SETCURSEL: u32 = 0x0186;
 
@@ -16,34 +17,55 @@ const LB_SETCURSEL: u32 = 0x0186;
 pub(super) enum Target {
     Image(Handle),
     Audio { editor: Handle, frame: usize },
+    AudioTrack { editor: Handle, start: usize },
+    Video { editor: Handle, audio: bool },
+    Codex(Handle),
 }
 
 impl Target {
     fn editor(self) -> Handle {
         match self {
-            Self::Image(editor) | Self::Audio { editor, .. } => editor,
+            Self::Image(editor)
+            | Self::Codex(editor)
+            | Self::Audio { editor, .. }
+            | Self::AudioTrack { editor, .. }
+            | Self::Video { editor, .. } => editor,
         }
     }
 
     fn accepts(self, path: &Path) -> bool {
         match self {
             Self::Image(_) => image_view::is_raster(path) || image_view::is_svg(path),
-            Self::Audio { .. } => audio_view::supported(path),
+            Self::Audio { .. } | Self::AudioTrack { .. } | Self::Video { audio: true, .. } => {
+                audio_view::supported(path)
+            }
+            Self::Video { audio: false, .. } => image_view::is_raster(path),
+            Self::Codex(_) => true,
         }
     }
 
     fn title(self) -> &'static str {
         i18n::text(match self {
-            Self::Image(_) => "media.picker.image",
-            Self::Audio { .. } => "media.picker.audio",
+            Self::Image(_) | Self::Video { audio: false, .. } => "media.picker.image",
+            Self::Audio { .. } | Self::Video { audio: true, .. } => "media.picker.audio",
+            Self::AudioTrack { .. } => "audio.project.add",
+            Self::Codex(_) => "codex.attach",
         })
     }
 
     fn filter(self) -> &'static str {
         i18n::text(match self {
             Self::Image(_) => "media.picker.image.filter",
-            Self::Audio { .. } => "media.picker.audio.filter",
+            Self::Video { audio: false, .. } => "video.edit.image_filter",
+            Self::Audio { .. } | Self::AudioTrack { .. } | Self::Video { audio: true, .. } => {
+                "media.picker.audio.filter"
+            }
+            Self::Codex(_) => "codex.attach",
         })
+    }
+
+    fn attachments(self) -> bool {
+        matches!(self, Self::Codex(_))
     }
 }
 
@@ -71,7 +93,7 @@ struct Picker {
     window: Handle,
     owner: Handle,
     target: Target,
-    controls: [Handle; 7],
+    controls: [Handle; 8],
     folder: Option<PathBuf>,
     entries: Vec<Entry>,
     rows: Vec<usize>,
@@ -102,9 +124,15 @@ impl Picker {
             (INSERT, right - px(184), footer, px(88), row),
         ] {
             place(self.control(id), x, y, w.max(0), h.max(0));
-            show(self.control(id), true);
+            show(self.control(id), id != NATIVE || !self.target.attachments());
         }
         send(self.control(FILES), LB_SETITEMHEIGHT, 0, px(25) as isize);
+        let draw = self.control(DRAW);
+        place(draw, left + px(180), footer, px(108), row);
+        show(
+            draw,
+            matches!(self.target, Target::Video { audio: false, .. }),
+        );
     }
 
     fn navigate(&mut self, folder: Option<PathBuf>) -> io::Result<()> {
@@ -155,7 +183,7 @@ impl Picker {
             self.rows.push(index);
         }
         if !filter.is_empty() && !self.rows.is_empty() {
-            send(list, LB_SETCURSEL, 0, 0);
+            self.select_row(0);
         }
         painting(list, true);
         repaint(list);
@@ -163,10 +191,30 @@ impl Picker {
     }
 
     fn selected(&self) -> Option<&Entry> {
-        let row = usize::try_from(send(self.control(FILES), LB_GETCURSEL, 0, 0)).ok()?;
+        let list = self.control(FILES);
+        if self.target.attachments() {
+            return list_selection(list)
+                .into_iter()
+                .filter_map(|row| self.entry_at(row))
+                .min_by_key(|entry| entry.directory);
+        }
+        self.entry_at(usize::try_from(send(list, LB_GETCURSEL, 0, 0)).ok()?)
+    }
+
+    fn entry_at(&self, row: usize) -> Option<&Entry> {
         self.rows
             .get(row)
             .and_then(|&index| self.entries.get(index))
+    }
+
+    fn select_row(&self, row: usize) {
+        let list = self.control(FILES);
+        if self.target.attachments() {
+            list_set_caret(list, row);
+            send(list, LB_SETSEL, 1, row as isize);
+        } else {
+            send(list, LB_SETCURSEL, row, 0);
+        }
     }
 
     fn update_selection(&mut self) {
@@ -175,6 +223,8 @@ impl Picker {
             insert,
             i18n::text(if self.selected().is_some_and(|entry| entry.directory) {
                 "ui.open"
+            } else if self.target.attachments() {
+                "codex.attach_selected"
             } else {
                 "media.picker.insert"
             }),
@@ -194,7 +244,7 @@ impl Picker {
             .iter()
             .position(|&index| same_path(&self.entries[index].path, &folder))
         {
-            send(self.control(FILES), LB_SETCURSEL, row, 0);
+            self.select_row(row);
             self.update_selection();
         }
         Ok(())
@@ -231,6 +281,21 @@ impl Picker {
         }
         Ok(Some(path))
     }
+
+    fn choose_attachments(&mut self, id: usize) -> io::Result<Vec<PathBuf>> {
+        if id != LOCATION {
+            let files: Vec<_> = list_selection(self.control(FILES))
+                .into_iter()
+                .filter_map(|row| self.entry_at(row))
+                .filter(|entry| !entry.directory)
+                .map(|entry| entry.path.clone())
+                .collect();
+            if !files.is_empty() {
+                return Ok(files);
+            }
+        }
+        Ok(self.choose(id)?.into_iter().collect())
+    }
 }
 
 thread_local! {
@@ -257,13 +322,18 @@ fn open(owner: Handle, target: Target, folder: PathBuf, dpi: i32) -> io::Result<
         }
         unsafe { DestroyWindow(window) };
     }
+    let (width, height) = if target.attachments() {
+        (510, 390)
+    } else {
+        (654, 482)
+    };
     let window = tool_window(
         CLASS,
         target.title(),
         owner,
         Point {
-            x: 654 * dpi / 96,
-            y: 482 * dpi / 96,
+            x: width * dpi / 96,
+            y: height * dpi / 96,
         },
     )?;
     let button = |id| child(window, id, "BUTTON", "", BS_OWNERDRAW | WS_TABSTOP);
@@ -284,11 +354,23 @@ fn open(owner: Handle, target: Target, folder: PathBuf, dpi: i32) -> io::Result<
                     | LBS_HASSTRINGS
                     | LBS_NOTIFY
                     | LBS_OWNERDRAWFIXED
-                    | LBS_NOINTEGRALHEIGHT,
+                    | LBS_NOINTEGRALHEIGHT
+                    | if target.attachments() {
+                        LBS_EXTENDEDSEL
+                    } else {
+                        0
+                    },
             )?,
             button(NATIVE)?,
             button(INSERT)?,
             button(CANCEL)?,
+            child(
+                window,
+                DRAW,
+                "BUTTON",
+                video_edit::tr("draw"),
+                BS_OWNERDRAW | WS_TABSTOP,
+            )?,
         ])
     })();
     let controls = match controls {
@@ -363,20 +445,27 @@ fn show_picker_error(error: io::Error) {
     });
 }
 
-fn insert_file(window: Handle, path: PathBuf) {
+fn insert_files(window: Handle, paths: Vec<PathBuf>) {
     let Some((owner, target)) =
         with_picker(|picker| (picker.window == window).then_some((picker.owner, picker.target)))
             .flatten()
     else {
         return;
     };
-    match with_app(|app| app.insert_media_file(target, &path)) {
+    match with_app(|app| match target {
+        Target::Codex(editor) => app.attach_codex_picker_files(editor, paths),
+        _ => app.insert_media_file(target, &paths[0]),
+    }) {
         Some(Ok(())) => {
             unsafe {
                 DestroyWindow(window);
                 SetForegroundWindow(owner);
             }
-            with_app(|app| app.focus_editor());
+            if let Target::Video { editor, .. } = target {
+                video_edit::focus(editor);
+            } else {
+                with_app(|app| app.focus_editor());
+            }
         }
         Some(Err(error)) => show_picker_error(error),
         None => {}
@@ -384,6 +473,31 @@ fn insert_file(window: Handle, path: PathBuf) {
 }
 
 fn action(window: Handle, id: usize) {
+    if id == DRAW {
+        match video_edit::draw_new() {
+            Ok(()) => {
+                unsafe { DestroyWindow(window) };
+            }
+            Err(error) => show_picker_error(error),
+        }
+        return;
+    }
+    if matches!(id, LOCATION | FILES | FILTER | INSERT)
+        && let Some(result) = with_picker(|picker| {
+            picker
+                .target
+                .attachments()
+                .then(|| picker.choose_attachments(id))
+        })
+        .flatten()
+    {
+        match result {
+            Ok(paths) if !paths.is_empty() => insert_files(window, paths),
+            Ok(_) => {}
+            Err(error) => show_picker_error(error),
+        }
+        return;
+    }
     let chosen = match id {
         CANCEL => {
             unsafe { DestroyWindow(window) };
@@ -406,7 +520,7 @@ fn action(window: Handle, id: usize) {
         _ => return,
     };
     match chosen {
-        Ok(Some(path)) => insert_file(window, path),
+        Ok(Some(path)) => insert_files(window, vec![path]),
         Ok(None) => {}
         Err(error) => show_picker_error(error),
     }
@@ -432,10 +546,12 @@ pub(super) fn key(target: Handle, key: i32) -> Option<bool> {
         0x26 if down(0x12) => action(window, UP),
         0x28 if target == filter => {
             if send(list, LB_GETCOUNT, 0, 0) > 0 {
-                if send(list, LB_GETCURSEL, 0, 0) < 0 {
-                    send(list, LB_SETCURSEL, 0, 0);
-                }
-                with_picker(Picker::update_selection);
+                with_picker(|picker| {
+                    if picker.selected().is_none() {
+                        picker.select_row(0);
+                    }
+                    picker.update_selection();
+                });
                 unsafe { SetFocus(list) };
             }
         }
@@ -505,7 +621,7 @@ extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize)
             refresh();
         }
         WM_COMMAND => match (wp & 0xffff, wp >> 16) {
-            (UP | NATIVE | INSERT | CANCEL, 0) => action(window, wp & 0xffff),
+            (UP | NATIVE | INSERT | CANCEL | DRAW, 0) => action(window, wp & 0xffff),
             (FILES, 1) => {
                 with_picker(Picker::update_selection);
             }
@@ -556,7 +672,7 @@ impl App {
             .iter()
             .find(|doc| doc.editor == target.editor())
             .and_then(|doc| doc.path.as_deref())
-            .and_then(Path::parent)
+            .and_then(audio_view::source_folder)
             .filter(|path| path.is_dir())
             .or(self.root.as_deref())
             .map(Path::to_owned)
@@ -584,8 +700,43 @@ impl App {
             Target::Audio { frame, .. } if self.documents[index].audio.is_some() => {
                 self.insert_audio_file(index, frame, path)
             }
+            Target::AudioTrack { start, .. } if self.documents[index].audio.is_some() => {
+                self.add_audio_track(index, Some(path), start)
+            }
+            Target::Video { editor, audio } if self.documents[index].video.is_some() => {
+                self.insert_video_asset(editor, path, audio)
+            }
             _ => Err(io::Error::other(i18n::text("media.picker.target"))),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_test_codex_selection(
+        &self,
+        editor: Handle,
+        paths: &[PathBuf],
+    ) -> io::Result<Vec<PathBuf>> {
+        let result = with_picker(|picker| {
+            assert!(picker.target == Target::Codex(editor));
+            assert!(!is_shown(picker.control(NATIVE)));
+            for path in paths {
+                let row = picker
+                    .rows
+                    .iter()
+                    .position(|&index| &picker.entries[index].path == path)
+                    .unwrap();
+                picker.select_row(row);
+            }
+            picker.update_selection();
+            assert_eq!(
+                caption(picker.control(INSERT)),
+                i18n::text("codex.attach_selected")
+            );
+            picker.choose_attachments(INSERT)
+        })
+        .expect("the Codex button opened the Maker picker");
+        close_for(editor);
+        result
     }
 
     #[cfg(test)]

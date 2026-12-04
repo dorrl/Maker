@@ -187,7 +187,7 @@ pub struct Msg {
     pub wparam: usize,
     pub lparam: isize,
     time: u32,
-    point: Point,
+    pub point: Point,
     private: u32,
 }
 
@@ -1266,6 +1266,16 @@ pub fn tool_window(class: &str, label: &str, parent: Handle, size: Point) -> io:
         Err(io::Error::last_os_error())
     } else {
         Ok(handle)
+    }
+}
+
+pub fn enable_window_resize(window: Handle) {
+    const GWL_STYLE: i32 = -16;
+    const WS_THICKFRAME_AND_MAXIMIZE: i32 = 0x0005_0000;
+    unsafe {
+        let style = GetWindowLongW(window, GWL_STYLE);
+        SetWindowLongW(window, GWL_STYLE, style | WS_THICKFRAME_AND_MAXIMIZE);
+        SetWindowPos(window, 0, 0, 0, 0, 0, 0x0037); // frame changed, retain position and size
     }
 }
 
