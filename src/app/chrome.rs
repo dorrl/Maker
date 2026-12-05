@@ -148,12 +148,15 @@ pub(super) const LAYOUT_RESIZE_TIMER: usize = 12;
 pub(super) const TAB_DRAG_TIMER: usize = 18;
 const FILE_SCROLL: usize = 320;
 const GRAPH_SCROLL: usize = 325;
+const BROWSER_SCROLL: usize = 326;
 const TABS_FIRST: usize = 1000;
 const TABS_LAST: usize = 1127;
 const BREADCRUMB_FIRST: usize = 1200;
 const BREADCRUMB_LAST: usize = 1327;
 const EDITOR_SCROLL_FIRST: usize = 1600;
 const EDITOR_SCROLL_LAST: usize = 1855;
+const CODEX_INPUT_SCROLL_FIRST: usize = 61_000;
+const CODEX_INPUT_SCROLL_LAST: usize = CODEX_INPUT_SCROLL_FIRST + TABS_LAST - TABS_FIRST;
 const SCROLL_SYNC: u32 = 0x8001;
 const EXPLORER_CLICK: u32 = 0x8002;
 const TREE_ARROW: isize = 0x10;
@@ -251,6 +254,10 @@ pub(super) struct ScrollBar {
 }
 
 impl ScrollBar {
+    fn is_list(self) -> bool {
+        self.explorer || unsafe { GetDlgCtrlID(self.target) } as usize == data_view::TREE
+    }
+
     fn new(window: Handle, id: usize, horizontal: bool, explorer: bool) -> io::Result<Self> {
         Ok(Self {
             handle: child(window, id, SURFACE, "", 0)?,
@@ -361,6 +368,7 @@ struct PaneChrome {
     tab_offset: i32,
     tab_hover: Option<Point>,
     bars: [ScrollBar; 2],
+    codex_input_scroll: ScrollBar,
 }
 
 struct TabStrip {
@@ -393,6 +401,7 @@ impl PaneChrome {
             let breadcrumb = child_surface(BREADCRUMB_FIRST + group, 0)?;
             let vertical = child_surface(EDITOR_SCROLL_FIRST + 2 * group, 0)?;
             let horizontal = child_surface(EDITOR_SCROLL_FIRST + 2 * group + 1, 0)?;
+            let input_scroll = child_surface(CODEX_INPUT_SCROLL_FIRST + group, 0)?;
             Ok(Self {
                 tabs,
                 breadcrumb,
@@ -409,6 +418,10 @@ impl PaneChrome {
                         ..ScrollBar::default()
                     },
                 ],
+                codex_input_scroll: ScrollBar {
+                    handle: input_scroll,
+                    ..ScrollBar::default()
+                },
             })
         })();
         if pane.is_err() {
@@ -436,6 +449,7 @@ pub(super) struct Chrome {
     popup_bounds: Cell<Option<Rect>>,
     file_scroll: ScrollBar,
     graph_scroll: ScrollBar,
+    browser_scroll: ScrollBar,
 }
 
 impl Chrome {
@@ -458,6 +472,7 @@ impl Chrome {
             popup_bounds: Cell::new(None),
             file_scroll: ScrollBar::new(window, FILE_SCROLL, false, true)?,
             graph_scroll: ScrollBar::new(window, GRAPH_SCROLL, false, true)?,
+            browser_scroll: ScrollBar::new(window, BROWSER_SCROLL, false, true)?,
         })
     }
 
@@ -487,6 +502,10 @@ impl Chrome {
         match id {
             FILE_SCROLL => self.file_scroll,
             GRAPH_SCROLL => self.graph_scroll,
+            BROWSER_SCROLL => self.browser_scroll,
+            CODEX_INPUT_SCROLL_FIRST..=CODEX_INPUT_SCROLL_LAST => {
+                self.panes[id - CODEX_INPUT_SCROLL_FIRST].codex_input_scroll
+            }
             _ => {
                 let slot = id - EDITOR_SCROLL_FIRST;
                 self.panes[slot / 2].bars[slot % 2]
@@ -516,6 +535,16 @@ pub(super) fn register() -> io::Result<()> {
 extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isize) -> isize {
     let id = unsafe { GetDlgCtrlID(window) } as usize;
     match message {
+        WM_PAINT
+            if matches!(id, FILE_SCROLL | GRAPH_SCROLL | BROWSER_SCROLL
+                | EDITOR_SCROLL_FIRST..=EDITOR_SCROLL_LAST
+                | CODEX_INPUT_SCROLL_FIRST..=CODEX_INPUT_SCROLL_LAST)
+                && APP.with(|app| app.try_borrow_mut().is_err()) =>
+        {
+            // A synchronous paint during scrolling must not replace the thumb with a blank track.
+            // Leave the update region pending for the next paint after input handling returns.
+            return 0;
+        }
         WM_PAINT => {
             buffered_paint(window, |dc, rect| draw_surface(id, dc, rect));
             return 0;
@@ -620,7 +649,7 @@ fn wheel_steps(delta: i32, lines: u32, remainder: i32) -> (i32, i32) {
     (steps as i32, (amount % WHEEL_DELTA) as i32)
 }
 
-fn wheel_movement(window: Handle, wp: usize) -> (i32, bool) {
+pub(super) fn wheel_movement(window: Handle, wp: usize) -> (i32, bool) {
     let lines = wheel_scroll_lines();
     if lines == 0 {
         return (0, false);
@@ -958,7 +987,7 @@ extern "system" fn control_proc(
     {
         post_explorer_click(parent, window, item, Point::packed(lp));
     }
-    if (rich_edit || list || data_list || id == git::GRAPH_LIST)
+    if (rich_edit || row_list)
         && matches!(
             message,
             WM_MOUSEWHEEL
@@ -1034,6 +1063,31 @@ pub(super) fn handle_parent_message(message: u32, wp: usize, modifiers: isize) -
     true
 }
 
+fn set_button_hover(parent: Handle, window: Handle) {
+    let previous = HOVERED_BUTTON.replace(window);
+    if previous != window {
+        if previous != 0 {
+            motion::animate(
+                parent,
+                Key::control(previous, Effect::Hover),
+                Area::Control,
+                true,
+                false,
+            );
+        }
+        if window != 0 {
+            watch_mouse(window);
+            motion::animate(
+                parent,
+                Key::control(window, Effect::Hover),
+                Area::Control,
+                false,
+                true,
+            );
+        }
+    }
+}
+
 fn button_input(parent: Handle, window: Handle, message: u32, wp: usize) {
     let control = |effect, from, to| {
         motion::animate(
@@ -1045,26 +1099,8 @@ fn button_input(parent: Handle, window: Handle, message: u32, wp: usize) {
         );
     };
     match message {
-        WM_MOUSEMOVE => {
-            let previous = HOVERED_BUTTON.replace(window);
-            if previous != window {
-                watch_mouse(window);
-                if previous != 0 {
-                    motion::animate(
-                        parent,
-                        Key::control(previous, Effect::Hover),
-                        Area::Control,
-                        true,
-                        false,
-                    );
-                }
-                control(Effect::Hover, false, true);
-            }
-        }
-        WM_MOUSELEAVE if HOVERED_BUTTON.get() == window => {
-            HOVERED_BUTTON.set(0);
-            control(Effect::Hover, true, false);
-        }
+        WM_MOUSEMOVE => set_button_hover(parent, window),
+        WM_MOUSELEAVE if HOVERED_BUTTON.get() == window => set_button_hover(parent, 0),
         0x0007 => control(Effect::Focus, false, true),
         0x0008 => {
             control(Effect::Focus, true, false);
@@ -1109,16 +1145,16 @@ pub(super) fn file_row_tint(item: &DrawItem, palette: Paint) -> u32 {
     motion::mix(color, palette.selected_rgb, selected)
 }
 
-struct Thumb {
-    start: i32,
-    length: i32,
+pub(super) struct Thumb {
+    pub start: i32,
+    pub length: i32,
     travel: i32,
     min: i32,
     range: i32,
 }
 
 impl Thumb {
-    fn measure(info: ScrollInfo, track: i32, minimum: i32) -> Option<Self> {
+    pub(super) fn measure(info: ScrollInfo, track: i32, minimum: i32) -> Option<Self> {
         let total = i64::from(info.max) - i64::from(info.min) + 1;
         let page = i64::from(info.page.max(1));
         if total <= page || track <= minimum {
@@ -1139,16 +1175,11 @@ impl Thumb {
         })
     }
 
-    fn position(&self, offset: i32) -> i32 {
+    pub(super) fn position(&self, offset: i32) -> i32 {
         let value = i64::from(offset.clamp(0, self.travel)) * i64::from(self.range);
         self.min
             .saturating_add(((value + i64::from(self.travel) / 2) / i64::from(self.travel)) as i32)
     }
-}
-
-pub(super) fn vertical_thumb(target: Handle, height: i32, minimum: i32) -> Option<(i32, i32)> {
-    let thumb = Thumb::measure(scrollbar(target, false)?, height, minimum)?;
-    Some((thumb.start, thumb.length))
 }
 
 impl App {
@@ -1192,39 +1223,82 @@ impl App {
             .file_scroll
             .sync(self.window, self.sidebar.then_some(self.list));
         self.chrome.graph_scroll.sync(self.window, graph);
+        let secondary = self
+            .secondary_browser
+            .as_ref()
+            .map(|view| view.list)
+            .filter(|&list| is_shown(list));
+        self.chrome.browser_scroll.sync(self.window, secondary);
         for group in 0..self.chrome.panes.len() {
+            let input = self
+                .group_document(group)
+                .and_then(|index| {
+                    self.documents[index]
+                        .codex
+                        .as_ref()
+                        .map(|tab| tab.input_window())
+                })
+                .filter(|&input| is_shown(input));
             let target = self.group_document(group).and_then(|index| {
                 let document = &self.documents[index];
                 if document.source_visible() {
                     Some((document.editor, !self.settings.wrap))
                 } else if let Some(tab) = &document.codex {
                     Some((tab.transcript_window(), false))
+                } else if let Some(browser) = &document.browser {
+                    Some((browser.list, false))
                 } else {
-                    document
-                        .data_view
-                        .as_ref()?
-                        .pretty_editor()
-                        .map(|editor| (editor, !self.settings.wrap))
+                    let view = document.data_view.as_ref()?;
+                    view.tree_list().map(|list| (list, false)).or_else(|| {
+                        view.pretty_editor()
+                            .map(|editor| (editor, !self.settings.wrap))
+                    })
                 }
                 .filter(|(editor, _)| is_shown(*editor))
             });
             let [vertical, horizontal] = &mut self.chrome.panes[group].bars;
+            vertical.explorer = target.is_some_and(
+                |(window, _)| unsafe { GetDlgCtrlID(window) } as usize == browser::RESULTS,
+            );
             vertical.sync(self.window, target.map(|(editor, _)| editor));
             horizontal.sync(
                 self.window,
                 target.and_then(|(editor, show)| show.then_some(editor)),
             );
+            self.chrome.panes[group]
+                .codex_input_scroll
+                .sync(self.window, input);
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn codex_scrollbars(&self, group: usize) -> (Handle, Handle) {
+        let pane = &self.chrome.panes[group];
+        (pane.bars[0].handle, pane.codex_input_scroll.handle)
+    }
+
+    #[cfg(test)]
+    pub(super) fn search_scrollbar(&self, group: usize) -> Handle {
+        self.chrome.panes[group].bars[0].handle
+    }
+
     pub(super) fn redraw_scroll_position(&mut self, target: Handle) {
+        if matches!(
+            unsafe { GetDlgCtrlID(target) } as usize,
+            codex::INPUT_ID | codex::TRANSCRIPT_ID
+        ) {
+            self.sync_scrollbars();
+            return;
+        }
         swatches::scrolled(target);
         self.chrome.file_scroll.redraw_position(target);
         self.chrome.graph_scroll.redraw_position(target);
+        self.chrome.browser_scroll.redraw_position(target);
         for pane in &mut self.chrome.panes {
             for bar in &mut pane.bars {
                 bar.redraw_position(target);
             }
+            pane.codex_input_scroll.redraw_position(target);
         }
         if target == self.list && self.explorer_editing() {
             self.layout_explorer_edit();
@@ -1251,6 +1325,25 @@ impl App {
             }
         }
         self.schedule_viewport_highlight(target);
+    }
+
+    pub(super) fn repaint_scrollbars(&self) {
+        for bar in [
+            &self.chrome.file_scroll,
+            &self.chrome.graph_scroll,
+            &self.chrome.browser_scroll,
+        ]
+        .into_iter()
+        .chain(
+            self.chrome
+                .panes
+                .iter()
+                .flat_map(|pane| pane.bars.iter().chain([&pane.codex_input_scroll])),
+        )
+        .filter(|bar| bar.visible)
+        {
+            repaint(bar.handle);
+        }
     }
 
     pub(super) fn repaint_error_track(&self, target: Handle) {
@@ -1284,10 +1377,13 @@ impl App {
             return;
         };
         let position = thumb.position(coord.saturating_sub(grab));
-        if bar.explorer {
+        if bar.is_list() {
             send(bar.target, LB_SETTOPINDEX, position as usize, 0);
         } else if thumb.range > u16::MAX.into()
-            || unsafe { GetDlgCtrlID(bar.target) } as usize == codex::TRANSCRIPT_ID
+            || matches!(
+                unsafe { GetDlgCtrlID(bar.target) } as usize,
+                codex::TRANSCRIPT_ID | codex::INPUT_ID
+            )
         {
             let mut scroll = Point {
                 x: scrollbar(bar.target, true).map_or(0, |bar| bar.position),
@@ -1313,7 +1409,7 @@ impl App {
                 0,
             );
         }
-        if bar.explorer {
+        if bar.is_list() {
             reset_file_motion(bar.target);
         }
         queue_scroll_sync(self.window, bar.target);
@@ -1347,17 +1443,24 @@ impl App {
                 );
             }
             POPUP => self.paint_menu(dc, rect, palette),
-            FILE_SCROLL | GRAPH_SCROLL | EDITOR_SCROLL_FIRST..=EDITOR_SCROLL_LAST => {
+            FILE_SCROLL
+            | GRAPH_SCROLL
+            | BROWSER_SCROLL
+            | EDITOR_SCROLL_FIRST..=EDITOR_SCROLL_LAST
+            | CODEX_INPUT_SCROLL_FIRST..=CODEX_INPUT_SCROLL_LAST => {
                 let bar = self.chrome.scrollbar(id);
-                fill(
-                    dc,
-                    rect,
-                    if bar.explorer {
-                        palette.panel
-                    } else {
-                        palette.background
-                    },
+                let target = unsafe { GetDlgCtrlID(bar.target) } as usize;
+                let rounded = matches!(
+                    target,
+                    codex::INPUT_ID | codex::TRANSCRIPT_ID | browser::RESULTS
                 );
+                let background = match target {
+                    codex::INPUT_ID => codex::composer_color(palette),
+                    codex::TRANSCRIPT_ID => palette.editor_rgb,
+                    _ if bar.explorer => palette.panel_rgb,
+                    _ => palette.editor_rgb,
+                };
+                fill_color(dc, rect, background);
                 if let Some(thumb) = self.thumb(bar, rect) {
                     let inset = self.px(3).min(
                         if bar.horizontal {
@@ -1375,13 +1478,14 @@ impl App {
                         Key::control(bar.handle, Effect::Hover),
                         self.chrome.scroll_lit(id),
                     );
-                    fill_color(
-                        dc,
-                        thumb_rect,
-                        motion::mix(palette.thumb_rgb, palette.thumb_hover_rgb, emphasis),
-                    );
+                    let color = motion::mix(palette.thumb_rgb, palette.thumb_hover_rgb, emphasis);
+                    if rounded {
+                        fill_rounded(dc, thumb_rect, self.px(3).max(2), color);
+                    } else {
+                        fill_color(dc, thumb_rect, color);
+                    }
                 }
-                if !bar.explorer && !bar.horizontal {
+                if !bar.is_list() && !bar.horizontal {
                     self.paint_syntax_track(bar.target, dc, rect, palette);
                 }
             }
@@ -1405,7 +1509,11 @@ impl App {
                 self.splitter_mouse(window, message, point)
             }
             POPUP => self.menu_mouse(message, wp, point),
-            FILE_SCROLL | GRAPH_SCROLL | EDITOR_SCROLL_FIRST..=EDITOR_SCROLL_LAST => {
+            FILE_SCROLL
+            | GRAPH_SCROLL
+            | BROWSER_SCROLL
+            | EDITOR_SCROLL_FIRST..=EDITOR_SCROLL_LAST
+            | CODEX_INPUT_SCROLL_FIRST..=CODEX_INPUT_SCROLL_LAST => {
                 let old = self.chrome.scroll_lit(id);
                 let bar = self.chrome.scrollbar(id);
                 let coord = if bar.horizontal { point.x } else { point.y };
@@ -1750,6 +1858,20 @@ impl App {
         motion::open_tab(self.window, strip, index);
     }
 
+    pub(super) fn finish_attachment_tab_open(&self, index: usize, previous: Option<usize>) {
+        let strip = self.chrome.tab_handle(self.documents[index].group);
+        motion::finish(Key::item(strip, index, Effect::TabOpen));
+        motion::finish(Key::item(strip, index, Effect::Selected));
+        if let Some(previous) = previous.filter(|&previous| {
+            self.documents
+                .get(previous)
+                .is_some_and(|doc| doc.group == self.documents[index].group)
+        }) {
+            motion::finish(Key::item(strip, previous, Effect::Selected));
+        }
+        repaint(strip);
+    }
+
     pub(super) fn animate_editor_tabs(&self, previous: Option<usize>, next: Option<usize>) {
         if previous == next {
             return;
@@ -1877,7 +1999,7 @@ impl App {
                 let active = selected_index == Some(index);
                 let over = hovered.is_some_and(|(tab, _)| tab == index);
                 let selected = motion::value(Key::item(tabs, index, Effect::Selected), active);
-                let hover = motion::value(Key::item(tabs, index * 2, Effect::Hover), over);
+                let hover = if over { 1.0 } else { 0.0 };
                 let opened = motion::value(Key::item(tabs, index, Effect::TabOpen), true);
                 let slide = ((1.0 - opened) * self.px(6) as f32).round() as i32;
                 let cell = Rect {
@@ -1978,16 +2100,12 @@ impl App {
                         self.px(21),
                         rect.height() - self.px(10),
                     );
-                    let over_close = motion::value(
-                        Key::item(tabs, index * 2 + 1, Effect::Hover),
-                        hovered == Some((index, true)),
-                    );
-                    if over_close * opened > 0.0 {
+                    if hovered == Some((index, true)) && opened > 0.0 {
                         fill_rounded(
                             dc,
                             close,
                             self.px(4),
-                            motion::mix(background, palette.control_rgb, over_close * opened),
+                            motion::mix(background, palette.control_rgb, opened),
                         );
                     }
                     let visibility = if document.dirty {
@@ -2266,28 +2384,11 @@ impl App {
                 if old == current {
                     return;
                 }
-                let old_tab = old.and_then(|hit| hit.0);
-                let next_tab = current.and_then(|hit| hit.0);
-                for (offset, filter) in [(0, false), (1, true)] {
-                    let tab = |hit: Option<(usize, bool)>| {
-                        hit.filter(|&(_, close)| !filter || close).map(|hit| hit.0)
-                    };
-                    let from = tab(old_tab);
-                    let to = tab(next_tab);
-                    if from == to {
-                        continue;
-                    }
-                    for index in from.into_iter().chain(to) {
-                        if let Some(rect) = self.tab_cell(index) {
-                            let on = Some(index) == to;
-                            motion::animate(
-                                self.window,
-                                Key::item(tabs, index * 2 + offset, Effect::Hover),
-                                Area::Rect(rect),
-                                !on,
-                                on,
-                            );
-                        }
+                let from = old.and_then(|hit| hit.0).map(|hit| hit.0);
+                let to = current.and_then(|hit| hit.0).map(|hit| hit.0);
+                for index in from.into_iter().chain(to.filter(|_| to != from)) {
+                    if let Some(rect) = self.tab_cell(index) {
+                        repaint_rect(tabs, rect);
                     }
                 }
                 if old.and_then(|hit| hit.1) != current.and_then(|hit| hit.1) {
@@ -2459,7 +2560,7 @@ impl App {
             return;
         }
         if let Some(control) = menu.dropdown {
-            if relative_rect(control, self.window).has(point) {
+            if target == control && relative_rect(control, self.window).has(point) {
                 return;
             }
         } else if !self.context_menu_open()
@@ -2711,6 +2812,7 @@ impl App {
 
     pub(super) fn close_menu(&mut self, restore: bool) {
         if let Some(menu) = self.chrome.menu.take() {
+            let dropdown = menu.dropdown;
             self.chrome.popup_bounds.set(None);
             if menu.owner != 0 {
                 self.animate_menu_button(menu.owner, false);
@@ -2722,7 +2824,7 @@ impl App {
             } else if restore {
                 self.focus_editor();
             }
-            if motion::enabled() && menu.dropdown.is_none() {
+            if motion::enabled() && dropdown.is_none() {
                 self.chrome.closing_menu = Some(menu);
                 self.animate_menu_reveal(false);
                 self.finish_chrome_motion();
@@ -2730,6 +2832,19 @@ impl App {
                 self.chrome.closing_menu = None;
                 motion::clear(self.chrome.popup);
                 show(self.chrome.popup, false);
+            }
+            if let Some(control) = dropdown {
+                let hovered = cursor_position()
+                    .is_some_and(|point| window_from_screen_point(point) == control);
+                if hovered || HOVERED_BUTTON.get() == control {
+                    set_button_hover(self.window, if hovered { control } else { 0 });
+                }
+                if PRESSED_BUTTON.get() == control {
+                    PRESSED_BUTTON.set(0);
+                }
+                motion::finish(Key::control(control, Effect::Hover));
+                motion::finish(Key::control(control, Effect::Press));
+                repaint(control);
             }
         }
     }
@@ -2898,17 +3013,24 @@ impl App {
             let max = (height - bounds(self.chrome.popup).height()).max(0);
             let delta = (wp >> 16) as i16 as i32;
             let scroll = (menu.scroll - self.px(delta) / 2).clamp(0, max);
+            let point = map_point(0, self.chrome.popup, point);
+            let dropdown = menu.dropdown.is_some();
             let menu = self.chrome.menu.as_mut().expect("visible menu");
             menu.active = None;
             menu.scroll = scroll;
+            if dropdown {
+                self.menu_mouse(WM_MOUSEMOVE, 0, point);
+            }
             repaint(self.chrome.popup);
             return;
         }
-        let mut y = self.px(4) - menu.scroll;
+        let area = bounds(self.chrome.popup);
+        let mut y = self.menu_row_top(menu);
         let mut index = None;
         for (i, (id, _)) in menu.rows.iter().enumerate() {
             let h = self.px(if *id == 0 { 9 } else { 27 });
-            if *id != 0 && (y..y + h).contains(&point.y) {
+            let row = Rect::from_size(self.px(4), y, area.width() - 2 * self.px(4), h);
+            if *id != 0 && area.has(point) && row.has(point) {
                 index = Some(i);
                 break;
             }
@@ -2926,10 +3048,32 @@ impl App {
             };
             if next != menu.active {
                 let previous = menu.active;
+                let dropdown = menu.dropdown.is_some();
                 self.chrome.menu.as_mut().expect("visible menu").active = next;
-                self.animate_menu_selection(previous, next);
+                if dropdown {
+                    repaint(self.chrome.popup);
+                } else {
+                    self.animate_menu_selection(previous, next);
+                }
             }
         }
+    }
+
+    fn menu_reveal(&self, menu: &Menu) -> f32 {
+        if menu.dropdown.is_some() {
+            1.0
+        } else {
+            motion::value(
+                Key::control(self.chrome.popup, Effect::Reveal),
+                self.chrome.menu.is_some(),
+            )
+        }
+    }
+
+    fn menu_row_top(&self, menu: &Menu) -> i32 {
+        self.px(4)
+            - menu.scroll
+            - ((1.0 - self.menu_reveal(menu)) * self.px(4) as f32).round() as i32
     }
 
     fn animate_menu_selection(&self, old: Option<usize>, next: Option<usize>) {
@@ -2990,10 +3134,7 @@ impl App {
         else {
             return;
         };
-        let shown = motion::value(
-            Key::control(self.chrome.popup, Effect::Reveal),
-            self.chrome.menu.is_some(),
-        );
+        let shown = self.menu_reveal(menu);
         let background = motion::mix(palette.panel_rgb, palette.menu_rgb, shown);
         let text_tone = |color| motion::mix(background, color, shown);
         fill_color(dc, rect, text_tone(palette.border_rgb));
@@ -3002,7 +3143,7 @@ impl App {
             Rect::from_size(1, 1, rect.width() - 2, rect.height() - 2),
             background,
         );
-        let mut y = self.px(4) - menu.scroll - ((1.0 - shown) * self.px(4) as f32).round() as i32;
+        let mut y = self.menu_row_top(menu);
         for (index, (id, text)) in menu.rows.iter().enumerate() {
             let height = self.px(if *id == 0 { 9 } else { 27 });
             let row = Rect::from_size(self.px(4), y, rect.width() - 2 * self.px(4), height);
@@ -3013,10 +3154,14 @@ impl App {
                     text_tone(palette.border_rgb),
                 );
             } else {
-                let selected = motion::value(
-                    Key::item(self.chrome.popup, index, Effect::Hover),
-                    menu.active == Some(index),
-                );
+                let selected = if menu.dropdown.is_some() {
+                    f32::from(menu.active == Some(index))
+                } else {
+                    motion::value(
+                        Key::item(self.chrome.popup, index, Effect::Hover),
+                        menu.active == Some(index),
+                    )
+                };
                 if selected > 0.0 {
                     fill_rounded(
                         dc,
@@ -3102,7 +3247,7 @@ impl App {
 }
 
 const VIDEO_FILE_ICON: usize = 23;
-const CODEX_TAB_ICON: usize = 24;
+pub(super) const CODEX_TAB_ICON: usize = 24;
 
 pub(super) fn file_icon(path: Option<&Path>) -> usize {
     let Some(path) = path else {
@@ -3523,6 +3668,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dismissing_dropdown_releases_nested_button_hover() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerDropdownHoverTest";
+        setup(class, window_proc)?;
+        register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        let panel = child(window, 0, "STATIC", "", 0)?;
+        let button = child(panel, 0, "BUTTON", "", BS_OWNERDRAW)?;
+        watch_child_button(button, window);
+        place(panel, 150, 150, 180, 100);
+        place(button, 0, 0, 100, 24);
+        show(panel, true);
+        show(button, true);
+        motion::set_enabled(window, true);
+
+        let hover = Key::control(button, Effect::Hover);
+        send(button, WM_MOUSEMOVE, 0, 0x0004_0004);
+        assert_eq!(HOVERED_BUTTON.get(), button);
+        assert!(motion::active(hover));
+        app.open_dropdown(button, &[(1, "First choice")]);
+        let outside = map_point(window, 0, Point { x: 24, y: 24 });
+        app.dismiss_menu_at(window, outside);
+        assert!(app.chrome.menu.is_none());
+        assert!(HOVERED_BUTTON.get() != button);
+        assert_eq!(motion::value(hover, false), 0.0);
+
+        send(button, WM_MOUSEMOVE, 0, 0x0004_0004);
+        assert_eq!(HOVERED_BUTTON.get(), button);
+        motion::finish(hover);
+        assert_eq!(motion::value(hover, HOVERED_BUTTON.get() == button), 1.0);
+        send(button, WM_MOUSELEAVE, 0, 0);
+        motion::set_enabled(window, false);
+        unsafe { DestroyWindow(window) };
+        Ok(())
+    }
+
+    #[test]
     fn new_tab_button_follows_the_last_tab_and_works_when_tabs_overflow() -> io::Result<()> {
         let _ole = Ole::init()?;
         let class = "MakerNewTabButtonTest";
@@ -3622,6 +3805,42 @@ mod tests {
         );
         unsafe { DestroyWindow(window) };
         Ok(())
+    }
+
+    #[test]
+    fn tab_hover_repaints_immediately_with_motion_enabled() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerInstantTabHoverTest";
+        setup(class, window_proc)?;
+        register()?;
+        terminal::register()?;
+        let window = main_window(class)?;
+        let result = (|| {
+            let mut app = App::new(window)?;
+            app.add_document(None, "First".into(), "", Encoding::default())?;
+            app.add_document(None, "Second".into(), "", Encoding::default())?;
+            let group = app.active_group();
+            let tabs = app.chrome.tab_handle(group);
+            let area = bounds(tabs);
+            motion::set_enabled(window, true);
+            motion::clear(tabs);
+            let cell = app.tab_cell(0).unwrap();
+            let point = Point {
+                x: cell.left + app.px(5),
+                y: cell.top + app.px(3),
+            };
+            let paint = PAINT.get().unwrap();
+            let color =
+                |app: &App| rendered_pixel(point, |dc| app.paint_tabs(group, dc, area, paint));
+            assert_eq!(color(&app)?, paint.chrome_rgb);
+            app.tabs_mouse(group, WM_MOUSEMOVE, 0, point);
+            assert_eq!(color(&app)?, paint.selected_rgb);
+            app.tabs_mouse(group, WM_MOUSELEAVE, 0, Point::default());
+            assert_eq!(color(&app)?, paint.chrome_rgb);
+            Ok(())
+        })();
+        unsafe { DestroyWindow(window) };
+        result
     }
 
     #[test]
@@ -3968,7 +4187,7 @@ mod tests {
     }
     #[test]
     fn thumb_scales_to_both_limits() {
-        let info = ScrollInfo::sample(0, 99999, 800, 49600);
+        let info = ScrollInfo::for_range(0, 99999, 800, 49600);
         let thumb = Thumb::measure(info, 300, 20).unwrap();
         assert_eq!(thumb.start, 140);
         assert_eq!(thumb.position(0), 0);

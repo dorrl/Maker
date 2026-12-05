@@ -9,7 +9,7 @@ mod media;
 #[cfg(test)]
 mod tests;
 
-use controls::{fullscreen_proc, panel_proc, surface_proc, timeline_proc};
+use controls::{fullscreen_proc, panel_proc, renderer_proc, surface_proc, timeline_proc};
 use media::Media;
 
 pub(super) const READY: u32 = 0x8058;
@@ -17,6 +17,7 @@ pub(super) const TIMER: usize = 17;
 const OPEN_MEDIA: i32 = 0;
 const PANEL: &str = "MakerVideoPanel";
 const SCREEN: &str = "MakerVideoScreen";
+const RENDERER: &str = "MakerVideoRenderer";
 const TIMELINE: &str = "MakerVideoTimeline";
 const FULLSCREEN_WINDOW: &str = "MakerVideoFullscreen";
 const FIRST_BUTTON: usize = 1;
@@ -133,6 +134,7 @@ pub(super) struct View {
     owner: Handle,
     panel: OwnedWindow,
     pub(super) surface: Handle,
+    renderer: Handle,
     timeline: Handle,
     volume_slider: Handle,
     buttons: [Handle; ACTIONS.len()],
@@ -160,6 +162,7 @@ impl View {
         static REGISTERED: LazyLock<io::Result<()>> = LazyLock::new(|| {
             register_class(PANEL, panel_proc)?;
             register_class(SCREEN, surface_proc)?;
+            register_class(RENDERER, renderer_proc)?;
             register_class(TIMELINE, timeline_proc)?;
             register_class(FULLSCREEN_WINDOW, fullscreen_proc)
         });
@@ -167,7 +170,14 @@ impl View {
             .as_ref()
             .map_err(|error| io::Error::other(error.to_string()))?;
         let panel = OwnedWindow(child(owner, 0, PANEL, "", 0x02000000)?); // WS_CLIPCHILDREN
-        let surface = child(panel.0, 0, SCREEN, i18n::text("video.title"), WS_TABSTOP)?;
+        let surface = child(
+            panel.0,
+            0,
+            SCREEN,
+            i18n::text("video.title"),
+            WS_TABSTOP | 0x02000000, // WS_CLIPCHILDREN
+        )?;
+        let renderer = child(surface, 0, RENDERER, "", 0)?;
         let timeline = child(
             panel.0,
             0,
@@ -207,6 +217,7 @@ impl View {
             owner,
             panel,
             surface,
+            renderer,
             timeline,
             volume_slider,
             buttons,
@@ -414,6 +425,7 @@ impl View {
         self.drag = None;
         self.media = None;
         self.gif = None;
+        show(self.renderer, false);
         self.refresh_buttons();
     }
 
@@ -426,7 +438,7 @@ impl View {
             }
             return;
         }
-        match Media::open(self.owner, self.surface, self.token, path) {
+        match Media::open(self.owner, self.renderer, self.token, path) {
             Ok(media) => {
                 self.media = Some(media);
                 self.update_volume();
@@ -518,6 +530,7 @@ impl View {
         self.refresh_buttons();
         self.refresh_progress();
         repaint(self.surface);
+        repaint(self.renderer);
         Ok(())
     }
 
@@ -549,13 +562,26 @@ impl View {
 
     fn update_video_rect(&self) {
         if let Some(media) = &self.media
-            && let Some(destination) = fit_video(bounds(self.surface), self.aspect)
+            && let Some(frame) = fit_video(bounds(self.surface), self.aspect)
         {
+            // Center the playback window itself so the renderer always draws at its own origin.
+            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            place(self.renderer, frame.left, frame.top, width, height);
+            let destination = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
             let _ = unsafe {
                 media
                     .engine
                     .UpdateVideoStream(None, Some(&destination), None)
             };
+            show(self.renderer, true);
+            repaint(self.renderer);
+        } else {
+            show(self.renderer, false);
         }
     }
 
@@ -773,53 +799,19 @@ impl View {
     }
 
     fn paint_surface(&self, dc: Handle, area: Rect, paint: Paint) {
-        let rendered = self.media.as_ref().is_some_and(|media| unsafe {
-            self.ready && media.engine.UpdateVideoStream(None, None, None).is_ok()
-        });
-        if let Some(video) = fit_video(area, self.aspect).filter(|_| rendered) {
-            let frame = [
+        fill_color(dc, area, BLACK);
+        if let Some(bitmap) = self.gif.as_ref().and_then(|gif| gif.bitmap.as_ref())
+            && let Some(frame) = fit_video(area, self.aspect)
+        {
+            bitmap.draw(
+                dc,
                 Rect {
-                    bottom: video.top,
-                    ..area
+                    left: frame.left,
+                    top: frame.top,
+                    right: frame.right,
+                    bottom: frame.bottom,
                 },
-                Rect {
-                    top: video.bottom,
-                    ..area
-                },
-                Rect {
-                    right: video.left,
-                    top: video.top,
-                    bottom: video.bottom,
-                    ..area
-                },
-                Rect {
-                    left: video.right,
-                    top: video.top,
-                    bottom: video.bottom,
-                    ..area
-                },
-            ];
-            for bar in frame
-                .into_iter()
-                .filter(|bar| bar.width() > 0 && bar.height() > 0)
-            {
-                fill_color(dc, bar, BLACK);
-            }
-        } else {
-            fill_color(dc, area, BLACK);
-            if let Some(bitmap) = self.gif.as_ref().and_then(|gif| gif.bitmap.as_ref())
-                && let Some(frame) = fit_video(area, self.aspect)
-            {
-                bitmap.draw(
-                    dc,
-                    Rect {
-                        left: frame.left,
-                        top: frame.top,
-                        right: frame.right,
-                        bottom: frame.bottom,
-                    },
-                );
-            }
+            );
         }
         let message = if self.empty {
             Some(i18n::text("video.empty"))

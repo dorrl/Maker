@@ -1,10 +1,11 @@
 mod links;
-pub(super) use links::file_url;
+pub(super) use links::{decode_url_path, file_url, source_position};
 mod pty;
 mod screen;
 
 use super::*;
-use pty::{Event, Session, Shell, Size};
+pub(super) use pty::Shell;
+use pty::{Event, Session, Size};
 use screen::{Ink, Screen, Style};
 
 pub(super) const TOGGLE: usize = 140;
@@ -84,10 +85,7 @@ impl Tab {
     }
 
     pub(super) fn saved(&self) -> (u8, PathBuf) {
-        (
-            u8::from(matches!(self.shell, Shell::CommandPrompt)),
-            self.directory.clone(),
-        )
+        (self.shell.saved(), self.directory.clone())
     }
 
     pub(super) fn directory(&self) -> &Path {
@@ -544,6 +542,19 @@ impl App {
         self.open_terminal_tab(Shell::PowerShell, directory, None, None, true)
     }
 
+    pub(super) fn open_search_terminal(
+        &mut self,
+        shell: Shell,
+        directory: PathBuf,
+        new_tab: bool,
+    ) -> io::Result<()> {
+        shell.command()?;
+        if new_tab {
+            self.new_browser()?;
+        }
+        self.open_terminal_tab(shell, directory, None, None, false)
+    }
+
     fn open_terminal_tab(
         &mut self,
         shell: Shell,
@@ -637,11 +648,7 @@ impl App {
         label: Option<String>,
         group: usize,
     ) -> io::Result<usize> {
-        let shell = if shell == 1 {
-            Shell::CommandPrompt
-        } else {
-            Shell::PowerShell
-        };
+        let shell = Shell::from_saved(shell);
         let tab = Tab::new(shell, directory, None)?;
         let body = self.new_terminal_body()?;
         let label = label.unwrap_or_else(|| self.number_terminal(shell.label()));
@@ -1274,33 +1281,42 @@ impl App {
         match target {
             links::Target::Web(url) => shell_open(self.window, OsStr::new(&url)),
             links::Target::File { path, position } => {
-                let metadata = fs::metadata(&path)?;
-                if metadata.is_file() && file_actions::executable(&path) {
-                    self.run_executable(&path)?;
-                } else if let Some((line, column)) = position.filter(|_| metadata.is_file()) {
-                    self.open_path_with_svg_preview(&path, false, None)?;
-                    if let Some(index) = self.active
-                        && self.documents[index].data_mode() != data_view::ViewMode::Raw
-                    {
-                        self.change_document_data_mode(index, data_view::ViewMode::Raw)?;
-                    }
-                    if let Some(editor) = self.editor()
-                        && self.find_open_path(&path) == self.active
-                    {
-                        let line = line - 1;
-                        let column = editor_text(editor).lines().nth(line).map_or(0, |text| {
-                            text.char_indices()
-                                .nth(column - 1)
-                                .map_or(text.len(), |(byte, _)| byte)
-                        });
-                        self.jump_line(line, column);
-                    }
+                if file_actions::executable(&path) {
+                    self.run_executable(&path)
                 } else {
-                    self.browse_path(&path)?;
+                    self.open_linked_file(&path, position)
                 }
-                Ok(())
             }
         }
+    }
+
+    pub(super) fn open_linked_file(
+        &mut self,
+        path: &Path,
+        position: Option<(usize, usize)>,
+    ) -> io::Result<()> {
+        let metadata = fs::metadata(path)?;
+        let Some((line, column)) = position.filter(|_| metadata.is_file()) else {
+            return self.browse_path(path);
+        };
+        self.open_path_with_svg_preview(path, false, None)?;
+        if let Some(index) = self.active
+            && self.documents[index].data_mode() != data_view::ViewMode::Raw
+        {
+            self.change_document_data_mode(index, data_view::ViewMode::Raw)?;
+        }
+        if let Some(editor) = self.editor()
+            && self.find_open_path(path) == self.active
+        {
+            let line = line - 1;
+            let column = editor_text(editor).lines().nth(line).map_or(0, |text| {
+                text.char_indices()
+                    .nth(column - 1)
+                    .map_or(text.len(), |(byte, _)| byte)
+            });
+            self.jump_line(line, column);
+        }
+        Ok(())
     }
 
     fn paint_terminal_body(&self, body: Handle, tab: &Tab, dc: Handle, rect: Rect, palette: Paint) {
@@ -1642,6 +1658,29 @@ mod tests {
             .screen
             .shape();
         assert!(after.0 < before.0 && after.1 < before.1);
+
+        for (input, shell) in [
+            ("PowerShell", Shell::PowerShell),
+            ("CMD", Shell::CommandPrompt),
+        ] {
+            app.add_browser(folder.clone(), false)?;
+            let search = app.active.unwrap();
+            let browser = app.documents[search].browser.as_ref().unwrap();
+            let (query, list) = (browser.query, browser.list);
+            title(query, input);
+            app.browse_input(query);
+            assert_eq!(send(list, LB_GETCOUNT, 0, 0), 1);
+            if shell == Shell::PowerShell {
+                assert!(app.browser_key(query, 13, false));
+            } else {
+                app.browse_row(list, 0, false, false)?;
+            }
+            assert_eq!(app.active, Some(search));
+            assert_eq!(
+                app.documents[search].terminal.as_ref().unwrap().saved(),
+                (shell.saved(), folder.clone())
+            );
+        }
 
         unsafe { DestroyWindow(app.window) };
         Ok(())

@@ -683,14 +683,13 @@ impl Editor {
             };
             with_clip(dc, rect, || {
                 for keys in clip.keys.windows(2) {
-                    let mut previous = point(keys[0].pose);
-                    for step in 1..=18 {
+                    let samples = (1..=18).map(|step| {
                         let time =
                             keys[0].time + (keys[1].time - keys[0].time) * f64::from(step) / 18.0;
-                        let current = point(clip.pose(clip.start + time));
-                        stroke_line(dc, previous, current, palette.accent);
-                        previous = current;
-                    }
+                        point(clip.pose(clip.start + time))
+                    });
+                    let points = std::iter::once(point(keys[0].pose)).chain(samples);
+                    stroke_polyline(dc, points, palette.accent);
                 }
                 for (index, key) in clip.keys.iter().enumerate() {
                     let pos = point(key.pose);

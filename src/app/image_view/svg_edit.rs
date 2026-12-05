@@ -522,6 +522,84 @@ impl Elements {
         })
     }
 
+    pub fn hit_near(&self, point: Position, pixels_per_unit: Position) -> Option<usize> {
+        if let Some(element) = self.hit(point) {
+            return Some(element);
+        }
+        let radius = OBJECT_PICK_RADIUS;
+        let side = radius * 2 + 1;
+        let max_distance = radius * radius;
+        let (sx, sy) = (pixels_per_unit.0 as f32, pixels_per_unit.1 as f32);
+        let (x, y) = (point.0 as f32, point.1 as f32);
+        let center = radius as f32 + 0.5;
+        let transform =
+            tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, center - x * sx, center - y * sy);
+        let margin_x = radius as f32 / sx;
+        let margin_y = radius as f32 / sy;
+        let mut sample = tiny_skia::Pixmap::new(side, side)?;
+        (0..self.entries.len())
+            .filter_map(|element| {
+                let node = self.node(element)?;
+                let bounds = node.abs_stroke_bounding_box();
+                let near = |bounds: tiny_skia::Rect| {
+                    x >= bounds.left() - margin_x
+                        && x <= bounds.right() + margin_x
+                        && y >= bounds.top() - margin_y
+                        && y <= bounds.bottom() + margin_y
+                };
+                if !near(bounds)
+                    && !node
+                        .abs_layer_bounding_box()
+                        .is_some_and(|bounds| near(bounds.to_rect()))
+                {
+                    return None;
+                }
+                sample.fill(tiny_skia::Color::TRANSPARENT);
+                render_element(node, transform, &mut sample)?;
+                let distance = sample
+                    .pixels()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, pixel)| {
+                        if pixel.alpha() == 0 {
+                            return None;
+                        }
+                        let index = index as u32;
+                        let dx = (index % side).abs_diff(radius);
+                        let dy = (index / side).abs_diff(radius);
+                        let distance = dx * dx + dy * dy;
+                        (distance <= max_distance).then_some(distance)
+                    })
+                    .min();
+                // A word space is selectable even when it is far from either glyph.
+                let distance = distance.or_else(|| {
+                    let usvg::Node::Text(text) = node else {
+                        return None;
+                    };
+                    let visible =
+                        text.chunks()
+                            .iter()
+                            .flat_map(|chunk| chunk.spans())
+                            .any(|span| {
+                                span.is_visible()
+                                    && (span.fill().is_some_and(|fill| fill.opacity().get() > 0.0)
+                                        || span
+                                            .stroke()
+                                            .is_some_and(|stroke| stroke.opacity().get() > 0.0))
+                            });
+                    (visible
+                        && x >= bounds.left()
+                        && x <= bounds.right()
+                        && y >= bounds.top()
+                        && y <= bounds.bottom())
+                    .then_some(max_distance + 1)
+                })?;
+                Some((element, distance))
+            })
+            .min_by_key(|&(_, distance)| distance)
+            .map(|(element, _)| element)
+    }
+
     pub fn bounds(&self, element: usize) -> Option<edit::Region> {
         let bounds = self.node(element)?.abs_stroke_bounding_box();
         edit::Region::between(
@@ -1370,6 +1448,37 @@ mod tests {
         moved.replace_range(delete.range, &delete.replacement);
         assert!(moved.contains("id=\"behind\""));
         assert!(!moved.contains("id=\"ring\""));
+    }
+
+    #[test]
+    fn selection_tolerates_nearby_ink_and_spaces_in_text() {
+        let source = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+            <path stroke="black" d="M10 20H50"/>
+            <path stroke="blue" d="M10 26H50"/>
+            <circle cx="100" cy="50" r="20" fill="none" stroke="red"/>
+            <text x="128" y="70" font-family="Arial" font-size="16" letter-spacing="24">AB</text>
+        </svg>"#;
+        let elements = Elements::new(source);
+        let first_line = elements.hit((20.0, 20.0)).unwrap();
+        let second_line = elements.hit((20.0, 26.0)).unwrap();
+        assert_ne!(first_line, second_line);
+        assert_eq!(
+            elements.hit_near((20.0, 20.0), (1.0, 1.0)),
+            Some(first_line)
+        );
+        assert_eq!(
+            elements.hit_near((20.0, 22.0), (1.0, 1.0)),
+            Some(first_line)
+        );
+        assert_eq!(
+            elements.hit_near((20.0, 24.0), (1.0, 1.0)),
+            Some(second_line)
+        );
+        assert_eq!(elements.hit_near((20.0, 23.0), (3.0, 3.0)), None);
+        assert_eq!(elements.hit_near((100.0, 50.0), (1.0, 1.0)), None);
+        let gap = (151.0, 63.0);
+        assert_eq!(elements.hit(gap), None);
+        assert!(elements.is_text(elements.hit_near(gap, (1.0, 1.0)).unwrap()));
     }
 
     #[test]

@@ -127,6 +127,7 @@ impl View {
                 LBS_NOTIFY
                     | LBS_OWNERDRAWFIXED
                     | LBS_NOINTEGRALHEIGHT
+                    | LBS_DISABLENOSCROLL
                     | 0x2000
                     | WS_TABSTOP
                     | WS_VSCROLL,
@@ -148,7 +149,13 @@ impl View {
             chrome::watch_control(pretty, false);
             send(pretty, EM_EXLIMITTEXT, 0, 32 * 1024 * 1024);
             send(pretty, EM_SETREADONLY, 1, 0);
-            send(pretty, EM_SETEVENTMASK, 0, ENM_SCROLL | ENM_CHANGE);
+            send(
+                pretty,
+                EM_SETEVENTMASK,
+                0,
+                ENM_SCROLL | ENM_CHANGE | markdown::ENM_LINK,
+            );
+            markdown::enable_links(pretty);
             let notice = create(NOTICE, "STATIC", "", SS_NOPREFIX | SS_CENTERIMAGE)?;
             let expand = create(
                 EXPAND_ALL,
@@ -340,6 +347,10 @@ impl View {
     pub fn pretty_editor(&self) -> Option<Handle> {
         (matches!(self.mode, ViewMode::Pretty | ViewMode::Markdown) && self.preview_ready)
             .then_some(self.pretty)
+    }
+
+    pub(super) fn tree_list(&self) -> Option<Handle> {
+        (self.mode == ViewMode::Tree && self.data.is_some()).then_some(self.list)
     }
 
     fn owns(&self, handle: Handle) -> bool {
@@ -1235,6 +1246,9 @@ impl App {
         let list = wait_for(self, ViewMode::Tree)?;
         assert!(editor_text(editor).contains("\"count\": 2"));
         let list_rect = relative_rect(list, self.window);
+        let track = self.search_scrollbar(self.documents[index].group);
+        assert!(is_shown(track));
+        assert_eq!(relative_rect(track, self.window).right, list_rect.right);
         assert!(self.start_tree_edit(list, 1, false));
         let input = self.documents[index].data_view.as_ref().unwrap().input;
         assert_eq!(caption(input), "2");
@@ -1252,6 +1266,7 @@ impl App {
         title(input, "]");
         send(list, LB_SETTOPINDEX, 30, 0);
         self.redraw_scroll_position(list);
+        assert!(is_shown(track));
         assert!(!is_shown(input));
         assert!(self.start_tree_edit(list, 1, false));
         assert!(is_shown(input));

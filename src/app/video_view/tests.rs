@@ -309,22 +309,34 @@ fn video_native_playback_seek_resize_and_reopen() -> io::Result<()> {
             }
         };
         check(&|view| view.ready && view.duration > 22.0 && view.dimensions.0 > 0);
+        let assert_centered = |view: &View| {
+            assert_eq!(unsafe { GetParent(view.renderer) }, view.surface);
+            let area = bounds(view.surface);
+            let frame = relative_rect(view.renderer, view.surface);
+            assert!(frame.width() > 0 && frame.height() > 0);
+            assert!((frame.left - (area.right - frame.right)).abs() <= 1);
+            assert!((frame.top - (area.bottom - frame.bottom)).abs() <= 1);
+            assert!(frame.width() == area.width() || frame.height() == area.height());
+            assert!(frame.width() <= area.width() && frame.height() <= area.height());
+        };
         let default_volume = Settings::playback_volume();
-        let (surface, timeline, panel, volume_slider) = with_app(|app| {
+        let (surface, renderer, timeline, panel, volume_slider) = with_app(|app| {
             let view = app.documents[0].video.as_ref().unwrap();
+            assert_centered(view);
             assert_eq!(
                 media_volume::RANGE.position(view.volume_slider),
                 f64::from(default_volume)
             );
             (
                 view.surface,
+                view.renderer,
                 view.timeline,
                 view.panel.0,
                 view.volume_slider,
             )
         })
         .unwrap();
-        with_app(|app| app.video_action(surface, Action::Play));
+        send(renderer, WM_LBUTTONDOWN, 1, 0);
         check(&|view| view.playing && view.position() > 0.2);
         let local_volume = if default_volume == 73 { 37 } else { 73 };
         media_volume::RANGE.set_position(volume_slider, f64::from(local_volume));
@@ -348,6 +360,14 @@ fn video_native_playback_seek_resize_and_reopen() -> io::Result<()> {
         });
         with_app(|app| app.video_action(surface, Action::Play));
         check(&|view| !view.playing);
+        with_app(|app| {
+            let view = app.documents[0].video.as_mut().unwrap();
+            for (width, height) in [(900, 420), (320, 680)] {
+                view.place_panel(Rect::from_size(25, 40, width, height), app.dpi);
+                assert_centered(view);
+            }
+            app.layout_videos();
+        });
         with_app(|app| app.video_action(surface, Action::Forward));
         check(&|view| view.seeking.is_none() && (10.0..12.0).contains(&view.position()));
         with_app(|app| app.video_action(surface, Action::Back));
@@ -372,6 +392,7 @@ fn video_native_playback_seek_resize_and_reopen() -> io::Result<()> {
             let fullscreen = view.fullscreen.as_ref().unwrap().0;
             assert_eq!(unsafe { GetParent(panel) }, fullscreen);
             assert!(relative_rect(panel, fullscreen) == bounds(fullscreen));
+            assert_centered(view);
             assert!(view.playing);
             app.video_action(surface, Action::Fullscreen);
             assert_eq!(unsafe { GetParent(panel) }, window.0);

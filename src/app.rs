@@ -185,7 +185,7 @@ impl Paint {
     }
 
     fn new(settings: &Settings, dpi: i32, window: Handle) -> Self {
-        let colors = settings.theme.palette();
+        let colors = settings.theme.palette(settings.theme_file.as_deref());
         let background = colors.get("background");
         let panel = colors.get("panel");
         let chrome = colors.get("chrome");
@@ -658,15 +658,20 @@ fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
                     GetDlgCtrlID(hovered) as usize,
                     image_view::SURFACE | audio_view::SURFACE | terminal::BODY
                 ) && GetParent(hovered) == window
-                    || GetDlgCtrlID(hovered) as usize == codex::TRANSCRIPT_ID
-                        && GetParent(GetParent(hovered)) == window
+                    || matches!(
+                        GetDlgCtrlID(hovered) as usize,
+                        codex::TRANSCRIPT_ID | codex::INPUT_ID | codex::DRAFT_PREVIEW_ID
+                    ) && GetParent(GetParent(hovered)) == window
             } {
                 message.window = hovered;
             }
             if matches!(
                 unsafe { GetDlgCtrlID(message.window) } as usize,
-                EDITOR | data_view::PRETTY_EDITOR | codex::TRANSCRIPT_ID | GUTTER_FIRST
-                    ..=GUTTER_LAST
+                EDITOR
+                    | data_view::PRETTY_EDITOR
+                    | codex::TRANSCRIPT_ID
+                    | codex::INPUT_ID
+                    | GUTTER_FIRST..=GUTTER_LAST
             ) {
                 merge_queued_wheel(&mut message);
             }
@@ -918,7 +923,14 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             return 0;
         }
         WM_NOTIFY => {
+            if lp == 0 {
+                return 0;
+            }
             let notice = unsafe { &*(lp as *const Notify) };
+            if notice.code == data_view::markdown::EN_LINK {
+                let link = unsafe { &*(lp as *const data_view::markdown::LinkNotice) };
+                return with_app(|app| app.markdown_link(link)).map_or(0, isize::from);
+            }
             with_app(|app| app.on_notify(notice));
             return 0;
         }
@@ -2042,6 +2054,7 @@ impl App {
             view.apply_font();
         }
         self.layout();
+        self.repaint_scrollbars();
         self.redraw_terminal();
         redraw(self.window);
     }
@@ -4386,7 +4399,7 @@ impl App {
 
     fn perform(&mut self, id: usize) -> io::Result<()> {
         match id {
-            codex::OPEN => self.open_codex()?,
+            codex::OPEN => self.open_codex(false)?,
             codex::MENU_FIRST..=codex::MENU_LAST => self.pick_codex_menu(id - codex::MENU_FIRST)?,
             build::FIRST..=build::LAST => self.run_build_action(id)?,
             data_view::FIRST_MODE..=data_view::LAST_MODE => self.change_data_mode(id)?,
@@ -4527,7 +4540,10 @@ impl App {
             THEME | BIGGER | SMALLER | RESET_FONT | WRAP | INDENT_TWO | INDENT_FOUR
             | INDENT_TAB => {
                 match id {
-                    THEME => self.settings.theme = Theme::from_dark(!self.settings.dark()),
+                    THEME => {
+                        self.settings.theme = Theme::from_dark(!self.settings.dark());
+                        self.settings.theme_file = None;
+                    }
                     BIGGER => self.settings.points = (self.settings.points + 1).min(36),
                     SMALLER => self.settings.points = (self.settings.points - 1).max(8),
                     RESET_FONT => self.settings.points = Settings::default().points,

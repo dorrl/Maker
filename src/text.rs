@@ -87,6 +87,7 @@ pub(crate) fn write_atomically(
 #[derive(Clone)]
 pub struct Settings {
     pub theme: Theme,
+    pub theme_file: Option<String>,
     pub locale: i18n::Locale,
     pub font: String,
     pub points: i32,
@@ -137,6 +138,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: Theme::default(),
+            theme_file: None,
             locale: i18n::Locale::default(),
             font: "Cascadia Code".into(),
             points: 11,
@@ -164,10 +166,13 @@ impl Settings {
     }
 
     pub fn load() -> Self {
+        Self::path()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .map_or_else(Self::default, |contents| Self::from_contents(&contents))
+    }
+
+    fn from_contents(contents: &str) -> Self {
         let mut settings = Self::default();
-        let Some(contents) = Self::path().and_then(|path| fs::read_to_string(path).ok()) else {
-            return settings;
-        };
         let mut theme = None;
         let mut legacy_dark = true;
         for (key, value) in contents.lines().filter_map(|line| line.split_once('=')) {
@@ -175,6 +180,9 @@ impl Settings {
                 "locale" => settings.locale = i18n::Locale::read(value),
                 "dark" => legacy_dark = value != "false",
                 "theme" => theme = Theme::from_name(value),
+                "theme_file" if crate::theme::is_theme_filename(value) => {
+                    settings.theme_file = Some(value.to_owned());
+                }
                 "wrap" => settings.wrap = value == "true",
                 "sidebar_right" => settings.sidebar_right = value == "true",
                 "terminal_dock" => {
@@ -255,7 +263,11 @@ impl Settings {
             self.terminal_height,
             self.terminal_width,
             volume,
-        )
+        )?;
+        if let Some(filename) = &self.theme_file {
+            writeln!(file, "theme_file={filename}")?;
+        }
+        Ok(())
     }
 }
 
@@ -1253,6 +1265,29 @@ fn bracket_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_theme_selection_survives_settings_reload() -> io::Result<()> {
+        let settings = Settings {
+            theme: Theme::Light,
+            theme_file: Some("내 테마 (2).json".into()),
+            ..Settings::default()
+        };
+        let mut serialized = Vec::new();
+        settings.write(&mut serialized, 100)?;
+        let restored = Settings::from_contents(std::str::from_utf8(&serialized).unwrap());
+        assert_eq!(restored.theme, Theme::Light);
+        assert_eq!(restored.theme_file, settings.theme_file);
+        let legacy = Settings::from_contents("dark=false\n");
+        assert_eq!(legacy.theme, Theme::Light);
+        assert_eq!(legacy.theme_file, None);
+        assert!(
+            Settings::from_contents("theme_file=../dark.json\n")
+                .theme_file
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn playback_volume_is_persisted_and_defaults_for_older_settings() -> io::Result<()> {

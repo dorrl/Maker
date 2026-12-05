@@ -19,17 +19,15 @@ pub(super) const MODEL: usize = 3913;
 pub(super) const EFFORT: usize = 3914;
 pub(super) const FILES: usize = 3915;
 pub(super) const IMAGE_PREVIEW: usize = 3916;
+const ATTACHMENT_TEXT: usize = 3917;
+pub(super) const REMOVE_IMAGE: usize = 3918;
 pub(in crate::app) const FIRST: usize = CHAT;
-pub(in crate::app) const LAST: usize = IMAGE_PREVIEW;
+pub(in crate::app) const LAST: usize = REMOVE_IMAGE;
 
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetWindowLongW(window: Handle, index: i32, value: i32) -> i32;
     fn GetWindowLongW(window: Handle, index: i32) -> i32;
-}
-
-thread_local! {
-    static PREVIEWS: RefCell<HashMap<Handle, attachment::Thumbnail>> = RefCell::new(HashMap::new());
 }
 
 const USAGE_VALUE: i32 = -21; // GWL_USERDATA
@@ -47,11 +45,12 @@ pub(super) struct Controls {
     pub model: Handle,
     pub effort: Handle,
     pub files: Handle,
-    pub image_preview: Handle,
-    image_path: RefCell<Option<PathBuf>>,
+    pub draft_preview: Handle,
+    draft: Box<RefCell<preview::Draft>>,
+    pub inline: Box<preview::Inline>,
+    composing: Box<Cell<bool>>,
     attachment_preview: Handle,
     attach: Handle,
-    attached: Cell<bool>,
     status: Handle,
     access: Handle,
     new_chat: Handle,
@@ -78,9 +77,10 @@ impl Controls {
     }
 
     fn build(body: Handle) -> io::Result<Self> {
+        let owner = unsafe { GetParent(body) };
         let button = |id, label| {
             let control = child(body, id, "BUTTON", label, WS_TABSTOP | BS_OWNERDRAW)?;
-            chrome::watch_control(control, true);
+            chrome::watch_child_button(control, owner);
             Ok::<_, io::Error>(control)
         };
         let edit = |id| {
@@ -106,10 +106,11 @@ impl Controls {
             model: button(MODEL, "")?,
             effort: button(EFFORT, "")?,
             files: button(FILES, "")?,
-            image_preview: button(IMAGE_PREVIEW, "")?,
-            image_path: RefCell::new(None),
-            attachment_preview: child(body, 0, "RICHEDIT50W", "", ES_MULTILINE)?,
-            attached: Cell::new(false),
+            draft_preview: child(body, IMAGE_PREVIEW, "STATIC", "", 0)?,
+            draft: Box::default(),
+            inline: Box::default(),
+            composing: Box::default(),
+            attachment_preview: child(body, ATTACHMENT_TEXT, "RICHEDIT50W", "", ES_MULTILINE)?,
             send: button(SEND, i18n::text("codex.send"))?,
             status: child(body, 0, "STATIC", "", SS_CENTERIMAGE | SS_NOPREFIX | 0x4000)?, // SS_ENDELLIPSIS
             usage: button(USAGE, "")?,
@@ -119,16 +120,33 @@ impl Controls {
             transcript_width: Cell::new(0),
             transcript_resize: Cell::new(false),
         };
-        subclass(controls.input, input_proc, 0);
+        subclass(
+            controls.input,
+            input_proc,
+            (&*controls.composing as *const Cell<bool>) as usize,
+        );
         subclass(
             controls.transcript,
             transcript_proc,
-            unsafe { GetParent(body) } as usize,
+            (&*controls.inline as *const preview::Inline) as usize,
+        );
+        subclass(
+            controls.draft_preview,
+            preview::draft_proc,
+            (&*controls.draft as *const RefCell<preview::Draft>) as usize,
         );
         send(controls.transcript, EM_SETREADONLY, 1, 0);
         send(controls.transcript, EM_SETUNDOLIMIT, 0, 0);
+        send(
+            controls.transcript,
+            EM_SETEVENTMASK,
+            0,
+            data_view::markdown::ENM_LINK,
+        );
+        data_view::markdown::enable_links(controls.transcript);
         send(controls.attachment_preview, EM_SETREADONLY, 1, 0);
         send(controls.attachment_preview, EM_SETTARGETDEVICE, 0, 1);
+        send(controls.input, 0x0400 + 89, 1 | 8, 0); // EM_SETTEXTMODE, plain text with multilevel undo
         send(controls.input, EM_EXLIMITTEXT, 0, 32 * 1024);
         send(controls.input, EM_SETEVENTMASK, 0, ENM_CHANGE);
         for control in controls.children() {
@@ -138,7 +156,7 @@ impl Controls {
                     controls.access,
                     controls.attachments,
                     controls.attachment_preview,
-                    controls.image_preview,
+                    controls.draft_preview,
                 ]
                 .contains(&control),
             );
@@ -160,7 +178,7 @@ impl Controls {
             self.model,
             self.effort,
             self.files,
-            self.image_preview,
+            self.draft_preview,
             self.attachment_preview,
             self.write,
             self.send,
@@ -232,8 +250,8 @@ impl Controls {
             pane.width(),
             pane.height(),
             dpi,
-            self.attached.get(),
-            is_shown(self.image_preview),
+            is_shown(self.attachment_preview),
+            is_shown(self.draft_preview),
         );
         if self.transcript_width.replace(g.transcript.width()) != g.transcript.width() {
             self.transcript_resize.set(true);
@@ -250,7 +268,7 @@ impl Controls {
             (self.model, g.model),
             (self.effort, g.effort),
             (self.files, g.files),
-            (self.image_preview, g.image_preview),
+            (self.draft_preview, g.draft_preview),
             (self.attachment_preview, g.attachment_body),
             (self.write, g.write),
             (self.send, g.send),
@@ -268,22 +286,31 @@ impl Controls {
         self.tips.control(self.chats, title_text);
     }
 
-    pub fn attachment(&self, file: Option<&Attachment>, count: usize) {
-        let attached = file.is_some();
-        let changed = self.attached.replace(attached) != attached;
-        show(self.attachments, attached);
-        show(self.attachment_preview, attached);
-        if let Some(file) = file
-            && let Some(paint) = PAINT.get()
-        {
-            let label = if count > 1 {
-                format!("{}  ({count})", file.name)
+    pub fn attachment(&self, attachments: &[Attachment], selected: usize) {
+        let file = attachments.get(selected);
+        let text = file.filter(|file| !attachment::is_image(&file.path));
+        let mut draft = self.draft.borrow_mut();
+        draft.update(attachments);
+        let images = !draft.is_empty();
+        drop(draft);
+        show(self.attachments, file.is_some());
+        show(self.attachment_preview, text.is_some());
+        show(self.draft_preview, images);
+        repaint(self.draft_preview);
+        if let Some(file) = file {
+            let label = if text.is_none() {
+                format!("{} ▾", attachments.len())
+            } else if attachments.len() > 1 {
+                format!("{}  ({})", file.name, attachments.len())
             } else {
                 file.name.clone()
             };
             set_caption(self.attachments, &label);
-            self.tips
-                .control(self.attachments, &file.path.to_string_lossy());
+            self.tips.control(self.attachments, &file.name);
+        }
+        if let Some(file) = text
+            && let Some(paint) = PAINT.get()
+        {
             let preview = transcript::excerpt(file.preview());
             let code = preview.lines().take(2).collect::<Vec<_>>().join("\n");
             let mut rtf = data_view::markdown::document(paint);
@@ -292,43 +319,24 @@ impl Controls {
             rtf.push('}');
             let _ = set_editor_rtf(self.attachment_preview, &rtf);
         }
-        if changed && let Some(paint) = PAINT.get() {
+        if let Some(paint) = PAINT.get() {
             let owner = unsafe { GetParent(self.body) };
             self.layout(relative_rect(self.body, owner), paint.dpi);
         }
     }
 
-    pub fn preview_path(&self) -> Option<PathBuf> {
-        is_shown(self.image_preview)
-            .then(|| self.image_path.borrow().clone())
-            .flatten()
+    pub fn preview_path(&self, sender: Handle, index: usize) -> Option<PathBuf> {
+        if sender == self.transcript {
+            self.inline.path(index)
+        } else if sender == self.draft_preview {
+            self.draft.borrow().path(index)
+        } else {
+            None
+        }
     }
 
-    pub fn preview_image(&self, path: Option<&Path>) {
-        if self.image_path.borrow().as_deref() == path {
-            return;
-        }
-        self.image_path.replace(path.map(Path::to_path_buf));
-        let bitmap = path.and_then(attachment::Thumbnail::read);
-        let shown = bitmap.is_some();
-        PREVIEWS.with_borrow_mut(|previews| {
-            previews.remove(&self.image_preview);
-            if let Some(bitmap) = bitmap {
-                previews.insert(self.image_preview, bitmap);
-            }
-        });
-        if let Some(path) = path.filter(|_| shown) {
-            let name = file_name(path);
-            set_caption(self.image_preview, &name);
-            self.tips.control(self.image_preview, &name);
-        }
-        show(self.image_preview, shown);
-        if let Some(paint) = PAINT.get() {
-            self.layout(
-                relative_rect(self.body, unsafe { GetParent(self.body) }),
-                paint.dpi,
-            );
-        }
+    pub fn composing(&self) -> bool {
+        self.composing.get()
     }
 
     pub fn model_selection(
@@ -368,25 +376,32 @@ impl Controls {
         let follow = reset
             || range.start == range.end
                 && scrollbar(edit, false)
-                    .is_none_or(|bar| bar.position >= bar.max - bar.page as i32 - 2);
+                    .is_none_or(|bar| bar.position >= transcript_scroll_end(bar) - 2);
         let mut scroll = Point::default();
         send(edit, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
         let visible = unsafe { IsWindowVisible(edit) } != 0;
         if visible {
             painting(edit, false);
         }
-        let _ = set_editor_rtf(
-            edit,
-            &messages.rtf(palette, self.transcript_width.get(), work_details),
-        );
+        let (rtf, pictures) = messages.rtf(palette, self.transcript_width.get(), work_details);
+        let _ = set_editor_rtf(edit, &rtf);
+        self.inline.update(edit, pictures);
         let end = editor_size(edit) as i32;
+        // Querying the last character makes Rich Edit lay out the entire scroll range.
+        let mut last = Point::default();
+        send(
+            edit,
+            EM_POSFROMCHAR,
+            &mut last as *mut _ as usize,
+            end as isize,
+        );
         if follow {
             select(edit, end, end);
-            send(edit, WM_VSCROLL, 7, 0); // SB_BOTTOM
+            scroll.y = scrollbar(edit, false).map_or(0, transcript_scroll_end);
         } else {
             select(edit, range.start.min(end), range.end.min(end));
-            send(edit, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
         }
+        set_transcript_scroll(edit, scroll);
         if visible {
             painting(edit, true);
             repaint(edit);
@@ -441,6 +456,9 @@ impl Controls {
         enable_control(self.write, submit.can_send);
         enable_control(self.attach, submit.can_send);
         enable_control(self.attachments, submit.can_send);
+        if self.draft.borrow_mut().set_removable(submit.can_send) {
+            repaint(self.draft_preview);
+        }
         enable_control(self.chats, connected && idle);
         enable_control(self.new_chat, connected && idle);
         if let Some(label) = access {
@@ -479,9 +497,29 @@ impl Controls {
     }
 }
 
-impl Drop for Controls {
-    fn drop(&mut self) {
-        PREVIEWS.with_borrow_mut(|previews| previews.remove(&self.image_preview));
+fn transcript_scroll_end(bar: ScrollInfo) -> i32 {
+    (bar.max - bar.page.saturating_sub(1) as i32).max(bar.min)
+}
+
+fn set_transcript_scroll(window: Handle, mut scroll: Point) {
+    scroll.y = scrollbar(window, false)
+        .map_or(0, |bar| scroll.y.clamp(bar.min, transcript_scroll_end(bar)));
+    send(window, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
+}
+
+fn clamp_transcript_scroll(window: Handle) {
+    let Some(bar) = scrollbar(window, false) else {
+        return;
+    };
+    let end = transcript_scroll_end(bar);
+    if bar.position == end {
+        // Rich Edit clamps the scrollbar thumb before it clamps the actual viewport.
+        let mut scroll = Point::default();
+        send(window, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
+        if scroll.y != end {
+            scroll.y = end;
+            send(window, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
+        }
     }
 }
 
@@ -491,14 +529,34 @@ extern "system" fn transcript_proc(
     wp: usize,
     lp: isize,
     _: usize,
-    owner: usize,
+    data: usize,
 ) -> isize {
+    let inline = unsafe { &*(data as *const preview::Inline) };
+    if inline.mouse(window, message, lp) {
+        return 0;
+    }
+    let owner = unsafe { GetParent(GetParent(window)) };
     if message == WM_MOUSEWHEEL && wp & 0x0c == 0 {
         chrome::scroll_editor_wheel(window, wp);
-        chrome::queue_scroll_sync(owner as Handle, window);
+        clamp_transcript_scroll(window);
+        chrome::queue_scroll_sync(owner, window);
+        if !inline.is_empty() {
+            repaint(window);
+        }
         return 0;
     }
     let result = unsafe { DefSubclassProc(window, message, wp, lp) };
+    if matches!(
+        message,
+        WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | EM_SCROLLCARET | WM_SIZE
+    ) {
+        clamp_transcript_scroll(window);
+    }
+    match message {
+        WM_PAINT => with_client_dc(window, |dc| inline.paint(window, dc)),
+        WM_PRINTCLIENT => inline.paint(window, wp as Handle),
+        _ => {}
+    }
     if matches!(
         message,
         WM_MOUSEWHEEL
@@ -509,7 +567,10 @@ extern "system" fn transcript_proc(
             | EM_SCROLLCARET
             | WM_SIZE
     ) {
-        chrome::queue_scroll_sync(owner as Handle, window);
+        chrome::queue_scroll_sync(owner, window);
+        if !inline.is_empty() {
+            repaint(window);
+        }
     }
     result
 }
@@ -531,7 +592,7 @@ struct Geometry {
     composer: Rect,
     input: Rect,
     attachment_name: Rect,
-    image_preview: Rect,
+    draft_preview: Rect,
     model: Rect,
     effort: Rect,
     files: Rect,
@@ -545,7 +606,7 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn new(width: i32, height: i32, dpi: i32, attached: bool, preview: bool) -> Self {
+    fn new(width: i32, height: i32, dpi: i32, text_attachment: bool, images: bool) -> Self {
         let px = |n| n * dpi / 96;
         let margin = px(12).min(width / 12);
         let left = margin;
@@ -558,39 +619,51 @@ impl Geometry {
         let header_top = (header_bottom - icon) / 2;
         let files_width = px(68).min(inner / 5);
         let chat_width = (inner - icon - change_width - files_width - 3 * gap).max(0);
-        let footer = px(25).min(height / 4);
+        let footer = px(18).min(height / 4);
         let bottom = (height - footer - px(3)).max(header_bottom);
+        let target_height = 99 + if text_attachment { 52 } else { 0 } + if images { 86 } else { 0 };
         let compose_height = (bottom - header_bottom)
             .saturating_sub(px(12))
-            .clamp(0, px(if attached { 151 } else { 99 }));
+            .clamp(0, px(target_height));
         let compose_top = bottom - compose_height;
         let pad = px(8).min(compose_height / 6).min(inner / 10);
-        let actions = px(27).min(compose_height / 2);
+        let actions = px(30).min(compose_height / 2);
         let action_top = bottom - pad - actions;
-        let name_height = if attached {
+        let name_height = if text_attachment {
             px(22).min(compose_height / 5)
         } else {
             0
         };
-        let body_height = if attached {
+        let body_height = if text_attachment {
             px(30).min(compose_height / 4)
         } else {
             0
         };
-        let input_top = compose_top + pad + name_height + body_height;
-        let text_width = (inner - 2 * pad).max(0);
-        let reading_height = (compose_top - header_bottom - px(9)).max(0);
-        let preview_height = if preview {
-            px(132).min(reading_height / 2)
+        let draft_height = if images {
+            px(82).min(
+                (compose_height - actions - 3 * pad - px(24) - name_height - body_height).max(0),
+            )
         } else {
             0
         };
+        let attachments_top = compose_top + pad + draft_height;
+        let input_top = attachments_top + name_height + body_height;
+        let text_width = (inner - 2 * pad).max(0);
+        let reading_height = (compose_top - header_bottom - px(9)).max(0);
         let mode_width = px(91).min(inner / 4);
-        let attach_width = actions.min((text_width - mode_width - actions - 4 * gap).max(0));
-        let settings_width = (text_width - mode_width - attach_width - actions - 4 * gap).max(0);
+        let usage_width = px(34).min(text_width / 6);
+        let attach_width =
+            actions.min((text_width - mode_width - usage_width - actions - 5 * gap).max(0));
+        let settings_width =
+            (text_width - mode_width - attach_width - usage_width - actions - 5 * gap).max(0);
         let model_width = settings_width * 3 / 5;
         let model_left = left + pad + mode_width + attach_width + 2 * gap;
-        let usage_width = px(29).min(inner / 3);
+        let usage_left = right - pad - actions - gap - usage_width;
+        let image_menu = if images && !text_attachment {
+            px(37).min(text_width / 4)
+        } else {
+            0
+        };
         Self {
             chat: Rect::from_size(left, header_top, chat_width, icon),
             files: Rect::from_size(left + chat_width + gap, header_top, files_width, icon),
@@ -612,13 +685,13 @@ impl Geometry {
                 left + px(4),
                 header_bottom + px(4),
                 (inner - px(4)).max(0),
-                reading_height - preview_height,
+                reading_height,
             ),
-            image_preview: Rect::from_size(
-                left + px(4),
-                compose_top - preview_height - px(5),
-                (inner - px(4)).max(0),
-                preview_height,
+            draft_preview: Rect::from_size(
+                left + pad,
+                compose_top + pad,
+                (text_width - image_menu - if image_menu > 0 { gap } else { 0 }).max(0),
+                draft_height,
             ),
             access: Rect::from_size(
                 left + (inner - inner.min(px(140))) / 2,
@@ -633,15 +706,19 @@ impl Geometry {
                 text_width,
                 (action_top - input_top - gap).max(0),
             ),
-            attachment_name: Rect::from_size(
-                left + pad,
-                compose_top + pad,
-                text_width,
-                name_height,
-            ),
+            attachment_name: if image_menu > 0 {
+                Rect::from_size(
+                    right - pad - image_menu,
+                    compose_top + pad,
+                    image_menu,
+                    px(23).min(draft_height),
+                )
+            } else {
+                Rect::from_size(left + pad, attachments_top, text_width, name_height)
+            },
             attachment_body: Rect::from_size(
                 left + pad + px(4),
-                compose_top + pad + name_height,
+                attachments_top + name_height,
                 (text_width - px(4)).max(0),
                 body_height,
             ),
@@ -656,20 +733,15 @@ impl Geometry {
             status: Rect::from_size(
                 left + gap,
                 height - footer,
-                (inner - usage_width - 2 * gap).max(0),
+                (inner - 2 * gap).max(0),
                 footer,
             ),
-            usage: Rect::from_size(
-                right - usage_width,
-                height - footer,
-                usage_width,
-                footer / 2,
-            ),
+            usage: Rect::from_size(usage_left, action_top, usage_width, actions / 2),
             usage_week: Rect::from_size(
-                right - usage_width,
-                height - footer + footer / 2,
+                usage_left,
+                action_top + actions / 2,
                 usage_width,
-                footer - footer / 2,
+                actions - actions / 2,
             ),
         }
     }
@@ -682,7 +754,7 @@ fn set_caption(control: Handle, value: &str) {
     }
 }
 
-fn composer_color(paint: Paint) -> u32 {
+pub(in crate::app) fn composer_color(paint: Paint) -> u32 {
     motion::mix(paint.editor_rgb, paint.control_rgb, 0.66)
 }
 
@@ -690,27 +762,13 @@ pub(in crate::app) fn paint_button(item: &DrawItem, palette: Paint) {
     let id = item.id as usize;
     let rect = item.rect;
     let dc = item.dc;
-    if id == IMAGE_PREVIEW {
-        fill_color(dc, rect, palette.editor_rgb);
-        PREVIEWS.with_borrow(|previews| {
-            if let Some(bitmap) = previews.get(&item.window) {
-                bitmap.paint(
-                    dc,
-                    Rect::from_size(
-                        rect.left + 4,
-                        rect.top + 4,
-                        (rect.width() - 8).max(0),
-                        (rect.height() - 8).max(0),
-                    ),
-                );
-            }
-        });
-        return;
-    }
     let label = caption(item.window);
     let enabled = item.state & 4 == 0;
     let px = |n| n * palette.dpi / 96;
-    let composer = matches!(id, WRITE | SEND | ATTACH | ATTACHMENTS | MODEL | EFFORT);
+    let composer = matches!(
+        id,
+        WRITE | SEND | ATTACH | ATTACHMENTS | MODEL | EFFORT | USAGE | USAGE_WEEK
+    );
     let background = if composer {
         composer_color(palette)
     } else {
@@ -844,41 +902,56 @@ pub(in crate::app) fn paint_button(item: &DrawItem, palette: Paint) {
             }
         }
         USAGE | USAGE_WEEK => {
-            let seam = if id == USAGE { rect.bottom } else { rect.top };
-            let center_y = seam + if id == USAGE { 1 } else { -1 };
-            let radius = px(8).min((rect.height() - 1).max(0));
             let percent = unsafe { GetWindowLongW(item.window, USAGE_VALUE) } - 1;
-            let sign = if id == USAGE { -1.0 } else { 1.0 };
-            let point = |fraction: f32| {
-                let (sin, cos) = (0.19 + fraction * (std::f32::consts::PI - 0.38)).sin_cos();
-                Point {
-                    x: center.x - (cos * radius as f32).round() as i32,
-                    y: center_y + (sign * sin * radius as f32).round() as i32,
-                }
-            };
-            let draw_arc = |fraction: f32, color| {
-                for step in 0..16 {
-                    stroke_line(
-                        dc,
-                        point(fraction * step as f32 / 16.0),
-                        point(fraction * (step + 1) as f32 / 16.0),
-                        color,
-                    );
-                }
-            };
-            draw_arc(1.0, palette.thumb_rgb);
-            if percent > 0 {
-                draw_arc(
-                    percent as f32 / 100.0,
-                    if id == USAGE {
-                        palette.foreground
-                    } else {
-                        palette.accent
-                    },
-                );
-            }
+            paint_usage_arc(dc, rect, palette, id == USAGE, percent);
         }
         _ => draw_label(dc, text_rect(3, 3), &label, palette.font, foreground, true),
+    }
+}
+
+fn paint_usage_arc(dc: Handle, area: Rect, palette: Paint, upper: bool, percent: i32) {
+    let (width, height) = (area.width(), area.height());
+    let scale = palette.dpi as f32 / 96.0;
+    let radius = (10.7 * scale)
+        .min(height as f32 - 2.0)
+        .min(width as f32 / 2.0 - 2.0);
+    if radius <= 0.0 {
+        return;
+    }
+    let start = 0.21;
+    let end = std::f32::consts::PI - start;
+    let used = start + (end - start) * percent.clamp(0, 100) as f32 / 100.0;
+    let accent = if upper {
+        palette.foreground
+    } else {
+        palette.accent
+    };
+    let half_stroke = 0.9 * scale;
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let y = if upper { height - 1 - y } else { y } as f32 + 0.5;
+        for x in 0..width {
+            let x = x as f32 + 0.5 - width as f32 / 2.0;
+            let angle = y.atan2(-x);
+            let coverage = |tip: f32| {
+                let (sin, cos) = angle.clamp(start, tip).sin_cos();
+                (half_stroke + 0.5 - (x + radius * cos).hypot(y - radius * sin)).clamp(0.0, 1.0)
+            };
+            let track = coverage(end);
+            let progress = if percent > 0 && track > 0.0 {
+                coverage(used) / track
+            } else {
+                0.0
+            };
+            let color = motion::mix(palette.thumb_rgb, accent, progress.clamp(0.0, 1.0));
+            pixels.extend(
+                [16, 8, 0].map(|shift| (((color >> shift) & 255) as f32 * track).round() as u8),
+            );
+            pixels.push((255.0 * track).round() as u8);
+        }
+    }
+    if let Ok(bitmap) = AlphaBitmap::new(width, height, &pixels) {
+        bitmap.draw(dc, area);
     }
 }
 
@@ -888,9 +961,32 @@ extern "system" fn input_proc(
     wp: usize,
     lp: isize,
     _: usize,
-    _: usize,
+    data: usize,
 ) -> isize {
+    let composing = unsafe { &*(data as *const Cell<bool>) };
+    match msg {
+        0x010d => composing.set(true), // WM_IME_STARTCOMPOSITION
+        0x010e | WM_KILLFOCUS => composing.set(false), // WM_IME_ENDCOMPOSITION
+        _ => {}
+    }
+    if msg == 0x0302 // WM_PASTE
+        && with_app(|app| app.paste_codex_attachment(window)).unwrap_or(false)
+    {
+        return 0;
+    }
+    let owner = unsafe { GetParent(GetParent(window)) };
+    if msg == WM_MOUSEWHEEL && wp & 0x0c == 0 {
+        chrome::scroll_editor_wheel(window, wp);
+        chrome::queue_scroll_sync(owner, window);
+        return 0;
+    }
     let result = unsafe { DefSubclassProc(window, msg, wp, lp) };
+    if matches!(
+        msg,
+        WM_SIZE | WM_VSCROLL | WM_KEYDOWN | EM_SETSCROLLPOS | EM_SCROLLCARET
+    ) {
+        chrome::queue_scroll_sync(owner, window);
+    }
     if matches!(msg, WM_PAINT | WM_PRINTCLIENT)
         && editor_size(window) == 0
         && let Some(palette) = PAINT.get()
@@ -934,9 +1030,8 @@ extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isize) -> 
             }
             send(unsafe { GetParent(window) }, msg, wp, lp)
         }
-        WM_DRAWITEM | WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
-            send(unsafe { GetParent(window) }, msg, wp, lp)
-        }
+        WM_NOTIFY | WM_DRAWITEM | WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX
+        | WM_CTLCOLORBTN => send(unsafe { GetParent(window) }, msg, wp, lp),
         _ => unsafe { DefWindowProcW(window, msg, wp, lp) },
     }
 }
@@ -945,9 +1040,14 @@ fn paint_panel(window: Handle, dc: Handle, area: Rect) {
     let Some(palette) = PAINT.get() else {
         return;
     };
-    let attached = is_shown(unsafe { GetDlgItem(window, ATTACHMENTS as i32) });
     let preview = is_shown(unsafe { GetDlgItem(window, IMAGE_PREVIEW as i32) });
-    let g = Geometry::new(area.width(), area.height(), palette.dpi, attached, preview);
+    let g = Geometry::new(
+        area.width(),
+        area.height(),
+        palette.dpi,
+        is_shown(unsafe { GetDlgItem(window, ATTACHMENT_TEXT as i32) }),
+        preview,
+    );
     fill(dc, area, palette.background);
     let divider = g.transcript.top - 4 * palette.dpi / 96;
     fill_color(

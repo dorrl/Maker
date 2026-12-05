@@ -1,3 +1,4 @@
+use resvg::tiny_skia;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -940,6 +941,15 @@ impl AlphaBitmap {
         self.blend(dc, rect, 255);
     }
 
+    pub(crate) fn from_pixmap(pixmap: tiny_skia::Pixmap) -> io::Result<Self> {
+        let (width, height) = (pixmap.width() as i32, pixmap.height() as i32);
+        let mut pixels = pixmap.take();
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        Self::new(width, height, &pixels)
+    }
+
     pub fn thumbnail(&self) -> io::Result<Self> {
         let width = (self.width / 2).max(1);
         let height = (self.height / 2).max(1);
@@ -978,33 +988,47 @@ impl AlphaBitmap {
     }
 
     fn blend(&self, dc: Handle, rect: Rect, opacity: u8) {
+        let area = Rect::from_size(0, 0, self.width, self.height);
+        self.with_source(dc, |source| blend_pixels(dc, rect, source, area, opacity));
+    }
+
+    fn with_source(&self, dc: Handle, draw: impl FnOnce(Handle)) -> bool {
         unsafe {
             let source = CreateCompatibleDC(dc);
             if source == 0 {
-                return;
+                return false;
             }
             let previous = SelectObject(source, self.bitmap);
-            AlphaBlend(
-                dc,
-                rect.left,
-                rect.top,
-                rect.width(),
-                rect.height(),
-                source,
-                0,
-                0,
-                self.width,
-                self.height,
-                BlendFunction {
-                    operation: 0,
-                    flags: 0,
-                    opacity,
-                    alpha: 1,
-                },
-            );
-            SelectObject(source, previous);
+            if previous != 0 {
+                draw(source);
+                SelectObject(source, previous);
+            }
             DeleteDC(source);
+            previous != 0
         }
+    }
+}
+
+fn blend_pixels(dc: Handle, rect: Rect, source: Handle, area: Rect, opacity: u8) {
+    unsafe {
+        AlphaBlend(
+            dc,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            source,
+            area.left,
+            area.top,
+            area.width(),
+            area.height(),
+            BlendFunction {
+                operation: 0,
+                flags: 0,
+                opacity,
+                alpha: 1,
+            },
+        );
     }
 }
 
@@ -1076,6 +1100,38 @@ fn draws_top_down_alpha_bitmaps() -> io::Result<()> {
         colors
     };
     assert_eq!(colors, [0x000000ff, 0x00807f00, 0x0000ff00]);
+    Ok(())
+}
+
+#[test]
+fn rounded_corners_and_diagonal_strokes_blend_edge_pixels() -> io::Result<()> {
+    let background = rgb(0, 0, 0);
+    let foreground = rgb(255, 255, 255);
+    let shape = Rect::from_size(20, 15, 24, 14);
+    let rounded = |point| {
+        rendered_pixel(point, |dc| {
+            fill_color(dc, shape, background);
+            fill_rounded(dc, shape, 5, foreground);
+        })
+    };
+    assert_eq!(rounded(Point { x: 20, y: 15 })?, background);
+    assert_eq!(rounded(Point { x: 29, y: 19 })?, foreground);
+    assert!((background + 1..foreground).contains(&rounded(Point { x: 21, y: 16 })?));
+    assert!((background + 1..foreground).contains(&rounded(Point { x: 42, y: 27 })?));
+
+    let edge = rendered_pixel(Point { x: 25, y: 23 }, |dc| {
+        fill_color(dc, shape, background);
+        stroke_line(
+            dc,
+            Point { x: 21, y: 20 },
+            Point { x: 29, y: 28 },
+            foreground,
+        );
+    })?;
+    assert!(
+        (background + 1..foreground).contains(&edge),
+        "edge = {edge:#x}"
+    );
     Ok(())
 }
 
@@ -1828,6 +1884,30 @@ pub fn paint_window_frame_with_scroll(
     true
 }
 
+pub fn with_window_dc(window: Handle, draw: impl FnOnce(Handle)) -> bool {
+    let dc = unsafe { GetWindowDC(window) };
+    if dc == 0 {
+        return false;
+    }
+    draw(dc);
+    unsafe { ReleaseDC(window, dc) };
+    true
+}
+
+pub fn hide_native_vertical_scroll(window: Handle, recalculate: bool) {
+    const GWL_STYLE: i32 = -16;
+    unsafe {
+        let style = GetWindowLongW(window, GWL_STYLE);
+        let visible = style & WS_VSCROLL as i32 != 0;
+        if visible {
+            SetWindowLongW(window, GWL_STYLE, style & !(WS_VSCROLL as i32));
+        }
+        if visible || recalculate {
+            SetWindowPos(window, 0, 0, 0, 0, 0, 0x0037);
+        }
+    }
+}
+
 fn paint_region(window: Handle, draw: impl FnOnce(Handle, Rect, Rect)) {
     let mut context: PaintStruct = unsafe { std::mem::zeroed() };
     let dc = unsafe { BeginPaint(window, &mut context) };
@@ -1845,33 +1925,37 @@ pub fn paint_client(window: Handle, draw: impl FnOnce(Handle, Rect)) {
 
 pub fn buffered_paint(window: Handle, draw: impl FnOnce(Handle, Rect)) {
     paint_region(window, |dc, area, dirty| {
-        let (width, height) = (dirty.width(), dirty.height());
-        if width == 0 || height == 0 {
-            return;
-        }
-        unsafe {
-            let buffer = CreateCompatibleDC(dc);
-            let bitmap = CreateCompatibleBitmap(dc, width, height);
-            if buffer != 0 && bitmap != 0 {
-                let previous = SelectObject(buffer, bitmap);
-                SetViewportOrgEx(buffer, -dirty.left, -dirty.top, null_mut());
-                draw(buffer, area);
-                SetViewportOrgEx(buffer, 0, 0, null_mut());
-                BitBlt(
-                    dc, dirty.left, dirty.top, width, height, buffer, 0, 0, 0x00cc0020,
-                );
-                SelectObject(buffer, previous);
-            } else {
-                draw(dc, area);
-            }
-            if bitmap != 0 {
-                DeleteObject(bitmap);
-            }
-            if buffer != 0 {
-                DeleteDC(buffer);
-            }
-        }
+        buffered_draw(dc, dirty, |buffer| draw(buffer, area))
     });
+}
+
+pub fn buffered_draw(dc: Handle, dirty: Rect, draw: impl FnOnce(Handle)) {
+    let (width, height) = (dirty.width(), dirty.height());
+    if width == 0 || height == 0 {
+        return;
+    }
+    unsafe {
+        let buffer = CreateCompatibleDC(dc);
+        let bitmap = CreateCompatibleBitmap(dc, width, height);
+        if buffer != 0 && bitmap != 0 {
+            let previous = SelectObject(buffer, bitmap);
+            SetViewportOrgEx(buffer, -dirty.left, -dirty.top, null_mut());
+            draw(buffer);
+            SetViewportOrgEx(buffer, 0, 0, null_mut());
+            BitBlt(
+                dc, dirty.left, dirty.top, width, height, buffer, 0, 0, 0x00cc0020,
+            );
+            SelectObject(buffer, previous);
+        } else {
+            draw(dc);
+        }
+        if bitmap != 0 {
+            DeleteObject(bitmap);
+        }
+        if buffer != 0 {
+            DeleteDC(buffer);
+        }
+    }
 }
 
 pub fn watch_mouse(window: Handle) {
@@ -1921,9 +2005,8 @@ pub fn scrollbar(window: Handle, horizontal: bool) -> Option<ScrollInfo> {
     (result != 0).then_some(info)
 }
 
-#[cfg(test)]
 impl ScrollInfo {
-    pub fn sample(min: i32, max: i32, page: u32, position: i32) -> Self {
+    pub fn for_range(min: i32, max: i32, page: u32, position: i32) -> Self {
         Self {
             size: 0,
             mask: 0,
@@ -2484,42 +2567,92 @@ pub fn fill_color(dc: Handle, rect: Rect, color: u32) {
 }
 
 pub fn fill_rounded(dc: Handle, rect: Rect, radius: i32, color: u32) {
-    #[link(name = "gdi32")]
-    unsafe extern "system" {
-        fn GetStockObject(id: Handle) -> Handle;
-        fn SetDCBrushColor(dc: Handle, color: u32) -> u32;
-        fn RoundRect(
-            dc: Handle,
-            left: i32,
-            top: i32,
-            right: i32,
-            bottom: i32,
-            x: i32,
-            y: i32,
-        ) -> i32;
-    }
-    if rect.width() <= 0 || rect.height() <= 0 {
+    let (width, height) = (rect.width(), rect.height());
+    if width == 0 || height == 0 {
         return;
     }
-    unsafe {
-        let old_pen = SelectObject(dc, GetStockObject(8));
-        let old_brush = SelectObject(dc, GetStockObject(18));
-        SetDCBrushColor(dc, color);
-        RoundRect(
+    let radius = radius.clamp(0, width.min(height) / 2);
+    if radius == 0 {
+        fill_color(dc, rect, color);
+        return;
+    }
+    thread_local! {
+        static CORNERS: RefCell<HashMap<(i32, u32), AlphaBitmap>> = RefCell::new(HashMap::new());
+    }
+    // Reuse a small disk for all four corners and fill the straight area in GDI.
+    let drawn = CORNERS.with_borrow_mut(|corners| {
+        let key = (radius, color);
+        if !corners.contains_key(&key) {
+            let Some(bitmap) = rounded_corners(radius, color) else {
+                return false;
+            };
+            if corners.len() >= 96 {
+                corners.clear();
+            }
+            corners.insert(key, bitmap);
+        }
+        corners[&key].with_source(dc, |source| {
+            for (x, sx) in [(rect.left, 0), (rect.right - radius, radius)] {
+                for (y, sy) in [(rect.top, 0), (rect.bottom - radius, radius)] {
+                    blend_pixels(
+                        dc,
+                        Rect::from_size(x, y, radius, radius),
+                        source,
+                        Rect::from_size(sx, sy, radius, radius),
+                        255,
+                    );
+                }
+            }
+        })
+    });
+    if drawn {
+        fill_color(
             dc,
-            rect.left,
-            rect.top,
-            rect.right,
-            rect.bottom,
-            radius * 2,
-            radius * 2,
+            Rect {
+                left: rect.left + radius,
+                right: rect.right - radius,
+                ..rect
+            },
+            color,
         );
-        SelectObject(dc, old_brush);
-        SelectObject(dc, old_pen);
+        for x in [rect.left, rect.right - radius] {
+            fill_color(
+                dc,
+                Rect::from_size(x, rect.top + radius, radius, height - 2 * radius),
+                color,
+            );
+        }
+    } else {
+        fill_color(dc, rect, color);
     }
 }
 
+fn vector_ink(color: u32) -> tiny_skia::Paint<'static> {
+    let mut ink = tiny_skia::Paint::default();
+    ink.set_color_rgba8(color as u8, (color >> 8) as u8, (color >> 16) as u8, 255);
+    ink
+}
+
+fn rounded_corners(radius: i32, color: u32) -> Option<AlphaBitmap> {
+    let side = (2 * radius) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(side, side)?;
+    let radius = radius as f32;
+    let circle = tiny_skia::PathBuilder::from_circle(radius, radius, radius)?;
+    pixmap.fill_path(
+        &circle,
+        &vector_ink(color),
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+    AlphaBitmap::from_pixmap(pixmap).ok()
+}
+
 pub fn stroke_line(dc: Handle, start: Point, end: Point, color: u32) {
+    if start.x != end.x && start.y != end.y {
+        stroke_polyline(dc, [start, end], color);
+        return;
+    }
     #[link(name = "gdi32")]
     unsafe extern "system" {
         fn GetStockObject(id: Handle) -> Handle;
@@ -2533,6 +2666,56 @@ pub fn stroke_line(dc: Handle, start: Point, end: Point, color: u32) {
         MoveToEx(dc, start.x, start.y, null_mut());
         LineTo(dc, end.x, end.y);
         SelectObject(dc, previous);
+    }
+}
+
+pub fn stroke_polyline(dc: Handle, points: impl IntoIterator<Item = Point>, color: u32) {
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn GetClipBox(dc: Handle, rect: *mut Rect) -> i32;
+    }
+    let mut points = points.into_iter();
+    let Some(first) = points.next() else {
+        return;
+    };
+    let mut path = tiny_skia::PathBuilder::new();
+    path.move_to(first.x as f32 + 0.5, first.y as f32 + 0.5);
+    for point in points {
+        path.line_to(point.x as f32 + 0.5, point.y as f32 + 0.5);
+    }
+    let Some(path) = path.finish() else {
+        return;
+    };
+    let stroke = tiny_skia::Stroke {
+        line_join: tiny_skia::LineJoin::Round,
+        ..Default::default()
+    };
+    let Some(outline) = path.stroke(&stroke, 1.0) else {
+        return;
+    };
+    let mut clip = Rect::default();
+    if unsafe { GetClipBox(dc, &mut clip) } < 2 {
+        return;
+    }
+    let bounds = outline.bounds();
+    let area = Rect {
+        left: clip.left.max(bounds.left().floor() as i32),
+        top: clip.top.max(bounds.top().floor() as i32),
+        right: clip.right.min(bounds.right().ceil() as i32),
+        bottom: clip.bottom.min(bounds.bottom().ceil() as i32),
+    };
+    let Some(mut pixmap) = tiny_skia::Pixmap::new(area.width() as u32, area.height() as u32) else {
+        return;
+    };
+    pixmap.fill_path(
+        &outline,
+        &vector_ink(color),
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::from_translate(-area.left as f32, -area.top as f32),
+        None,
+    );
+    if let Ok(bitmap) = AlphaBitmap::from_pixmap(pixmap) {
+        bitmap.draw(dc, area);
     }
 }
 
@@ -2559,6 +2742,50 @@ pub fn clipboard_text(window: Handle) -> Option<String> {
         };
         CloseClipboard();
         result
+    }
+}
+
+pub enum ClipboardImage {
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+pub fn clipboard_image(window: Handle) -> Option<ClipboardImage> {
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+    unsafe {
+        if OpenClipboard(window) == 0 {
+            return None;
+        }
+        let png = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        let read = |format| {
+            let memory = GetClipboardData(format);
+            if memory == 0 {
+                return None;
+            }
+            let size = GlobalSize(memory);
+            if size == 0 || size > 64 * 1024 * 1024 {
+                return None;
+            }
+            let data: *const u8 = GlobalLock(memory).cast();
+            if data.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(data, size).to_vec();
+            GlobalUnlock(memory);
+            Some(bytes)
+        };
+        let image = (png != 0)
+            .then(|| read(png))
+            .flatten()
+            .map(ClipboardImage::Png)
+            .or_else(|| {
+                read(CF_DIBV5)
+                    .or_else(|| read(CF_DIB))
+                    .map(ClipboardImage::Dib)
+            });
+        CloseClipboard();
+        image
     }
 }
 
@@ -3122,11 +3349,24 @@ pub fn editor_size(window: Handle) -> usize {
 }
 
 pub fn editor_utf16(window: Handle) -> Vec<u16> {
+    editor_utf16_with_flags(window, 0)
+}
+
+pub fn editor_raw_utf16(window: Handle) -> Vec<u16> {
+    editor_utf16_with_flags(window, 4) // GT_RAWTEXT preserves positions across tables.
+}
+
+#[cfg(test)]
+pub fn editor_visible_text(window: Handle) -> String {
+    String::from_utf16_lossy(&editor_utf16_with_flags(window, 8)) // GT_NOHIDDENTEXT
+}
+
+fn editor_utf16_with_flags(window: Handle, flags: u32) -> Vec<u16> {
     let count = editor_size(window) + 1;
     let mut bytes = vec![0u16; count];
     let info = GetText {
         bytes: (count * 2) as u32,
-        flags: 0,
+        flags,
         codepage: 1200,
         default: null(),
         used: null_mut(),

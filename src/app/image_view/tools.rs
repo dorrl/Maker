@@ -1439,6 +1439,27 @@ impl View {
         self.tools.svg_elements.as_ref()?.hit(point)
     }
 
+    fn select_document_object(
+        &mut self,
+        editor: Handle,
+        point: Position,
+        dpi: i32,
+    ) -> Option<usize> {
+        let size = self.preview.as_ref()?.size;
+        let canvas = self.canvas(bounds(self.surface), dpi);
+        let target = self.image_rect(canvas, size, dpi);
+        let dip_scale = 96.0 / f64::from(dpi);
+        let scale = (
+            f64::from(target.width()) * dip_scale / size.0,
+            f64::from(target.height()) * dip_scale / size.1,
+        );
+        if let Some(pdf) = &self.pdf {
+            return pdf.hit_near(point, scale);
+        }
+        self.prepare_svg_elements(editor);
+        self.tools.svg_elements.as_ref()?.hit_near(point, scale)
+    }
+
     pub(super) fn paint_pdf_selection(&self, dc: Handle, area: Rect, target: Rect, size: Position) {
         if self.pdf.is_none() || !self.tools.editing || self.tools.tool != Tool::Select {
             return;
@@ -1669,7 +1690,8 @@ impl App {
                             .selected
                             .is_some_and(|selection| selection.contains(point))
                 });
-                let hit = candidate.and_then(|point| view.hit_document_object(doc.editor, point));
+                let hit =
+                    candidate.and_then(|point| view.select_document_object(doc.editor, point, dpi));
                 changed |= view.tools.svg_hover != hit;
                 view.tools.svg_hover = hit;
             }
@@ -1830,7 +1852,7 @@ impl App {
                 .selected
                 .filter(|region| !marquee && region.contains(point));
             let element = if view.has_objects() && !marquee && existing.is_none() {
-                view.hit_document_object(doc.editor, point)
+                view.select_document_object(doc.editor, point, self.dpi)
             } else {
                 None
             };

@@ -199,6 +199,12 @@ pub(super) fn clear(window: Handle) {
     MOTION.with_borrow_mut(|motion| motion.transitions.retain(|key, _| key.0 != window));
 }
 
+pub(super) fn finish(key: Key) {
+    if let Some(transition) = MOTION.with_borrow_mut(|motion| motion.transitions.remove(&key)) {
+        invalidate(key, transition.area);
+    }
+}
+
 pub(super) fn active(key: Key) -> bool {
     MOTION.with_borrow(|motion| motion.transitions.contains_key(&key))
 }

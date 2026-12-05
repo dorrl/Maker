@@ -29,11 +29,78 @@ pub(super) const OPEN_TERMINAL: usize = 396;
 const MAX_ENTRIES: usize = 3000;
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 
-struct Row {
+struct FileRow {
     path: PathBuf,
     depth: usize,
     directory: bool,
     open: bool,
+}
+
+enum Row {
+    File(FileRow),
+    Command(SearchCommand),
+}
+
+impl Row {
+    fn file(&self) -> Option<&FileRow> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Command(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchCommand {
+    Codex,
+    Terminal(terminal::Shell),
+}
+
+impl SearchCommand {
+    const ALL: [Self; 4] = [
+        Self::Codex,
+        Self::Terminal(terminal::Shell::PowerShell),
+        Self::Terminal(terminal::Shell::CommandPrompt),
+        Self::Terminal(terminal::Shell::GitBash),
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Terminal(shell) => shell.label(),
+        }
+    }
+
+    fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => &["codex"],
+            Self::Terminal(terminal::Shell::PowerShell) => {
+                &["powershell", "powershell.exe", "pwsh", "terminal", "터미널"]
+            }
+            Self::Terminal(terminal::Shell::CommandPrompt) => {
+                &["cmd", "cmd.exe", "command prompt", "terminal", "터미널"]
+            }
+            Self::Terminal(terminal::Shell::GitBash) => &[
+                "git bash",
+                "gitbash",
+                "bash",
+                "bash.exe",
+                "terminal",
+                "터미널",
+            ],
+        }
+    }
+}
+
+fn command_matches(query: &str) -> impl Iterator<Item = SearchCommand> {
+    let query = query.to_lowercase();
+    SearchCommand::ALL.into_iter().filter(move |command| {
+        !query.is_empty()
+            && command
+                .aliases()
+                .iter()
+                .any(|alias| alias.starts_with(&query))
+    })
 }
 
 pub(super) struct Browser {
@@ -49,7 +116,7 @@ pub(super) struct Browser {
     rows: Vec<Row>,
     request: Option<(String, mpsc::Receiver<io::Result<Response>>)>,
     search_due: bool,
-    search: Option<mpsc::Receiver<Vec<Row>>>,
+    search: Option<mpsc::Receiver<Vec<FileRow>>>,
     open_on_match: Option<bool>,
 }
 
@@ -289,7 +356,7 @@ impl Browser {
         if self.folder {
             self.tree(&self.base, 0, &mut rows);
         }
-        self.set_rows(rows, false);
+        self.set_rows(rows.into_iter().map(Row::File).collect(), false);
     }
 
     fn set_rows(&mut self, rows: Vec<Row>, search: bool) {
@@ -300,6 +367,17 @@ impl Browser {
         }
         send(self.list, LB_RESETCONTENT, 0, 0);
         for row in &rows {
+            let row = match row {
+                Row::File(row) => row,
+                Row::Command(command) => {
+                    let icon = match command {
+                        SearchCommand::Codex => chrome::CODEX_TAB_ICON,
+                        SearchCommand::Terminal(_) => 11,
+                    };
+                    list_entry(self.list, command.label(), icon);
+                    continue;
+                }
+            };
             let icon = if row.directory {
                 chrome::folder_icon(&row.path, row.open)
             } else {
@@ -329,13 +407,13 @@ impl Browser {
         repaint(self.list);
     }
 
-    fn tree(&self, folder: &Path, depth: usize, rows: &mut Vec<Row>) {
+    fn tree(&self, folder: &Path, depth: usize, rows: &mut Vec<FileRow>) {
         for (path, directory) in children(folder) {
             if rows.len() >= MAX_ENTRIES {
                 break;
             }
             let open = directory && depth < 24 && self.expanded.contains(&path);
-            rows.push(Row {
+            rows.push(FileRow {
                 path: path.clone(),
                 depth,
                 directory,
@@ -449,14 +527,14 @@ pub(super) fn target_path(base: &Path, text: &str) -> io::Result<PathBuf> {
     Ok(base.join(path))
 }
 
-fn search_paths(base: &Path, query: &str) -> Vec<Row> {
+fn search_paths(base: &Path, query: &str) -> Vec<FileRow> {
     let Ok(path) = target_path(base, query) else {
         return Vec::new();
     };
     if let Ok(info) = fs::metadata(&path)
         && (info.is_dir() || info.is_file())
     {
-        return vec![Row {
+        return vec![FileRow {
             path,
             depth: 0,
             directory: info.is_dir(),
@@ -498,7 +576,7 @@ fn search_paths(base: &Path, query: &str) -> Vec<Row> {
                     .to_lowercase()
                     .contains(&name)
             {
-                matches.push(Row {
+                matches.push(FileRow {
                     path,
                     depth: 0,
                     directory,
@@ -510,7 +588,7 @@ fn search_paths(base: &Path, query: &str) -> Vec<Row> {
     rank_matches(matches, &name)
 }
 
-fn rank_matches(mut matches: Vec<Row>, name: &str) -> Vec<Row> {
+fn rank_matches(mut matches: Vec<FileRow>, name: &str) -> Vec<FileRow> {
     matches.sort_by_cached_key(|row| {
         let filename = file_name(&row.path).to_lowercase();
         (
@@ -774,12 +852,14 @@ impl App {
             }
         }
         self.layout_browsers();
+        self.sync_scrollbars();
     }
 
     pub(super) fn browser_row_path(&self, window: Handle, row: usize) -> Option<PathBuf> {
         self.browser_for(window)?
             .rows
             .get(row)
+            .and_then(Row::file)
             .map(|item| item.path.clone())
     }
 
@@ -793,7 +873,9 @@ impl App {
         let Some(item) = self.browser_for(window).and_then(|view| view.rows.get(row)) else {
             return;
         };
-        let arrow = point.x < self.px(20) + (item.depth as i32) * self.px(14);
+        let arrow = item
+            .file()
+            .is_some_and(|item| point.x < self.px(20) + (item.depth as i32) * self.px(14));
         let flags = (row as isize) << 2 | isize::from(arrow) | (isize::from(new_tab) << 1);
         unsafe {
             PostMessageW(self.window, SELECT, window as usize, flags);
@@ -814,6 +896,11 @@ impl App {
         view.search_due = !query.is_empty() && !is_url(query);
         if query.is_empty() {
             view.reload_tree();
+        } else if !view.folder {
+            let rows: Vec<_> = command_matches(query).map(Row::Command).collect();
+            if !view.rows.is_empty() || !rows.is_empty() {
+                view.set_rows(rows, true);
+            }
         } else if !view.rows.is_empty() {
             view.set_rows(Vec::new(), false);
         }
@@ -823,6 +910,7 @@ impl App {
             }
         }
         self.layout_browsers();
+        self.sync_scrollbars();
     }
 
     pub(super) fn start_browser_searches(&mut self) {
@@ -872,8 +960,17 @@ impl App {
         };
         view.search = None;
         let open = view.open_on_match.take();
-        view.set_rows(rows, true);
+        let input = caption(view.query);
+        let query = input.trim().trim_matches('"');
+        let commands = command_matches(query)
+            .filter(|_| !view.folder)
+            .map(Row::Command);
+        view.set_rows(
+            commands.chain(rows.into_iter().map(Row::File)).collect(),
+            true,
+        );
         self.layout_browsers();
+        self.sync_scrollbars();
         if let Some(new_tab) = open
             && let Err(error) = self.submit_browser(window, new_tab)
         {
@@ -922,6 +1019,7 @@ impl App {
                 if let Some(row) = list_caret(window).filter(|&row| {
                     view.rows
                         .get(row)
+                        .and_then(Row::file)
                         .is_some_and(|row| row.directory && row.open == (key == 0x25))
                 }) && let Err(error) = self.browse_row(window, row, false, true)
                 {
@@ -943,20 +1041,37 @@ impl App {
             query.to_owned()
         } else {
             let view = self.browser_for_mut(window).expect("active browser");
+            if !view.folder
+                && let Some(command) = SearchCommand::ALL.into_iter().find(|command| {
+                    command
+                        .aliases()
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(query))
+                })
+            {
+                return self.open_search_command(window, command, new_tab);
+            }
             if view.search_due || view.search.is_some() {
                 view.open_on_match = Some(new_tab);
                 return Ok(());
             }
             let web = inferred_https_url(query);
             let name = Path::new(query).file_name();
-            if let Some(row) = view.rows.first().filter(|row| {
-                web.is_none()
-                    || name
-                        .zip(row.path.file_name())
-                        .is_some_and(|(input, found)| input.eq_ignore_ascii_case(found))
-            }) {
-                let path = row.path.clone();
-                return self.follow_browser_path(window, path, new_tab);
+            let file = view.rows.iter().position(|row| {
+                row.file().is_some_and(|row| {
+                    web.is_none()
+                        || name
+                            .zip(row.path.file_name())
+                            .is_some_and(|(input, found)| input.eq_ignore_ascii_case(found))
+                })
+            });
+            let command = || {
+                view.rows
+                    .iter()
+                    .position(|row| matches!(row, Row::Command(_)))
+            };
+            if let Some(row) = file.or_else(|| if web.is_none() { command() } else { None }) {
+                return self.browse_row(window, row, new_tab, false);
             }
             web.ok_or_else(|| io::Error::other("해당 파일이나 폴더를 찾을 수 없습니다."))?
         };
@@ -989,8 +1104,13 @@ impl App {
         let Some(view) = self.browser_for_mut(window) else {
             return Ok(());
         };
-        let Some(item) = view.rows.get(row) else {
-            return Ok(());
+        let item = match view.rows.get(row) {
+            Some(Row::File(item)) => item,
+            Some(Row::Command(command)) => {
+                let command = *command;
+                return self.open_search_command(window, command, new_tab);
+            }
+            None => return Ok(()),
         };
         let path = item.path.clone();
         if arrow && item.directory && view.folder && caption(view.query).is_empty() && !new_tab {
@@ -1001,9 +1121,26 @@ impl App {
             view.reload_tree();
             list_select(window, row);
             send(window, LB_SETTOPINDEX, top, 0);
+            self.sync_scrollbars();
             return Ok(());
         }
         self.follow_browser_path(window, path, new_tab)
+    }
+
+    fn open_search_command(
+        &mut self,
+        window: Handle,
+        command: SearchCommand,
+        new_tab: bool,
+    ) -> io::Result<()> {
+        self.browser_focus(window);
+        match command {
+            SearchCommand::Codex => self.open_codex(!new_tab),
+            SearchCommand::Terminal(shell) => {
+                let directory = self.browser_for(window).expect("search tab").base.clone();
+                self.open_search_terminal(shell, directory, new_tab)
+            }
+        }
     }
 
     fn follow_browser_path(
@@ -1258,6 +1395,73 @@ fn response_language(content_type: &str, body: &str) -> Language {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_results_use_themed_scrollbar_and_scroll_to_the_last_page() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerSearchScrollbarTest";
+        setup(class, window_proc)?;
+        chrome::register()?;
+        let window = main_window(class)?;
+        let mut app = App::new(window)?;
+        app.new_browser()?;
+        let group = app.active_group();
+        let view = app.documents[app.active.unwrap()].browser.as_mut().unwrap();
+        let (query, list) = (view.query, view.list);
+        title(query, "report");
+        let (send_results, receive_results) = mpsc::channel();
+        let rows = (0..45)
+            .map(|row| FileRow {
+                path: view.base.join(format!("report-{row}.txt")),
+                directory: false,
+                depth: 0,
+                open: false,
+            })
+            .collect::<Vec<_>>();
+        send_results.send(rows).unwrap();
+        view.search = Some(receive_results);
+        app.complete_browser_search(query);
+        let track = app.search_scrollbar(group);
+        assert!(is_shown(track));
+        let scroll = scrollbar(list, false).unwrap();
+        assert!(scroll.max >= scroll.page as i32);
+        let initial_top = send(list, LB_GETTOPINDEX, 0, 0);
+        assert!(initial_top < scroll.page as isize);
+
+        APP.with_borrow_mut(|slot| *slot = Some(app));
+        let palette = PAINT.get().unwrap();
+        let shade = rendered_pixel(Point { x: 1, y: 1 }, |dc| {
+            send(track, WM_PRINTCLIENT, dc as usize, 4);
+        })?;
+        assert_eq!(shade, palette.panel_rgb);
+        let last = (((bounds(track).bottom - 2) << 16) | 4) as isize;
+        send(track, WM_LBUTTONDOWN, 1, last);
+        send(track, WM_LBUTTONUP, 0, last);
+        assert!(send(list, LB_GETTOPINDEX, 0, 0) > initial_top + 20);
+        let mut app = APP.with_borrow_mut(Option::take).unwrap();
+        app.close_document(app.active.unwrap());
+        assert!(!is_shown(track));
+        unsafe { DestroyWindow(window) };
+        Ok(())
+    }
+
+    #[test]
+    fn new_tab_search_matches_commands_without_matching_paths() {
+        use terminal::Shell;
+        for (query, command) in [
+            ("CoDeX", SearchCommand::Codex),
+            ("power", SearchCommand::Terminal(Shell::PowerShell)),
+            ("pwsh", SearchCommand::Terminal(Shell::PowerShell)),
+            ("cmd", SearchCommand::Terminal(Shell::CommandPrompt)),
+            ("Git Bash", SearchCommand::Terminal(Shell::GitBash)),
+        ] {
+            assert_eq!(command_matches(query).collect::<Vec<_>>(), [command]);
+        }
+        assert_eq!(command_matches("터미널").count(), 3);
+        assert_eq!(command_matches("terminal").count(), 3);
+        assert_eq!(command_matches("").count(), 0);
+        assert_eq!(command_matches("src/codex").count(), 0);
+    }
 
     #[test]
     fn bare_hosts_default_to_https() {

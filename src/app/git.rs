@@ -1215,7 +1215,7 @@ fn diff_output(mut command: Command, differs_is_ok: bool) -> io::Result<String> 
     })
 }
 
-fn git_path() -> io::Result<PathBuf> {
+pub(super) fn git_path() -> io::Result<PathBuf> {
     static GIT_PATH: OnceLock<PathBuf> = OnceLock::new();
     if let Some(path) = GIT_PATH.get() {
         return Ok(path.clone());

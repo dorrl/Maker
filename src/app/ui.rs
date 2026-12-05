@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod scroll_frame;
 
 const WM_NCCALCSIZE: u32 = 0x0083;
 const WM_NCHITTEST: u32 = 0x0084;
@@ -17,7 +18,11 @@ const TEXT_SIZE: usize = 406;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_GETCURSEL: u32 = 0x0147;
 const CB_SETCURSEL: u32 = 0x014e;
+const CB_SETITEMHEIGHT: u32 = 0x0153;
 const CB_GETDROPPEDSTATE: u32 = 0x0157;
+const CBS_DROPDOWNLIST: u32 = 0x0003;
+const CBS_OWNERDRAWFIXED: u32 = 0x0010;
+const CBS_HASSTRINGS: u32 = 0x0200;
 
 thread_local! {
     static PROMPT: Cell<Option<(Handle, usize, usize)>> = const { Cell::new(None) };
@@ -33,6 +38,18 @@ pub(super) fn center_input(control: Handle, border: bool) {
     if control != 0 {
         subclass(control, input_proc, usize::from(border));
     }
+}
+
+fn multiline_input(parent: Handle, value: &str) -> io::Result<Handle> {
+    let control = child(
+        parent,
+        BODY,
+        "EDIT",
+        value,
+        WS_BORDER | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+    )?;
+    scroll_frame::attach(control, false);
+    Ok(control)
 }
 
 const TRACK_POSITION: u32 = 0x0400;
@@ -488,13 +505,7 @@ fn build_text_fields(
         Ok(())
     };
     label("image.text.content", 12)?;
-    let value = child(
-        window,
-        BODY,
-        "EDIT",
-        "",
-        WS_BORDER | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-    )?;
+    let value = multiline_input(window, "")?;
     send(value, 0x00c5, 4096, 0); // EM_SETLIMITTEXT
     put(value, 20, 36, width - px(40), 86);
 
@@ -531,7 +542,16 @@ fn build_text_fields(
         ),
     ] {
         label(key, y + 4)?;
-        let combo = child(window, id, "COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | 3)?; // CBS_DROPDOWNLIST
+        let combo = child(
+            window,
+            id,
+            "COMBOBOX",
+            "",
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
+        )?;
+        send(combo, CB_SETITEMHEIGHT, usize::MAX, px(23) as isize);
+        send(combo, CB_SETITEMHEIGHT, 0, px(23) as isize);
+        preferences::theme_list_choice(combo);
         for choice in choices {
             let text = choice.encode_utf16().chain([0]).collect::<Vec<_>>();
             send(combo, CB_ADDSTRING, 0, text.as_ptr() as isize);
@@ -692,17 +712,17 @@ fn create_prompt(
         } else if let PromptContent::Text { fields, fonts } = &content {
             build_text_fields(window, palette, px, fields, fonts)?;
         } else if let PromptContent::EditText { value, multiline } = &content {
-            let style = if *multiline {
-                ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL
+            let value = value.replace('\n', "\r\n");
+            let body = if *multiline {
+                multiline_input(window, &value)?
             } else {
-                ES_AUTOHSCROLL
+                input(
+                    window,
+                    BODY,
+                    &value,
+                    WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                )?
             };
-            let body = input(
-                window,
-                BODY,
-                &value.replace('\n', "\r\n"),
-                WS_TABSTOP | WS_BORDER | style,
-            )?;
             set_font(body, palette.font);
             send(body, 0x00c5, 32767, 0);
             place(
@@ -892,13 +912,22 @@ extern "system" fn prompt_proc(window: Handle, message: u32, wp: usize, lp: isiz
         WM_DRAWITEM => {
             if let Some(paint) = PAINT.get() {
                 let item = unsafe { &*(lp as *const DrawItem) };
-                dialog_button(
-                    item,
-                    paint,
-                    PROMPT.get().is_some_and(|(_, primary, _)| primary == wp),
-                    paint.chrome,
-                );
+                if matches!(item.id as usize, TEXT_FONT | TEXT_WEIGHT) {
+                    preferences::paint_choice_row(item, paint);
+                } else {
+                    dialog_button(
+                        item,
+                        paint,
+                        PROMPT.get().is_some_and(|(_, primary, _)| primary == wp),
+                        paint.chrome,
+                    );
+                }
                 return 1;
+            }
+        }
+        WM_CTLCOLORLISTBOX => {
+            if let Some(paint) = PAINT.get() {
+                return preferences::choice_colors(wp as Handle, paint);
             }
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
@@ -913,6 +942,64 @@ extern "system" fn prompt_proc(window: Handle, message: u32, wp: usize, lp: isiz
         _ => {}
     }
     unsafe { DefWindowProcW(window, message, wp, lp) }
+}
+
+#[cfg(test)]
+#[test]
+fn image_text_choices_draw_with_prompt_palette() -> io::Result<()> {
+    let _ole = Ole::init()?;
+    let class = "MakerImageTextThemeTest";
+    setup(class, prompt_proc)?;
+    let window = tool_window(class, "Image Text", 0, Point { x: 452, y: 400 })?;
+    let palette = Paint::new(&Settings::load(), 96, window);
+    let previous = PAINT.replace(Some(palette));
+    let result = (|| -> io::Result<()> {
+        let fields = ImageText {
+            value: String::new(),
+            family: "Segoe UI".into(),
+            size: 32,
+            weight: 400,
+        };
+        build_text_fields(
+            window,
+            palette,
+            |value| value,
+            &fields,
+            &[fields.family.clone()],
+        )?;
+        for (id, selected) in [(TEXT_FONT, 0), (TEXT_WEIGHT, 3)] {
+            let choice = dialog_child(window, id);
+            assert_eq!(send(choice, CB_GETCURSEL, 0, 0), selected);
+            assert_eq!(
+                rendered_pixel(Point { x: 2, y: 2 }, |dc| {
+                    send(choice, WM_PRINTCLIENT, dc as usize, 4);
+                })?,
+                palette.control_rgb
+            );
+            assert_eq!(
+                rendered_pixel(Point { x: 2, y: 2 }, |dc| {
+                    let item = DrawItem {
+                        kind: 3,
+                        id: id as u32,
+                        item: selected as u32,
+                        action: 1,
+                        state: 1,
+                        window: choice,
+                        dc,
+                        rect: Rect::from_size(0, 0, 180, 23),
+                        data: 0,
+                    };
+                    send(window, WM_DRAWITEM, id, &item as *const _ as isize);
+                })?,
+                palette.selected_rgb
+            );
+        }
+        Ok(())
+    })();
+    unsafe { DestroyWindow(window) };
+    PAINT.set(previous);
+    palette.release();
+    result
 }
 
 #[cfg(test)]

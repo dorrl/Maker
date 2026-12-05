@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::data_view::markdown;
-use std::{cell::OnceCell, collections::VecDeque, fmt::Write};
+use std::{cell::OnceCell, collections::VecDeque, fmt::Write, rc::Rc};
 
 #[derive(Clone, Copy)]
 pub(super) enum Speaker {
@@ -47,6 +47,8 @@ struct Entry {
     exit: Option<i64>,
     formatted: OnceCell<String>,
     path: Option<PathBuf>,
+    thumbnail: Option<Rc<attachment::Thumbnail>>,
+    sent: bool,
 }
 
 #[derive(Default)]
@@ -66,6 +68,8 @@ impl Transcript {
             exit: None,
             formatted: OnceCell::new(),
             path: None,
+            thumbnail: None,
+            sent: false,
         });
         self.append(id, text);
         id
@@ -161,12 +165,24 @@ impl Transcript {
             .filter_map(|entry| entry.path.as_deref())
     }
 
-    pub fn local_file(&mut self, path: &Path, body: &str) {
+    pub fn local_file(&mut self, path: &Path, body: &str, sent: bool) {
+        self.file_with_thumbnail(path, body, attachment::Thumbnail::read(path), sent);
+    }
+
+    pub fn file_with_thumbnail(
+        &mut self,
+        path: &Path,
+        body: &str,
+        thumbnail: Option<Rc<attachment::Thumbnail>>,
+        sent: bool,
+    ) {
         let id = self.file(&file_name(path), body, Language::from_path(path));
         if path.is_absolute()
             && let Some(entry) = self.by_id(id)
         {
             entry.path = Some(path.to_path_buf());
+            entry.thumbnail = thumbnail;
+            entry.sent = sent;
         }
     }
 
@@ -228,10 +244,15 @@ impl Transcript {
         }
     }
 
-    pub fn rtf(&self, palette: Paint, width: i32, work_details: bool) -> String {
+    pub fn rtf(
+        &self,
+        palette: Paint,
+        width: i32,
+        work_details: bool,
+    ) -> (String, Vec<preview::Picture>) {
         let mut document = markdown::document(palette);
-        let bubble_edge = (width * 1440 / palette.dpi - 310).max(400);
-        let bubble_inset = (bubble_edge / 10).min(270);
+        let mut pictures = Vec::new();
+        let bubble_limit = (width * 1440 / palette.dpi * 86 / 100).max(440);
         let mut in_work = false;
         let columns =
             ((width - 22 * palette.dpi / 96) / (7 * palette.dpi / 96).max(1)).max(14) as usize;
@@ -247,20 +268,43 @@ impl Transcript {
                 format_work_row(&mut document, entry, columns);
                 continue;
             }
-            let body = entry.formatted.get_or_init(|| format_entry(entry));
-            if matches!(entry.speaker, Speaker::User) {
+            if let (Some(path), Some(thumbnail)) = (&entry.path, &entry.thumbnail) {
+                let picture =
+                    preview::Picture::new(path, thumbnail.clone(), width, palette.dpi, entry.sent);
+                let height = (picture.height() * 1440 + palette.dpi - 1) / palette.dpi;
+                let alignment = if entry.sent { r"\qr\ri180" } else { r"\li130" };
                 let _ = write!(
                     document,
-                    r"{{\pard\sa80\fs8\par}}{{\trowd\trleft{bubble_inset}\trgaph135\clbrdrt\brdrs\brdrw10\brdrcf4\clbrdrl\brdrs\brdrw10\brdrcf4\clbrdrb\brdrs\brdrw10\brdrcf4\clbrdrr\brdrs\brdrw10\brdrcf4\clcbpat4\cellx{bubble_edge}\pard\intbl\f0\fs22\cf1\sb90\sa90 "
+                    r"{{\pard{alignment}\sb75\sa75\sl-{height}\slmult0\fs2 \u8291?\u8292?\par}}"
+                );
+                pictures.push(picture);
+                continue;
+            }
+            let body = entry.formatted.get_or_init(|| format_entry(entry));
+            if matches!(entry.speaker, Speaker::User) {
+                let natural_width = entry
+                    .text
+                    .lines()
+                    .map(|line| {
+                        line.chars()
+                            .map(|ch| if ch.is_ascii() { 105 } else { 195 })
+                            .sum::<i32>()
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let bubble_width = (natural_width + 350).clamp(440, bubble_limit);
+                let _ = write!(
+                    document,
+                    r"{{\pard\sa45\fs2\par}}{{\trowd\trqr\trgaph155\clbrdrt\brdrs\brdrw10\brdrcf4\clbrdrl\brdrs\brdrw10\brdrcf4\clbrdrb\brdrs\brdrw10\brdrcf4\clbrdrr\brdrs\brdrw10\brdrcf4\clcbpat4\cellx{bubble_width}\pard\intbl\f0\fs20\cf1\sb45\sa45 "
                 );
                 document.push_str(body);
-                document.push_str(r"\cell\row}{\pard\fs8\sa60\par}");
+                document.push_str(r"\cell\row}{\pard\fs2\sa60\par}");
             } else {
                 document.push_str(body);
             }
         }
         document.push('}');
-        document
+        (document, pictures)
     }
 }
 

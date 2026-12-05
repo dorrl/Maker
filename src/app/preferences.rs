@@ -12,6 +12,12 @@ const CLOSE: i32 = 8;
 const LANGUAGE_ROW: i32 = 9;
 const VOLUME_ENTRY: i32 = 10;
 const VOLUME_SLIDER: i32 = 11;
+const IMPORT_THEME: i32 = 12;
+const OPEN_THEMES: i32 = 13;
+const THEME_ACTION_TOP: i32 = 209;
+const VOLUME_TOP: i32 = 538;
+const ACTION_TOP: i32 = 604;
+const WINDOW_HEIGHT: i32 = 678;
 const VOLUME: ui::SliderRange = ui::SliderRange {
     min: 0,
     max: 100,
@@ -26,10 +32,7 @@ const SET_EDIT_SELECTION: u32 = 0x0142;
 const CBN_EDITCHANGE: usize = 5;
 const CBN_DROPDOWN: usize = 7;
 const SELECT_ONLY: usize = 0;
-const DROPDOWN_LIST: usize = 1;
 const FONT_CHOICE: usize = 2;
-const FONT_LIST: usize = 3;
-const REPAINT_FONT_FRAME: u32 = 0x8000;
 const GET_CHECK: u32 = 0x00f0;
 const SET_CHECK: u32 = 0x00f1;
 const AUTO_CHECKBOX: u32 = 0x0003;
@@ -38,16 +41,17 @@ thread_local! {
     static FONT_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static CHANGING_FONT_CHOICES: Cell<bool> = const { Cell::new(false) };
     static DISPLAYED_VOLUME: Cell<u32> = const { Cell::new(100) };
+    static THEME_FILES: RefCell<Vec<crate::theme::ThemeFile>> = const { RefCell::new(Vec::new()) };
 }
 
 const ROWS: [(i32, i32, &str); 7] = [
     (LANGUAGE_ROW, 131, "settings.language"),
     (THEME_ROW, 170, "settings.theme"),
-    (SIDEBAR_ROW, 209, "settings.sidebar"),
-    (FONT_ROW, 297, "settings.font"),
-    (SIZE_ROW, 336, "settings.size"),
-    (WRAP_ROW, 375, "settings.wrap"),
-    (INDENT_ROW, 414, "settings.indent"),
+    (SIDEBAR_ROW, 247, "settings.sidebar"),
+    (FONT_ROW, 335, "settings.font"),
+    (SIZE_ROW, 374, "settings.size"),
+    (WRAP_ROW, 413, "settings.wrap"),
+    (INDENT_ROW, 452, "settings.indent"),
 ];
 
 pub(super) fn register() -> io::Result<()> {
@@ -82,6 +86,8 @@ pub(super) fn keyboard(window: Handle, key: i32) -> bool {
     }
     let command = if key == 0x1b || id == CLOSE {
         CLOSE
+    } else if matches!(id, IMPORT_THEME | OPEN_THEMES) {
+        id
     } else {
         APPLY
     };
@@ -114,9 +120,9 @@ fn paint_settings(dc: Handle, area: Rect, paint: Paint) {
         false,
     );
     for (top, height, key) in [
-        (95, 154, "settings.appearance"),
-        (261, 190, "settings.editor"),
-        (463, 77, "settings.audio"),
+        (95, 192, "settings.appearance"),
+        (299, 190, "settings.editor"),
+        (501, 77, "settings.audio"),
     ] {
         fill_rounded(dc, rect(24, top, 515, height), px(5), paint.border_rgb);
         fill_rounded(
@@ -146,7 +152,7 @@ fn paint_settings(dc: Handle, area: Rect, paint: Paint) {
     }
     draw_label(
         dc,
-        rect(42, 500, 217, 27),
+        rect(42, VOLUME_TOP, 217, 27),
         i18n::text("settings.playback_volume"),
         paint.font,
         paint.foreground,
@@ -154,13 +160,13 @@ fn paint_settings(dc: Handle, area: Rect, paint: Paint) {
     );
     draw_label(
         dc,
-        rect(509, 500, 18, 27),
+        rect(509, VOLUME_TOP, 18, 27),
         "%",
         paint.font,
         paint.muted,
         false,
     );
-    fill(dc, rect(24, 553, 515, 1), paint.border);
+    fill(dc, rect(24, ACTION_TOP - 13, 515, 1), paint.border);
 }
 
 fn combo_label(window: Handle, index: usize) -> String {
@@ -234,37 +240,6 @@ fn paint_choice(window: Handle, dc: Handle, rect: Rect, paint: Paint, editable: 
     );
 }
 
-fn paint_font_list_frame(window: Handle, paint: Paint) -> bool {
-    paint_window_frame_with_scroll(window, paint.border, |dc, rect| {
-        if rect.width() < 3 || rect.height() < 3 {
-            return;
-        }
-        fill(dc, rect, paint.menu);
-        let step = rect.width().min(rect.height() / 3);
-        let center = (rect.left + rect.right) / 2;
-        for (y, direction) in [(rect.top + step / 2, -1.0), (rect.bottom - step / 2, 1.0)] {
-            chrome::chevron(dc, Point { x: center, y }, step / 4, direction, paint.muted);
-        }
-        if let Some((start, length)) = chrome::vertical_thumb(
-            window,
-            rect.height() - step * 2,
-            (18 * paint.dpi / 96).max(1),
-        ) {
-            let inset = (rect.width() / 3).max(1);
-            fill(
-                dc,
-                Rect::from_size(
-                    rect.left + inset,
-                    rect.top + step + start,
-                    rect.width() - inset * 2,
-                    length,
-                ),
-                paint.thumb,
-            );
-        }
-    })
-}
-
 extern "system" fn choice_proc(
     window: Handle,
     message: u32,
@@ -273,75 +248,87 @@ extern "system" fn choice_proc(
     _id: usize,
     kind: usize,
 ) -> isize {
-    let field = matches!(kind, SELECT_ONLY | FONT_CHOICE);
     let editable = kind == FONT_CHOICE;
+    if ui::scroll_frame::combo_input(window, message, wp, lp) {
+        return 0;
+    }
     if let Some(paint) = PAINT.get() {
-        if kind == FONT_LIST && message == REPAINT_FONT_FRAME {
-            if unsafe { IsWindowVisible(window) } != 0 {
-                paint_font_list_frame(window, paint);
-            }
+        if message == WM_NCPAINT && paint_window_frame(window, paint.border) {
             return 0;
         }
-        if message == WM_NCPAINT {
-            let painted = if kind == FONT_LIST {
-                paint_font_list_frame(window, paint)
-            } else {
-                paint_window_frame(window, paint.border)
-            };
-            if painted {
+        match message {
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                buffered_paint(window, |dc, rect| {
+                    paint_choice(window, dc, rect, paint, editable)
+                });
                 return 0;
             }
-        }
-        if field {
-            match message {
-                WM_ERASEBKGND => return 1,
-                WM_PAINT => {
-                    buffered_paint(window, |dc, rect| {
-                        paint_choice(window, dc, rect, paint, editable)
-                    });
-                    return 0;
-                }
-                WM_PRINTCLIENT => {
-                    paint_choice(window, wp as Handle, bounds(window), paint, editable);
-                    return 0;
-                }
-                WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX if editable => {
-                    return choice_colors(wp as Handle, paint);
-                }
-                _ => {}
+            WM_PRINTCLIENT => {
+                paint_choice(window, wp as Handle, bounds(window), paint, editable);
+                return 0;
             }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX if editable => {
+                return choice_colors(wp as Handle, paint);
+            }
+            _ => {}
         }
     }
     let result = unsafe { DefSubclassProc(window, message, wp, lp) };
-    if kind == FONT_LIST
-        && matches!(
-            message,
-            WM_PAINT
-                | WM_SHOWWINDOW
-                | WM_NCMOUSEMOVE
-                | WM_NCLBUTTONDOWN
-                | WM_LBUTTONUP
-                | WM_VSCROLL
-                | WM_MOUSEWHEEL
-                | WM_KEYDOWN
-        )
-        && unsafe { IsWindowVisible(window) } != 0
-        && let Some(paint) = PAINT.get()
+    if matches!(message, SHOW_DROPDOWN | WM_LBUTTONDOWN | WM_KEYDOWN)
+        && send(window, DROPDOWN_OPEN, 0, 0) != 0
     {
-        paint_font_list_frame(window, paint);
+        send(combo_info(window).list, ui::scroll_frame::REPAINT, 0, 0);
     }
-    if field
-        && matches!(
-            message,
-            WM_SETFOCUS | WM_KILLFOCUS | SHOW_DROPDOWN | SET_SELECTION
-        )
-    {
+    if matches!(
+        message,
+        WM_SETFOCUS | WM_KILLFOCUS | SHOW_DROPDOWN | SET_SELECTION
+    ) {
         repaint(window);
     }
     result
 }
 
-fn choice_colors(dc: Handle, paint: Paint) -> Handle {
+pub(super) fn theme_list_choice(window: Handle) {
+    subclass(window, choice_proc, SELECT_ONLY);
+    ui::scroll_frame::attach(combo_info(window).list, true);
+}
+
+pub(super) fn paint_choice_row(item: &DrawItem, paint: Paint) {
+    if item.state & 0x1000 != 0 {
+        // ODS_COMBOBOXEDIT: the closed field draws its own text and arrow.
+        repaint(item.window);
+        return;
+    }
+    let selected = item.state & 1 != 0;
+    fill(
+        item.dc,
+        item.rect,
+        if selected {
+            paint.selected
+        } else {
+            paint.control
+        },
+    );
+    let rect = Rect {
+        left: item.rect.left + 7 * paint.dpi / 96,
+        ..item.rect
+    };
+    draw_label(
+        item.dc,
+        rect,
+        &combo_label(item.window, item.item as usize),
+        paint.font,
+        if selected {
+            paint.accent
+        } else {
+            paint.foreground
+        },
+        false,
+    );
+}
+
+pub(super) fn choice_colors(dc: Handle, paint: Paint) -> Handle {
     unsafe {
         SetTextColor(dc, paint.foreground);
         SetBkColor(dc, paint.control_rgb);
@@ -423,40 +410,16 @@ extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize)
             if let Some(paint) = PAINT.get() {
                 let item = unsafe { &*(lp as *const DrawItem) };
                 let id = item.id as i32;
-                let button = matches!(id, APPLY | CLOSE);
-                if !button && item.state & 0x1000 != 0 {
-                    // ODS_COMBOBOXEDIT
-                    repaint(item.window);
-                    return 1;
-                }
-                let selected = item.state & 1 != 0;
-                let base = if selected || id == APPLY {
-                    paint.selected_rgb
-                } else {
-                    paint.control_rgb
-                };
-                if button {
-                    ui::dialog_button(item, paint, id == APPLY, paint.background);
-                    return 1;
-                }
-                fill_color(item.dc, item.rect, base);
-                let rect = Rect {
-                    left: item.rect.left + 7 * paint.dpi / 96,
-                    ..item.rect
-                };
-                let value = combo_label(item.window, item.item as usize);
-                draw_label(
-                    item.dc,
-                    rect,
-                    &value,
-                    paint.font,
-                    if id == APPLY || selected {
-                        paint.accent
+                if matches!(id, APPLY | CLOSE | IMPORT_THEME | OPEN_THEMES) {
+                    let background = if matches!(id, IMPORT_THEME | OPEN_THEMES) {
+                        paint.panel
                     } else {
-                        paint.foreground
-                    },
-                    false,
-                );
+                        paint.background
+                    };
+                    ui::dialog_button(item, paint, id == APPLY, background);
+                } else {
+                    paint_choice_row(item, paint);
+                }
             }
             return 1;
         }
@@ -471,6 +434,21 @@ extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize)
         }
         WM_COMMAND if wp & 0xffff == VOLUME_ENTRY as usize && wp >> 16 == EN_CHANGE as usize => {
             VOLUME.sync_from_input(lp, field(window, VOLUME_SLIDER));
+            return 0;
+        }
+        WM_COMMAND if matches!(wp as i32, IMPORT_THEME | OPEN_THEMES) => {
+            let result = if wp as i32 == IMPORT_THEME {
+                with_app(|app| app.import_theme(window)).unwrap_or(Ok(()))
+            } else {
+                (|| {
+                    let folder = crate::theme::directory()?;
+                    fs::create_dir_all(&folder)?;
+                    shell_open(window, folder.as_os_str())
+                })()
+            };
+            if let Err(error) = result {
+                report_error(window, &error.to_string());
+            }
             return 0;
         }
         WM_COMMAND if wp & 0xffff == APPLY as usize => {
@@ -504,6 +482,7 @@ extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize)
         }
         WM_DESTROY => {
             FONT_NAMES.with_borrow_mut(|names| *names = Vec::new());
+            THEME_FILES.with_borrow_mut(Vec::clear);
             with_app(|app| {
                 if app.preferences_window == window {
                     app.preferences_window = 0;
@@ -569,8 +548,7 @@ fn update_font_choices(control: Handle, value: &str, filtering: bool) {
     }
     title(info.edit, value);
     send(control, SET_EDIT_SELECTION, 0, caret);
-    // The combo box may issue a native scrollbar paint while opening its popup.
-    unsafe { PostMessageW(info.list, REPAINT_FONT_FRAME, 0, 0) };
+    unsafe { PostMessageW(info.list, ui::scroll_frame::REPAINT, 0, 0) };
     repaint(control);
     CHANGING_FONT_CHOICES.set(false);
 }
@@ -585,12 +563,19 @@ impl App {
             self.window,
             Point {
                 x: self.px(572),
-                y: self.px(640),
+                y: self.px(WINDOW_HEIGHT),
             },
         )?;
         let result = (|| {
             self.build_preferences(window)?;
             self.refresh_preferences(window);
+            let actions = [IMPORT_THEME, OPEN_THEMES].map(|id| field(window, id));
+            assert!(actions.iter().all(|&button| is_shown(button)));
+            let buttons = actions.map(|button| relative_rect(button, window));
+            assert!(buttons[0].right < buttons[1].left);
+            let theme = relative_rect(field(window, THEME_ROW), window);
+            let sidebar = relative_rect(field(window, SIDEBAR_ROW), window);
+            assert!(theme.bottom < buttons[0].top && buttons[0].bottom < sidebar.top);
             let wrap = field(window, WRAP_ROW);
             let checked = usize::from(self.settings.wrap);
             assert_eq!(send(wrap, GET_CHECK, 0, 0), checked as isize);
@@ -634,7 +619,7 @@ impl App {
             self.window,
             Point {
                 x: self.px(572),
-                y: self.px(640),
+                y: self.px(WINDOW_HEIGHT),
             },
         )?;
         if let Err(error) = self.build_preferences(window) {
@@ -671,6 +656,16 @@ impl App {
             Ok::<_, io::Error>(control)
         };
         for (id, y, _) in ROWS {
+            if id == SIDEBAR_ROW {
+                for (action, x, width) in [(IMPORT_THEME, 252, 132), (OPEN_THEMES, 392, 130)] {
+                    add(
+                        action,
+                        "BUTTON",
+                        BS_OWNERDRAW,
+                        Rect::from_size(x, THEME_ACTION_TOP, width, 28),
+                    )?;
+                }
+            }
             if id == SIZE_ROW {
                 let control = add(
                     id,
@@ -702,13 +697,7 @@ impl App {
                     if editable { FONT_CHOICE } else { SELECT_ONLY },
                 );
                 let info = combo_info(control);
-                if info.list != 0 {
-                    subclass(
-                        info.list,
-                        choice_proc,
-                        if editable { FONT_LIST } else { DROPDOWN_LIST },
-                    );
-                }
+                ui::scroll_frame::attach(info.list, true);
                 if editable {
                     send(control, 0x0141, 31, 0); // CB_LIMITTEXT
                     ui::center_input(info.edit, false);
@@ -722,26 +711,32 @@ impl App {
             f64::from(Settings::playback_volume()),
             ui::SliderBackground::Panel,
         )?;
-        place(track, self.px(284), self.px(500), self.px(157), self.px(27));
+        place(
+            track,
+            self.px(284),
+            self.px(VOLUME_TOP),
+            self.px(157),
+            self.px(27),
+        );
         show(track, true);
         let input = add(
             VOLUME_ENTRY,
             "EDIT",
             WS_BORDER | ES_AUTOHSCROLL | 1,
-            Rect::from_size(449, 500, 53, 27),
+            Rect::from_size(449, VOLUME_TOP, 53, 27),
         )?;
         send(input, 0x00c5, 3, 0); // EM_SETLIMITTEXT
         add(
             CLOSE,
             "BUTTON",
             BS_OWNERDRAW,
-            Rect::from_size(328, 566, 90, 29),
+            Rect::from_size(328, ACTION_TOP, 90, 29),
         )?;
         add(
             APPLY,
             "BUTTON",
             BS_OWNERDRAW,
-            Rect::from_size(432, 566, 90, 29),
+            Rect::from_size(432, ACTION_TOP, 90, 29),
         )?;
         Ok(())
     }
@@ -761,6 +756,14 @@ impl App {
         VOLUME.sync_from_input(input, track);
         title(field(window, APPLY), i18n::text("settings.apply"));
         title(field(window, CLOSE), i18n::text("settings.close"));
+        title(
+            field(window, IMPORT_THEME),
+            i18n::text("settings.import_theme"),
+        );
+        title(
+            field(window, OPEN_THEMES),
+            i18n::text("settings.open_themes"),
+        );
         set_combo(
             field(window, LANGUAGE_ROW),
             &[
@@ -769,12 +772,7 @@ impl App {
             ],
             usize::from(self.settings.locale == i18n::Locale::English),
         );
-        let themes = Theme::ALL.map(|theme| i18n::text(theme.label_key()));
-        let current = Theme::ALL
-            .iter()
-            .position(|&theme| theme == self.settings.theme)
-            .unwrap_or(0);
-        set_combo(field(window, THEME_ROW), &themes, current);
+        self.refresh_theme_choices(window);
         let wrap = field(window, WRAP_ROW);
         title(wrap, i18n::text("settings.wrap"));
         send(wrap, SET_CHECK, usize::from(self.settings.wrap), 0);
@@ -790,6 +788,35 @@ impl App {
             .chain(spaces.iter().map(String::as_str))
             .collect();
         set_combo(field(window, INDENT_ROW), &choices, self.settings.spaces);
+        self.style_preferences(window);
+    }
+
+    fn refresh_theme_choices(&self, window: Handle) {
+        let files = crate::theme::files();
+        let current = self.settings.theme_file.as_ref().and_then(|filename| {
+            files
+                .iter()
+                .position(|file| file.filename.eq_ignore_ascii_case(filename))
+        });
+        let selected = current.map_or_else(
+            || {
+                Theme::ALL
+                    .iter()
+                    .position(|&theme| theme == self.settings.theme)
+                    .unwrap_or(0)
+            },
+            |index| Theme::ALL.len() + index,
+        );
+        let labels: Vec<_> = Theme::ALL
+            .into_iter()
+            .map(|theme| i18n::text(theme.label_key()))
+            .chain(files.iter().map(crate::theme::ThemeFile::label))
+            .collect();
+        set_combo(field(window, THEME_ROW), &labels, selected);
+        THEME_FILES.replace(files);
+    }
+
+    fn style_preferences(&self, window: Handle) {
         if let Some(paint) = PAINT.get() {
             title_theme(
                 window,
@@ -797,12 +824,30 @@ impl App {
                 paint.chrome_rgb,
                 paint.foreground,
             );
-            for id in THEME_ROW..=VOLUME_SLIDER {
+            for id in THEME_ROW..=OPEN_THEMES {
                 set_font(field(window, id), paint.font);
                 repaint(field(window, id));
             }
         }
         repaint(window);
+    }
+
+    fn import_theme(&mut self, window: Handle) -> io::Result<()> {
+        let folder = crate::theme::directory()?;
+        let Some(path) = select_file_dialog(window, &folder, i18n::text("settings.theme_filter"))?
+        else {
+            return Ok(());
+        };
+        let file = crate::theme::import(&folder, &path)?;
+        let mut settings = self.settings.clone();
+        settings.theme = file.base;
+        settings.theme_file = Some(file.filename);
+        settings.save()?;
+        self.settings = settings;
+        self.apply_preferences();
+        self.refresh_theme_choices(window);
+        self.style_preferences(window);
+        Ok(())
     }
 
     fn save_preferences(&mut self, window: Handle) -> io::Result<()> {
@@ -830,10 +875,18 @@ impl App {
         };
         settings.font = font.to_owned();
         settings.points = size;
-        settings.theme = Theme::ALL
-            .get(selected(THEME_ROW).max(0) as usize)
-            .copied()
-            .unwrap_or_default();
+        let theme = selected(THEME_ROW).max(0) as usize;
+        if let Some(&builtin) = Theme::ALL.get(theme) {
+            settings.theme = builtin;
+            settings.theme_file = None;
+        } else {
+            THEME_FILES.with_borrow(|files| {
+                if let Some(file) = files.get(theme - Theme::ALL.len()) {
+                    settings.theme = file.base;
+                    settings.theme_file = Some(file.filename.clone());
+                }
+            });
+        }
         settings.wrap = send(field(window, WRAP_ROW), GET_CHECK, 0, 0) == 1;
         settings.spaces = selected(INDENT_ROW).clamp(0, 8) as usize;
         settings.sidebar_right = selected(SIDEBAR_ROW) == 1;

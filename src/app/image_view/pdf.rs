@@ -154,6 +154,24 @@ impl Document {
             .map(|object| object.id)
     }
 
+    pub fn hit_near(&self, (x, y): Position, (sx, sy): Position) -> Option<usize> {
+        self.hit((x, y)).or_else(|| {
+            let limit = f64::from(super::OBJECT_PICK_RADIUS);
+            self.objects
+                .iter()
+                .rev()
+                .filter_map(|object| {
+                    let bounds = object.bounds;
+                    let dx = (x - x.clamp(bounds.low.0, bounds.high.0)) * sx;
+                    let dy = (y - y.clamp(bounds.low.1, bounds.high.1)) * sy;
+                    let distance = dx * dx + dy * dy;
+                    (distance <= limit * limit).then_some((object.id, distance))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+        })
+    }
+
     pub fn is_text(&self, id: usize) -> bool {
         self.objects
             .iter()

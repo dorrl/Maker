@@ -389,9 +389,5 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             pixmap.stroke_path(&path, &ink, &stroke, transform, None);
         }
     }
-    let mut pixels = pixmap.take();
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    AlphaBitmap::new(size, size, &pixels).ok()
+    AlphaBitmap::from_pixmap(pixmap).ok()
 }

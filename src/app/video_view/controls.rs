@@ -164,6 +164,36 @@ pub(super) extern "system" fn surface_proc(
     unsafe { DefWindowProcW(window, message, wp, lp) }
 }
 
+pub(super) extern "system" fn renderer_proc(
+    window: Handle,
+    message: u32,
+    wp: usize,
+    lp: isize,
+) -> isize {
+    match message {
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            paint_client(window, |dc, area| {
+                let rendered = with_app(|app| {
+                    app.video_index(unsafe { GetParent(window) })
+                        .and_then(|index| app.documents[index].video.as_ref())
+                        .and_then(|view| view.media.as_ref())
+                        .is_some_and(|media| unsafe {
+                            media.engine.UpdateVideoStream(None, None, None).is_ok()
+                        })
+                });
+                if rendered != Some(true) {
+                    fill_color(dc, area, BLACK);
+                }
+            });
+            return 0;
+        }
+        WM_LBUTTONDOWN => return send(unsafe { GetParent(window) }, message, wp, lp),
+        _ => {}
+    }
+    unsafe { DefWindowProcW(window, message, wp, lp) }
+}
+
 pub(super) extern "system" fn timeline_proc(
     window: Handle,
     message: u32,

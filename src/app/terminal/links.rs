@@ -226,6 +226,16 @@ pub(in crate::app) fn file_url(value: &str) -> Option<PathBuf> {
     }
     let (host, path) = value[7..].split_once('/')?;
     let path = path.split(['?', '#']).next()?;
+    let path = decode_url_path(path)?.replace('/', "\\");
+    let path = if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        PathBuf::from(path)
+    } else {
+        PathBuf::from(format!(r"\\{host}\{path}"))
+    };
+    (path.is_absolute() && explicit(&path, path.to_str()?)).then_some(path)
+}
+
+pub(in crate::app) fn decode_url_path(path: &str) -> Option<String> {
     let mut decoded = Vec::new();
     let mut bytes = path.bytes();
     while let Some(byte) = bytes.next() {
@@ -237,19 +247,10 @@ pub(in crate::app) fn file_url(value: &str) -> Option<PathBuf> {
         }
     }
     let decoded = String::from_utf8(decoded).ok()?;
-    if decoded.chars().any(char::is_control) {
-        return None;
-    }
-    let path = decoded.replace('/', "\\");
-    let path = if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
-        PathBuf::from(path)
-    } else {
-        PathBuf::from(format!(r"\\{host}\{path}"))
-    };
-    (path.is_absolute() && explicit(&path, path.to_str()?)).then_some(path)
+    (!decoded.chars().any(char::is_control)).then_some(decoded)
 }
 
-fn source_position(value: &str) -> (&str, Option<(usize, usize)>) {
+pub(in crate::app) fn source_position(value: &str) -> (&str, Option<(usize, usize)>) {
     if let Some((start, numbers)) = value
         .strip_suffix(')')
         .and_then(|value| value.rsplit_once('('))

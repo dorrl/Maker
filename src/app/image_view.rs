@@ -22,6 +22,7 @@ const SVG_MAX_RENDER_SIDE: f64 = 2048.0;
 const RASTER_OVERVIEW_SIDE: u32 = 1024;
 const TILE_MARGIN: i32 = 96;
 const SVG_SOURCE_LIMIT: usize = 8 * 1024 * 1024;
+const OBJECT_PICK_RADIUS: u32 = 5;
 
 pub(super) fn is_svg(path: &Path) -> bool {
     path.extension()

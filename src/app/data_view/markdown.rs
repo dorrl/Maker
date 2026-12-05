@@ -1,6 +1,144 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::fmt::Write;
+
+const LINK_PREFIX: &str = "maker-file:";
+pub(in crate::app) const EN_LINK: u32 = 0x070b;
+pub(in crate::app) const ENM_LINK: isize = 0x0400_0000;
+
+#[repr(C, packed(4))]
+pub(in crate::app) struct LinkNotice {
+    pub header: Notify,
+    pub message: u32,
+    _wparam: usize,
+    _lparam: isize,
+    range: Selection,
+}
+
+impl LinkNotice {
+    fn destination(&self) -> Option<String> {
+        let text = editor_raw_utf16(self.header.window);
+        let raw = text.get(self.range.start as usize..self.range.end as usize)?;
+        let raw = String::from_utf16(raw).ok()?;
+        let encoded = raw.trim_matches('"').strip_prefix(LINK_PREFIX)?;
+        String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()
+    }
+}
+
+impl App {
+    pub(in crate::app) fn markdown_link(&mut self, link: &LinkNotice) -> bool {
+        let source = link.header.window;
+        let message = link.message;
+        if !matches!(message, WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_SETCURSOR) {
+            return false;
+        }
+        let Some(index) = self.documents.iter().position(|doc| {
+            doc.codex
+                .as_ref()
+                .is_some_and(|tab| tab.transcript_window() == source)
+                || doc.data_mode() == ViewMode::Markdown
+                    && !doc.response
+                    && doc.data_view.as_ref().and_then(View::pretty_editor) == Some(source)
+        }) else {
+            return false;
+        };
+        if message == WM_SETCURSOR {
+            cursor(32649); // IDC_HAND
+            return true;
+        }
+        let Some((path, position)) = link.destination().as_deref().and_then(local_target) else {
+            return false;
+        };
+        let doc = &self.documents[index];
+        let in_chat = doc.codex.is_some();
+        let path = if path.is_absolute() {
+            path
+        } else {
+            let base = doc
+                .codex
+                .as_ref()
+                .map(codex::Tab::root)
+                .or_else(|| doc.path.as_deref().and_then(Path::parent))
+                .or(self.root.as_deref());
+            let Some(base) = base else {
+                return true;
+            };
+            base.join(path)
+        };
+        let executable = file_actions::executable(&path);
+        if executable != (message == WM_LBUTTONDBLCLK) {
+            return true;
+        }
+        let result = if in_chat && !executable && position.is_none() && path.is_file() {
+            self.open_codex_file(index, &path)
+        } else {
+            if in_chat {
+                self.focus_editor_beside_codex(index);
+            } else if self.active != Some(index) {
+                self.activate(index, false);
+            }
+            if executable {
+                self.run_executable(&path)
+            } else {
+                self.open_linked_file(&path, position)
+            }
+        };
+        if let Err(error) = result {
+            self.show_error(error);
+        }
+        true
+    }
+}
+
+pub(in crate::app) fn enable_links(window: Handle) {
+    const EM_SETEDITSTYLE: u32 = 0x0400 + 204;
+    const SES_NOFOCUSLINKNOTIFY: usize = 32;
+    send(
+        window,
+        EM_SETEDITSTYLE,
+        SES_NOFOCUSLINKNOTIFY,
+        SES_NOFOCUSLINKNOTIFY as isize,
+    );
+}
+
+pub(in crate::app) fn local_target(url: &str) -> Option<(PathBuf, Option<(usize, usize)>)> {
+    let (url, fragment) = url.split_once('#').unwrap_or((url, ""));
+    let line = fragment
+        .strip_prefix('L')
+        .and_then(|value| value.split('-').next()?.parse::<usize>().ok())
+        .filter(|&line| line > 0)
+        .map(|line| (line, 1));
+    if let Some(path) = terminal::file_url(url) {
+        return Some((path, line));
+    }
+    let path = terminal::decode_url_path(url)?;
+    let (path, position) = terminal::source_position(&path);
+    let path = path
+        .strip_prefix('/')
+        .filter(|path| Path::new(path).is_absolute())
+        .unwrap_or(path);
+    let absolute = Path::new(path).is_absolute();
+    let without_drive = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let tail = if absolute && without_drive.as_bytes().get(1) == Some(&b':') {
+        &without_drive[2..]
+    } else {
+        without_drive
+    };
+    let local = Path::new(path);
+    if path.is_empty()
+        || tail.contains([':', '*', '?', '<', '>', '|', '"'])
+        || !absolute
+            && (local.has_root()
+                || matches!(
+                    local.components().next(),
+                    Some(std::path::Component::Prefix(_))
+                ))
+    {
+        return None;
+    }
+    Some((local.to_path_buf(), line.or(position)))
+}
 
 pub(in crate::app) struct Preview(String);
 
@@ -84,6 +222,7 @@ struct Renderer {
     paragraph: bool,
     color_code: bool,
     code_language: Option<Language>,
+    file_link: bool,
 }
 
 impl Renderer {
@@ -151,7 +290,17 @@ impl Renderer {
                 Tag::Emphasis => self.body.push_str(r"{\i "),
                 Tag::Strong => self.body.push_str(r"{\b "),
                 Tag::Strikethrough => self.body.push_str(r"{\strike "),
-                Tag::Link { .. } => self.body.push_str(r"{\ul\cf2 "),
+                Tag::Link { dest_url, .. } => {
+                    self.file_link = local_target(&dest_url).is_some();
+                    if self.file_link {
+                        let encoded = URL_SAFE_NO_PAD.encode(dest_url.as_bytes());
+                        let _ = write!(
+                            self.body,
+                            r#"{{\field{{\*\fldinst HYPERLINK "{LINK_PREFIX}{encoded}"}}{{\fldrslt "#
+                        );
+                    }
+                    self.body.push_str(r"{\ul\cf2 ");
+                }
                 Tag::Image { .. } => self.body.push_str(r"{\i\cf5 ["),
                 _ => {}
             },
@@ -169,8 +318,14 @@ impl Renderer {
                 TagEnd::List(_) => {
                     self.lists.pop();
                 }
-                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link => {
+                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                     self.body.push('}');
+                }
+                TagEnd::Link => {
+                    self.body.push('}');
+                    if std::mem::take(&mut self.file_link) {
+                        self.body.push_str("}}");
+                    }
                 }
                 TagEnd::Image => self.body.push_str("]}"),
                 _ => {}

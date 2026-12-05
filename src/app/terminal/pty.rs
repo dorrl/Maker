@@ -62,6 +62,41 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Git for Windows with MSYS process access"]
+    fn git_bash_receives_input_in_its_own_working_directory() -> io::Result<()> {
+        let name = format!("maker-git-bash-{}", std::process::id());
+        let directory = std::env::temp_dir().join(&name);
+        std::fs::create_dir_all(&directory)?;
+        let result = (|| {
+            let session =
+                Session::start(Shell::GitBash, directory.clone(), Size::new(100, 25), None)?;
+            assert!(session.send(b"printf 'MAKER_BASH:%s\\n' \"${PWD##*/}\"\r".to_vec()));
+            assert!(session.send(b"exit 7\r".to_vec()));
+            let mut output = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                match session
+                    .output
+                    .recv_timeout(remaining)
+                    .map_err(io::Error::other)?
+                {
+                    Event::Data(bytes) => output.extend(bytes),
+                    Event::Error(error) => return Err(io::Error::other(error)),
+                    Event::Exit(code) => {
+                        let output = String::from_utf8_lossy(&output);
+                        assert_eq!(code, 7, "{output:?}");
+                        assert!(output.contains(&format!("MAKER_BASH:{name}")), "{output:?}");
+                        return Ok(());
+                    }
+                }
+            }
+        })();
+        std::fs::remove_dir(directory)?;
+        result
+    }
+
+    #[test]
     fn powershell_task_signals_idle_and_accepts_a_second_command() -> io::Result<()> {
         let session = Session::start(
             Shell::PowerShell,
@@ -120,10 +155,11 @@ impl Size {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shell {
     PowerShell,
     CommandPrompt,
+    GitBash,
 }
 
 impl Shell {
@@ -131,9 +167,53 @@ impl Shell {
         match self {
             Self::PowerShell => "PowerShell",
             Self::CommandPrompt => "CMD",
+            Self::GitBash => "Git Bash",
         }
     }
-    fn command(self) -> io::Result<(PathBuf, &'static str)> {
+    pub fn saved(self) -> u8 {
+        match self {
+            Self::PowerShell => 0,
+            Self::CommandPrompt => 1,
+            Self::GitBash => 2,
+        }
+    }
+
+    pub fn from_saved(id: u8) -> Self {
+        match id {
+            1 => Self::CommandPrompt,
+            2 => Self::GitBash,
+            _ => Self::PowerShell,
+        }
+    }
+
+    pub(super) fn command(self) -> io::Result<(PathBuf, &'static str)> {
+        if self == Self::GitBash {
+            let git = crate::app::git::git_path().ok();
+            let installed = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+                .into_iter()
+                .filter_map(|key| {
+                    let root = PathBuf::from(std::env::var_os(key)?);
+                    Some(if key == "LOCALAPPDATA" {
+                        root.join("Programs/Git")
+                    } else {
+                        root.join("Git")
+                    })
+                });
+            return git
+                .iter()
+                .flat_map(|path| path.ancestors().skip(1).take(3).map(PathBuf::from))
+                .chain(installed)
+                .filter(|dir| dir.join("git-bash.exe").is_file())
+                .map(|dir| dir.join("bin/bash.exe"))
+                .find(|path| path.is_file())
+                .map(|path| (path, "--login -i"))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        crate::i18n::text("terminal.git_bash_missing"),
+                    )
+                });
+        }
         let system = std::env::var_os("SystemRoot")
             .ok_or_else(|| io::Error::other("Windows 경로를 찾을 수 없습니다."))?;
         let system = PathBuf::from(system).join("System32");
@@ -143,14 +223,23 @@ impl Shell {
                 "-NoLogo",
             ),
             Self::CommandPrompt => (system.join("cmd.exe"), "/D /Q"),
+            Self::GitBash => unreachable!(),
         })
     }
 
     fn environment(self) -> Option<Vec<u16>> {
-        if !matches!(self, Self::PowerShell) {
+        if self == Self::CommandPrompt {
             return None;
         }
         let mut env: Vec<_> = std::env::vars_os().collect();
+        if self == Self::GitBash {
+            env.retain(|(key, _)| {
+                !key.eq_ignore_ascii_case("CHERE_INVOKING") && !key.eq_ignore_ascii_case("TERM")
+            });
+            env.push(("CHERE_INVOKING".into(), "1".into()));
+            env.push(("TERM".into(), "xterm-256color".into()));
+            return Some(environment_block(env));
+        }
         let (_, modules) = env
             .iter_mut()
             .find(|(key, _)| key.eq_ignore_ascii_case("PSModulePath"))?;
@@ -169,17 +258,21 @@ impl Shell {
             return None;
         }
         *modules = filtered;
-        env.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
-        let mut block = Vec::new();
-        for (key, value) in env {
-            block.extend(key.encode_wide());
-            block.push(b'=' as u16);
-            block.extend(value.encode_wide());
-            block.push(0);
-        }
-        block.push(0);
-        Some(block)
+        Some(environment_block(env))
     }
+}
+
+fn environment_block(mut env: Vec<(std::ffi::OsString, std::ffi::OsString)>) -> Vec<u16> {
+    env.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
+    let mut block = Vec::new();
+    for (key, value) in env {
+        block.extend(key.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
 }
 
 pub enum Event {

@@ -1208,7 +1208,7 @@ impl Session {
                 path: None,
                 label: format!(
                     "{} {next_number}",
-                    if shell == 1 { "CMD" } else { "PowerShell" }
+                    terminal::Shell::from_saved(shell).label()
                 ),
                 draft: None,
                 encoding: Encoding::default(),

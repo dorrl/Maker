@@ -1,6 +1,10 @@
 use super::*;
-use image::{ImageReader, Limits};
-use std::io::Read;
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
+use std::{
+    io::{BufWriter, Cursor, Read, Write},
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 const IMAGE_FILE_LIMIT: u64 = 24 * 1024 * 1024;
 
@@ -11,7 +15,11 @@ pub(super) struct Thumbnail {
 }
 
 impl Thumbnail {
-    pub fn read(path: &Path) -> Option<Self> {
+    pub fn dimensions(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
+    pub fn read(path: &Path) -> Option<Rc<Self>> {
         if !is_local_drive(path)
             || !is_image(path)
             || fs::metadata(path).ok()?.len() > IMAGE_FILE_LIMIT
@@ -19,14 +27,16 @@ impl Thumbnail {
             return None;
         }
         let mut reader = ImageReader::open(path).ok()?;
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(64 * 1024 * 1024);
-        reader.limits(limits);
-        let thumbnail = reader.decode().ok()?.thumbnail(512, 288).to_rgba8();
-        let (width, height) = thumbnail.dimensions();
-        let mut pixels = thumbnail.into_raw();
+        reader.limits(image_limits());
+        let image = reader.decode().ok()?;
+        let image = if image.width() > 384 || image.height() > 256 {
+            image.resize(384, 256, image::imageops::FilterType::Lanczos3)
+        } else {
+            image
+        }
+        .into_rgba8();
+        let (width, height) = (image.width() as i32, image.height() as i32);
+        let mut pixels = image.into_raw();
         for pixel in pixels.chunks_exact_mut(4) {
             pixel.swap(0, 2);
             let alpha = u16::from(pixel[3]);
@@ -34,20 +44,25 @@ impl Thumbnail {
                 *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
             }
         }
-        let (width, height) = (width as i32, height as i32);
-        Some(Self {
+        Some(Rc::new(Self {
             width,
             height,
             bitmap: AlphaBitmap::new(width, height, &pixels).ok()?,
-        })
+        }))
+    }
+
+    pub fn fit(&self, width: i32, height: i32) -> (i32, i32) {
+        let (w, h) = self.dimensions();
+        let scale =
+            (f64::from(width.max(0)) / f64::from(w)).min(f64::from(height.max(0)) / f64::from(h));
+        (
+            (f64::from(w) * scale).round() as i32,
+            (f64::from(h) * scale).round() as i32,
+        )
     }
 
     pub fn paint(&self, dc: Handle, area: Rect) {
-        let scale = (f64::from(area.width().max(0)) / f64::from(self.width))
-            .min(f64::from(area.height().max(0)) / f64::from(self.height))
-            .min(1.0);
-        let width = (f64::from(self.width) * scale).round() as i32;
-        let height = (f64::from(self.height) * scale).round() as i32;
+        let (width, height) = self.fit(area.width(), area.height());
         if width > 0 && height > 0 {
             self.bitmap.draw(
                 dc,
@@ -60,6 +75,91 @@ impl Thumbnail {
             );
         }
     }
+}
+
+fn image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
+fn decode_clipboard(image: ClipboardImage) -> image::ImageResult<DynamicImage> {
+    match image {
+        ClipboardImage::Png(bytes) => {
+            let mut reader = ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+            reader.limits(image_limits());
+            reader.decode()
+        }
+        ClipboardImage::Dib(bytes) => {
+            let mut decoder =
+                image::codecs::bmp::BmpDecoder::new_without_file_header(Cursor::new(bytes))?;
+            decoder.set_limits(image_limits())?;
+            DynamicImage::from_decoder(decoder)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_images_decode_png_and_native_dib() -> image::ImageResult<()> {
+    let image =
+        DynamicImage::ImageRgb8(image::RgbImage::from_pixel(3, 2, image::Rgb([11, 70, 185])));
+    let mut png = Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png)?;
+    let mut bmp = Cursor::new(Vec::new());
+    image.write_to(&mut bmp, image::ImageFormat::Bmp)?;
+    for clipboard in [
+        ClipboardImage::Png(png.into_inner()),
+        ClipboardImage::Dib(bmp.into_inner()[14..].to_vec()),
+    ] {
+        let decoded = decode_clipboard(clipboard)?.into_rgb8();
+        assert_eq!(decoded.dimensions(), (3, 2));
+        assert_eq!(decoded.get_pixel(2, 1).0, [11, 70, 185]);
+    }
+    Ok(())
+}
+
+pub(super) fn save_clipboard(image: ClipboardImage) -> io::Result<PathBuf> {
+    static NEXT_IMAGE: AtomicU64 = AtomicU64::new(0);
+    let image = decode_clipboard(image)
+        .map_err(io::Error::other)?
+        .into_rgba8();
+    let folder = std::env::var_os("LOCALAPPDATA")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("Maker")
+        .join("codex-attachments");
+    fs::create_dir_all(&folder)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let path = folder.join(format!(
+        "clipboard-{stamp}-{}-{}.png",
+        std::process::id(),
+        NEXT_IMAGE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let mut writer = BufWriter::new(file);
+    let result = image::codecs::png::PngEncoder::new(&mut writer)
+        .write_image(
+            &image,
+            image.width(),
+            image.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(io::Error::other)
+        .and_then(|()| writer.flush());
+    drop(writer);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
 }
 
 fn is_local_drive(path: &Path) -> bool {
@@ -85,38 +185,50 @@ fn describe(path: &Path) -> &'static str {
     }
 }
 
+fn heading(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let title = line.trim_start_matches('#');
+    (title.len() < line.len())
+        .then(|| title.strip_prefix(' '))
+        .flatten()
+}
+
 pub(super) fn replay_prompt(
     text: &str,
     transcript: &mut Transcript,
     seen: &mut Vec<PathBuf>,
 ) -> bool {
-    let Some((metadata, prompt)) = text
-        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
-        .strip_prefix("# Files mentioned by the user:")
-        .and_then(|text| text.split_once("\n# My request:"))
-    else {
+    let text = text.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+    let Some((header, body)) = text.split_once('\n') else {
         return false;
     };
-    let files: Vec<_> = metadata
-        .lines()
-        .filter_map(|line| {
-            let path = Path::new(line.trim());
-            path.is_absolute().then_some(path)
-        })
-        .collect();
-    if files.is_empty() {
+    if heading(header) != Some("Files mentioned by the user:") {
         return false;
     }
-    let prompt = prompt.trim();
-    if !prompt.is_empty() {
-        transcript.entry(Speaker::User, prompt);
-    }
-    for path in files {
-        if remember(path, seen) {
-            preview_file(path, transcript);
+    let mut metadata = Vec::new();
+    let mut prompt = body;
+    for line in body.split_inclusive('\n') {
+        prompt = &prompt[line.len()..];
+        if heading(line) == Some("My request:") {
+            for path in metadata {
+                if remember(path, seen) {
+                    preview_file(path, transcript, true);
+                }
+            }
+            if !prompt.trim().is_empty() {
+                transcript.entry(Speaker::User, prompt);
+            }
+            return true;
+        }
+        let field = heading(line)
+            .and_then(|line| line.split_once(": "))
+            .map_or(line, |(_, path)| path);
+        let path = Path::new(field.trim().trim_matches(['`', '<', '>']));
+        if path.is_absolute() && !metadata.contains(&path) {
+            metadata.push(path);
         }
     }
-    true
+    false
 }
 
 fn remember(path: &Path, seen: &mut Vec<PathBuf>) -> bool {
@@ -128,13 +240,17 @@ fn remember(path: &Path, seen: &mut Vec<PathBuf>) -> bool {
     true
 }
 
-fn preview_file(path: &Path, transcript: &mut Transcript) {
+fn preview_file(path: &Path, transcript: &mut Transcript, sent: bool) {
     let text = if is_image(path) || video_view::supported(path) {
         None
     } else {
         local_text(path)
     };
-    transcript.local_file(path, text.as_deref().unwrap_or_else(|| describe(path)));
+    transcript.local_file(
+        path,
+        text.as_deref().unwrap_or_else(|| describe(path)),
+        sent,
+    );
 }
 
 pub(super) fn replay_outputs(body: &str, root: &Path, transcript: &mut Transcript) -> bool {
@@ -158,7 +274,7 @@ pub(super) fn replay_outputs(body: &str, root: &Path, transcript: &mut Transcrip
         if !inside_workspace(&path, &root) || !path.is_file() || !files.insert(path.clone()) {
             continue;
         }
-        preview_file(&path, transcript);
+        preview_file(&path, transcript, false);
     }
     !files.is_empty()
 }
@@ -187,6 +303,7 @@ fn local_text(path: &Path) -> Option<String> {
 pub(super) struct Attachment {
     pub path: PathBuf,
     pub name: String,
+    pub thumbnail: Option<Rc<Thumbnail>>,
     kind: Kind,
 }
 
@@ -223,7 +340,13 @@ impl Attachment {
             Kind::Reference
         };
         let name = file_name(&path).into_owned();
-        Ok(Self { path, name, kind })
+        let thumbnail = Thumbnail::read(&path);
+        Ok(Self {
+            path,
+            name,
+            kind,
+            thumbnail,
+        })
     }
 
     pub fn language(&self) -> Language {
@@ -249,13 +372,18 @@ impl Attachment {
     }
 }
 
-pub(super) fn replay(part: &Value, transcript: &mut Transcript, seen: &mut Vec<PathBuf>) -> bool {
+pub(super) fn replay(
+    part: &Value,
+    transcript: &mut Transcript,
+    seen: &mut Vec<PathBuf>,
+    sent: bool,
+) -> bool {
     match string(&part["type"]) {
         "localImage" | "image" => {
             let path = Path::new(string(&part["path"]));
             if path.is_absolute() {
                 if remember(path, seen) {
-                    preview_file(path, transcript);
+                    preview_file(path, transcript, sent);
                 }
             } else {
                 transcript.file(i18n::text("codex.image_attachment"), "", Language::Plain);
@@ -297,9 +425,9 @@ pub(super) fn replay(part: &Value, transcript: &mut Transcript, seen: &mut Vec<P
             let path = Path::new(file);
             if remember(path, seen) {
                 if let Some(body) = body {
-                    transcript.local_file(path, body);
+                    transcript.local_file(path, body, sent);
                 } else {
-                    preview_file(path, transcript);
+                    preview_file(path, transcript, sent);
                 }
             }
             true

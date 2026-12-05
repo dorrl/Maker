@@ -286,19 +286,14 @@ impl App {
                     .max(start.x + 3)
                     .min(view.right);
                 let step = self.px(2).max(1);
-                let mut from = Point {
-                    x: start.x.max(view.left),
-                    y,
-                };
-                let mut low = false;
-                while from.x < end {
-                    let to = Point {
-                        x: (from.x + step).min(end),
-                        y: if low { y } else { y - step },
-                    };
-                    stroke_line(dc, from, to, color);
-                    from = to;
-                    low = !low;
+                let left = start.x.max(view.left);
+                if left < end {
+                    let segments = (end - left + step - 1) / step;
+                    let points = (0..=segments).map(|i| Point {
+                        x: (left + i * step).min(end),
+                        y: y - (i % 2) * step,
+                    });
+                    stroke_polyline(dc, points, color);
                 }
             }
         });
@@ -366,10 +361,23 @@ mod tests {
             x: start.x,
             y: start.y + palette.gutter_height - app.px(2).max(1),
         };
-        assert_eq!(
-            rendered_pixel(point, |dc| app.paint_syntax_errors(editor, dc))?,
-            color
-        );
+        let underline = |app: &App| {
+            rendered_pixel(point, |dc| {
+                fill_color(dc, bounds(editor), palette.editor_rgb);
+                app.paint_syntax_errors(editor, dc);
+            })
+        };
+        let painted = underline(&app)?;
+        assert_ne!(painted, palette.editor_rgb);
+        for shift in [0, 8, 16] {
+            let channel = |rgb: u32| (rgb >> shift) & 255;
+            let background = channel(palette.editor_rgb);
+            let foreground = channel(color);
+            assert!(
+                (background.min(foreground)..=background.max(foreground))
+                    .contains(&channel(painted))
+            );
+        }
         let rail = Rect::from_size(0, 0, 12, 102);
         let tick = Point {
             x: 0,
@@ -383,6 +391,7 @@ mod tests {
         app.insert(editor, "()");
         app.format(index, false);
         assert!(app.syntax_report(editor).unwrap().marks.is_empty());
+        assert_eq!(underline(&app)?, palette.editor_rgb);
         assert_ne!(
             rendered_pixel(tick, |dc| app.paint_syntax_track(editor, dc, rail, palette))?,
             color
