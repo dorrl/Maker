@@ -275,3 +275,13 @@ cargo build --release --locked --offline
 ~~~
 
 빌드한 Maker를 다른 폴더에 옮길 때 PDF 기능에 사용하는 `pdfium.dll`과 `pdfium-licenses` 폴더도 함께 복사합니다. Windows x64 런타임은 [PDFium Chromium 8193 배포본](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8193)에서 가져왔습니다.
+
+### Windows 설치 파일
+
+릴리스 빌드 후 Python 3.11 이상과 Windows SDK의 Windows Installer 개발 도구가 있는 환경에서 다음 명령을 실행합니다.
+
+~~~powershell
+python packaging/build_installer.py
+~~~
+
+`target/installer/Maker-Setup-<버전>.exe`가 생성됩니다. 설치 프로그램은 현재 사용자 계정에 Maker와 PDF 지원 파일을 설치하고 시작 메뉴에 바로가기를 추가합니다. 제거하려면 Windows의 **설정 → 앱 → 설치된 앱**에서 Maker를 선택합니다. 동영상 편집 미리보기와 MP4 내보내기를 사용하려면 FFmpeg를 별도로 설정합니다.
