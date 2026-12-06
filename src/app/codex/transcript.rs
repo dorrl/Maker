@@ -272,10 +272,9 @@ impl Transcript {
                 let picture =
                     preview::Picture::new(path, thumbnail.clone(), width, palette.dpi, entry.sent);
                 let height = (picture.height() * 1440 + palette.dpi - 1) / palette.dpi;
-                let alignment = if entry.sent { r"\qr\ri180" } else { r"\li130" };
                 let _ = write!(
                     document,
-                    r"{{\pard{alignment}\sb75\sa75\sl-{height}\slmult0\fs2 \u8291?\u8292?\par}}"
+                    r"{{\pard\sb75\sa75\sl-{height}\slmult0\fs2 \u8291?\u8292?\par}}"
                 );
                 pictures.push(picture);
                 continue;

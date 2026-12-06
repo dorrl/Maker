@@ -2488,8 +2488,32 @@ mod tests {
         assert!(original_position.top > moved.top);
         let viewport = bounds(transcript);
         assert!(original_position.left >= viewport.left);
-        assert!((viewport.right - app.px(32)..viewport.right).contains(&original_position.right));
+        assert!(
+            (viewport.right - app.px(32)..viewport.right).contains(&original_position.right),
+            "image right {} outside viewport alignment at {}",
+            original_position.right,
+            viewport.right
+        );
+        const EM_SETRECT: u32 = 0x00b3;
+        let mut text_rect = Rect::default();
+        send(transcript, EM_GETRECT, 0, &mut text_rect as *mut _ as isize);
+        let inset_text = Rect {
+            right: text_rect.right - app.px(48),
+            ..text_rect
+        };
+        send(transcript, EM_SETRECT, 0, &inset_text as *const _ as isize);
+        let inset_picture = panel.inline.rect(transcript, 0).unwrap();
+        send(transcript, EM_SETRECT, 0, &text_rect as *const _ as isize);
+        assert_eq!(inset_picture.right, original_position.right);
         assert!(original_position.width() > app.px(112));
+        let edit = relative_rect(transcript, body);
+        place(transcript, edit.left, edit.top, app.px(144), edit.height());
+        let narrow = bounds(transcript);
+        let resized = panel.inline.rect(transcript, 0).unwrap();
+        assert!(resized.left >= narrow.left && resized.right < narrow.right);
+        assert!(resized.width() < original_position.width());
+        place(transcript, edit.left, edit.top, edit.width(), edit.height());
+        send(transcript, EM_SETRECT, 0, &text_rect as *const _ as isize);
         let portrait = panel.inline.rect(transcript, 1).unwrap();
         assert!(portrait.top >= original_position.bottom);
         assert!(portrait.height() > portrait.width());

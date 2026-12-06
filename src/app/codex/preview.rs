@@ -7,6 +7,7 @@ pub(super) struct Picture {
     width: i32,
     height: i32,
     padding: i32,
+    inset: i32,
     sent: bool,
 }
 
@@ -20,7 +21,8 @@ impl Picture {
     ) -> Self {
         let px = |n| n * dpi / 96;
         let padding = px(3).min(viewport / 12);
-        let width_limit = (viewport - px(24) - 2 * padding).clamp(1, px(240));
+        let inset = px(12);
+        let width_limit = (viewport - 2 * (inset + padding)).clamp(1, px(240));
         let (width, height) = bitmap.fit(width_limit, px(160));
         Self {
             path: path.to_path_buf(),
@@ -28,6 +30,7 @@ impl Picture {
             width: width.max(1) + padding * 2,
             height: height.max(1) + padding * 2,
             padding,
+            inset,
             sent,
         }
     }
@@ -54,15 +57,19 @@ fn character_position(edit: Handle, character: i32) -> Point {
 }
 
 impl Image {
-    fn rect(&self, edit: Handle) -> Rect {
-        let at = character_position(edit, self.character);
+    fn rect(&self, edit: Handle, viewport: Rect) -> Rect {
+        let y = character_position(edit, self.character).y;
         let picture = &self.picture;
+        // The anchor scrolls with the text. Its x position depends on Rich Edit's margins.
+        let inset = picture.inset.min(viewport.width() / 3);
+        let width = picture.width.min(viewport.width() - 2 * inset);
         let x = if picture.sent {
-            at.x - picture.width
+            viewport.right - inset - width
         } else {
-            at.x
+            viewport.left + inset
         };
-        Rect::from_size(x, at.y, picture.width, picture.height)
+        let height = picture.height * width / picture.width;
+        Rect::from_size(x, y, width, height)
     }
 }
 
@@ -190,7 +197,7 @@ impl Inline {
         self.images
             .borrow()
             .get(index)
-            .map(|image| image.rect(edit))
+            .map(|image| image.rect(edit, bounds(edit)))
     }
 
     #[cfg(test)]
@@ -245,10 +252,10 @@ impl Inline {
             }
         }
         for image in self.images.borrow().iter() {
-            let rect = image.rect(edit);
+            let rect = image.rect(edit, area);
             if rect.bottom > area.top && rect.top < area.bottom {
                 let picture = &image.picture;
-                let pad = picture.padding;
+                let pad = picture.padding.min(rect.width() / 3).min(rect.height() / 3);
                 fill_rounded(dc, rect, pad * 2, palette.control_rgb);
                 picture.bitmap.paint(
                     dc,
@@ -264,13 +271,14 @@ impl Inline {
     }
 
     pub(super) fn hit(&self, edit: Handle, point: Point) -> Option<usize> {
-        if !bounds(edit).has(point) {
+        let area = bounds(edit);
+        if !area.has(point) {
             return None;
         }
         self.images
             .borrow()
             .iter()
-            .position(|image| image.rect(edit).has(point))
+            .position(|image| image.rect(edit, area).has(point))
     }
 
     pub fn mouse(&self, edit: Handle, msg: u32, lp: isize) -> bool {
