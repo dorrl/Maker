@@ -1514,10 +1514,10 @@ impl View {
         }
     }
 
-    fn alignment_scene(&self, dpi: i32) -> Option<Scene<'_>> {
+    fn alignment_scene(&self, dpi: i32, alt: bool) -> Option<Scene<'_>> {
         let size = self.preview.as_ref()?.size;
         let target = self.image_rect(self.canvas(bounds(self.surface), dpi), size, dpi);
-        let threshold = if unsafe { GetKeyState(0x12) } < 0 {
+        let threshold = if alt {
             0.0
         } else {
             f64::from(dpi) * 7.0 / 96.0
@@ -1540,7 +1540,12 @@ impl View {
             && self.tools.editing
     }
 
-    fn align_placement(&mut self, point: Option<Position>, dpi: i32) -> Option<Position> {
+    fn align_placement(
+        &mut self,
+        point: Option<Position>,
+        dpi: i32,
+        alt: bool,
+    ) -> Option<Position> {
         self.tools.clear_guides();
         if let Some(insertion) = &mut self.tools.insertion {
             insertion.placement = None;
@@ -1550,7 +1555,7 @@ impl View {
             return Some(point);
         }
         self.prepare_alignment();
-        let scene = self.alignment_scene(dpi)?;
+        let scene = self.alignment_scene(dpi, alt)?;
         if let Some(insertion) = &self.tools.insertion
             && insertion.anchor.is_some()
         {
@@ -1653,7 +1658,12 @@ impl App {
         self.update_image_status();
     }
 
-    pub(super) fn image_hover(&mut self, surface: Handle, point: Option<Point>) {
+    pub(super) fn image_hover(
+        &mut self,
+        surface: Handle,
+        point: Option<Point>,
+        input: PointerInput,
+    ) {
         let dpi = self.dpi;
         if let Some(index) = self.image_index(surface) {
             let doc = &mut self.documents[index];
@@ -1684,7 +1694,7 @@ impl App {
                 .and_then(|point| view.image_position(point, dpi, !sizing));
             if view.has_objects() && view.tools.editing && view.tools.tool == Tool::Select {
                 let candidate = point.filter(|&point| {
-                    (unsafe { GetKeyState(0x10) >= 0 })
+                    !input.shift
                         && !view
                             .tools
                             .selected
@@ -1701,7 +1711,7 @@ impl App {
                 .insertion
                 .as_ref()
                 .and_then(|item| item.placement);
-            let hover = view.align_placement(point, dpi);
+            let hover = view.align_placement(point, dpi, input.alt);
             changed |= old_guides != view.tools.guides
                 || old_placement
                     != view
@@ -1741,7 +1751,7 @@ impl App {
         &mut self,
         surface: Handle,
         point: Point,
-        force_pan: bool,
+        input: PointerInput,
     ) -> io::Result<bool> {
         let Some(index) = self.image_index(surface) else {
             return Ok(false);
@@ -1749,6 +1759,7 @@ impl App {
         let doc = &mut self.documents[index];
         let view = doc.image.as_mut().unwrap();
         let area = bounds(surface);
+        let force_pan = input.pan;
         view.tools.hover = None;
         let toolbar = (!force_pan)
             .then(|| {
@@ -1826,7 +1837,9 @@ impl App {
         let Some(point) = view.image_position(point, self.dpi, !sizing) else {
             return Ok(false);
         };
-        let point = view.align_placement(Some(point), self.dpi).unwrap_or(point);
+        let point = view
+            .align_placement(Some(point), self.dpi, input.alt)
+            .unwrap_or(point);
         let tool = view.tools.tool;
         if tool == Tool::Insert {
             self.image_insert_click(index, point)?;
@@ -1846,7 +1859,7 @@ impl App {
             return Ok(false);
         }
         if tool == Tool::Select {
-            let marquee = view.has_objects() && unsafe { GetKeyState(0x10) < 0 };
+            let marquee = view.has_objects() && input.shift;
             let existing = view
                 .tools
                 .selected
@@ -2163,7 +2176,12 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn image_move(&mut self, surface: Handle, point: Point) {
+    pub(in crate::app) fn image_move(
+        &mut self,
+        surface: Handle,
+        point: Point,
+        input: PointerInput,
+    ) {
         let Some(index) = self.image_index(surface) else {
             return;
         };
@@ -2179,7 +2197,7 @@ impl App {
                 start.0 + pointer.0 - resize.press.0,
                 start.1 + pointer.1 - resize.press.1,
             );
-            let lock = unsafe { GetKeyState(0x10) < 0 };
+            let lock = input.shift;
             let mut guides = Guides::default();
             let mut to = if pointer == resize.press {
                 resize.from
@@ -2195,7 +2213,7 @@ impl App {
             };
             if !lock
                 && to != resize.from
-                && let Some(scene) = view.alignment_scene(self.dpi)
+                && let Some(scene) = view.alignment_scene(self.dpi, input.alt)
             {
                 let fixed = resize.corner.opposite().point(resize.from);
                 let (corner, snap) =
@@ -2230,9 +2248,11 @@ impl App {
                     .abs()
                     .max((point.y - drag.press.y).abs())
                     >= threshold;
-            if let (Some(from), Some(subject), Some(scene)) =
-                (drag.moving, drag.subject, view.alignment_scene(self.dpi))
-                && started
+            if let (Some(from), Some(subject), Some(scene)) = (
+                drag.moving,
+                drag.subject,
+                view.alignment_scene(self.dpi, input.alt),
+            ) && started
                 && position != drag.start
             {
                 let delta = (position.0 - drag.start.0, position.1 - drag.start.1);
@@ -2261,7 +2281,7 @@ impl App {
         {
             let (position, guides) =
                 if SHAPES.contains(&gesture.tool) && gesture.tool != Tool::Curve {
-                    view.alignment_scene(self.dpi)
+                    view.alignment_scene(self.dpi, input.alt)
                         .map_or((position, Guides::default()), |scene| {
                             scene.corner(gesture.points[0], position)
                         })
@@ -3115,8 +3135,8 @@ impl App {
             y: press.y - 24,
         };
         for cancel in [true, false] {
-            assert!(self.image_down(surface, press, false)?);
-            self.image_move(surface, end);
+            assert!(self.image_down(surface, press, Default::default())?);
+            self.image_move(surface, end, Default::default());
             let view = self.documents[index].image.as_ref().unwrap();
             assert_ne!(view.tools.selection_resize.as_ref().unwrap().to, frame);
             assert!(!self.documents[index].modified());
@@ -3174,7 +3194,7 @@ impl App {
                     .paint(dc, area, palette);
             })
         };
-        assert!(!self.image_down(surface, menu_button, false)?);
+        assert!(!self.image_down(surface, menu_button, Default::default())?);
         let menu = self.documents[index]
             .image
             .as_ref()
@@ -3191,7 +3211,7 @@ impl App {
             y: menu.row(0).top + 6,
         };
         assert_eq!(draw(self, sample)?, palette.menu_rgb);
-        assert!(!self.image_down(surface, menu_button, false)?);
+        assert!(!self.image_down(surface, menu_button, Default::default())?);
         assert!(
             self.documents[index]
                 .image
@@ -3211,6 +3231,32 @@ impl App {
         assert!(self.keyboard_image(surface, 0x42, false, false, false));
         Ok(())
     }
+}
+
+#[cfg(test)]
+fn with_shift_held<T>(run: impl FnOnce() -> T) -> T {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetKeyboardState(state: *mut u8) -> i32;
+        fn SetKeyboardState(state: *const u8) -> i32;
+    }
+
+    struct Restore([u8; 256]);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe { SetKeyboardState(self.0.as_ptr()) };
+        }
+    }
+
+    let mut previous = [0; 256];
+    assert_ne!(unsafe { GetKeyboardState(previous.as_mut_ptr()) }, 0);
+    let _restore = Restore(previous);
+    let mut held = previous;
+    held[0x10] |= 0x80;
+    assert_ne!(unsafe { SetKeyboardState(held.as_ptr()) }, 0);
+    assert!(unsafe { GetKeyState(0x10) < 0 });
+    run()
 }
 
 #[cfg(test)]
@@ -3265,7 +3311,7 @@ fn native_raster_objects_remain_selectable_after_reopening() -> io::Result<()> {
                 weight: 700,
             },
         )?;
-        assert!(!app.image_down(surface, at(&app, (65.0, 30.0)), false)?);
+        assert!(!app.image_down(surface, at(&app, (65.0, 30.0)), Default::default())?);
         assert!(app.save_document(index, false)?);
         app.remove_document(index, false);
         app.open_path(&path)?;
@@ -3289,8 +3335,12 @@ fn native_raster_objects_remain_selectable_after_reopening() -> io::Result<()> {
         }
         assert!(app.keyboard_image(surface, 0x4d, false, false, false));
         let point = at(&app, (20.0, 20.0));
-        app.image_hover(surface, Some(point));
-        assert!(app.image_down(surface, point, false)?);
+        app.image_hover(surface, Some(point), Default::default());
+        assert!(with_shift_held(|| app.image_down(
+            surface,
+            point,
+            Default::default()
+        ))?);
         app.image_up(surface)?;
         let view = app.documents[index].image.as_ref().unwrap();
         let id = view.tools.svg_selected.unwrap();
@@ -3360,12 +3410,28 @@ fn native_pdf_tab_selects_saves_and_reopens_objects() -> io::Result<()> {
             x: (rect.left + rect.right) / 2,
             y: (rect.top + rect.bottom) / 2,
         };
-        app.image_hover(surface, Some(point));
+        let marquee = PointerInput::from_mouse(MK_SHIFT, false);
+        app.image_hover(surface, Some(point), marquee);
+        assert_eq!(
+            app.documents[index].image.as_ref().unwrap().tools.svg_hover,
+            None
+        );
+        assert!(app.image_down(surface, point, marquee)?);
+        app.image_up(surface)?;
+        assert_eq!(
+            app.documents[index].image.as_ref().unwrap().selected_text(),
+            None
+        );
+        with_shift_held(|| app.image_hover(surface, Some(point), Default::default()));
         assert_eq!(
             app.documents[index].image.as_ref().unwrap().tools.svg_hover,
             Some(0)
         );
-        assert!(app.image_down(surface, point, false)?);
+        assert!(with_shift_held(|| app.image_down(
+            surface,
+            point,
+            Default::default()
+        ))?);
         app.image_up(surface)?;
         assert_eq!(
             app.documents[index].image.as_ref().unwrap().selected_text(),

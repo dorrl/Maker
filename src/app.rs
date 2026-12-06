@@ -4299,7 +4299,10 @@ impl App {
             (audio_view::PITCH_LABEL | audio_view::SPEED_LABEL | audio_view::GAIN_LABEL, 0) => {
                 self.focus_audio_field(sender)
             }
-            (data_view::PRETTY_EDITOR, EN_CHANGE) => self.pretty_changed(sender),
+            (data_view::PRETTY_EDITOR, EN_CHANGE) => {
+                self.pretty_changed(sender);
+                chrome::queue_scroll_sync(self.window, sender);
+            }
             (data_view::TREE_INPUT, EN_CHANGE) => self.layout_tree_edits(Some(sender)),
             (data_view::EDIT_VALUE, 0) => self.edit_selected_tree_value(sender),
             (data_view::TREE, 4)
@@ -4333,6 +4336,7 @@ impl App {
             }
             (EDITOR, EN_CHANGE) => {
                 self.changed(sender);
+                chrome::queue_scroll_sync(self.window, sender);
                 if self.editor() == Some(sender)
                     && unsafe { GetFocus() } == sender
                     && (!chrome::deleting_text(sender)
@@ -5741,8 +5745,8 @@ mod tests {
             x: from.x + 20,
             y: from.y + 10,
         };
-        assert!(app.image_down(surface, from, false)?);
-        app.image_move(surface, to);
+        assert!(app.image_down(surface, from, Default::default())?);
+        app.image_move(surface, to, Default::default());
         app.image_up(surface)?;
         assert!(app.documents[raster].modified());
         assert!(app.keyboard_image(surface, 0x5a, true, false, false));
@@ -5761,31 +5765,32 @@ mod tests {
             x: to.x + 15,
             y: to.y + 15,
         };
-        assert!(app.image_down(surface, start, false)?);
-        app.image_move(surface, end);
+        assert!(app.image_down(surface, start, Default::default())?);
+        app.image_move(surface, end, Default::default());
         app.image_up(surface)?;
         assert!(!app.documents[raster].modified());
-        assert!(app.image_down(surface, from, false)?);
+        assert!(app.image_down(surface, from, Default::default())?);
         app.image_move(
             surface,
             Point {
                 x: from.x + 27,
                 y: from.y - 15,
             },
+            Default::default(),
         );
         app.image_up(surface)?;
         assert!(app.documents[raster].modified());
         assert!(app.keyboard_image(surface, 0x5a, true, false, false));
         assert!(!app.documents[raster].modified());
 
-        assert!(app.image_down(surface, start, false)?);
-        app.image_move(surface, end);
+        assert!(app.image_down(surface, start, Default::default())?);
+        app.image_move(surface, end, Default::default());
         app.image_up(surface)?;
         app.verify_selection_resize(surface)?;
 
         let attachment = image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 40, 80, 160]));
         app.begin_image_insert(raster, attachment.clone())?;
-        assert!(!app.image_down(surface, from, false)?);
+        assert!(!app.image_down(surface, from, Default::default())?);
         app.image_up(surface)?;
         assert!(!app.documents[raster].modified());
         assert!(app.cancel_image_insert(surface));
@@ -5793,9 +5798,9 @@ mod tests {
         assert!(!app.documents[raster].modified());
 
         app.begin_image_insert(raster, attachment.clone())?;
-        assert!(!app.image_down(surface, from, false)?);
+        assert!(!app.image_down(surface, from, Default::default())?);
         assert!(!app.documents[raster].modified());
-        assert!(!app.image_down(surface, to, false)?);
+        assert!(!app.image_down(surface, to, Default::default())?);
         assert!(app.documents[raster].modified());
         assert!(app.keyboard_image(surface, 0x5a, true, false, false));
         assert!(!app.documents[raster].modified());
@@ -5810,7 +5815,7 @@ mod tests {
         assert!(app.keyboard_image(surface, 0x1b, false, false, false));
         assert!(!app.documents[raster].modified());
         app.begin_image_text(raster, image_text())?;
-        assert!(!app.image_down(surface, to, false)?);
+        assert!(!app.image_down(surface, to, Default::default())?);
         assert!(app.documents[raster].modified());
         assert!(app.keyboard_image(surface, 0x5a, true, false, false));
         assert!(!app.documents[raster].modified());
@@ -5838,13 +5843,14 @@ mod tests {
             x: area.width() / 2,
             y: area.height() / 2 + 30,
         };
-        assert!(app.image_down(initial_svg, start, false)?);
+        assert!(app.image_down(initial_svg, start, Default::default())?);
         app.image_move(
             initial_svg,
             Point {
                 x: start.x + 15,
                 y: start.y,
             },
+            Default::default(),
         );
         app.image_up(initial_svg)?;
         let svg_editor = app.documents[index].editor;
@@ -5852,7 +5858,7 @@ mod tests {
         assert!(app.documents[index].modified());
         let drawn = editor_text(svg_editor);
         assert!(app.keyboard_image(initial_svg, 0x4d, false, false, false));
-        assert!(app.image_down(initial_svg, start, false)?);
+        assert!(app.image_down(initial_svg, start, Default::default())?);
         app.image_up(initial_svg)?;
         assert!(app.keyboard_image(initial_svg, 0x22, false, false, false));
         let behind = editor_text(svg_editor);
@@ -5864,7 +5870,7 @@ mod tests {
         assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
         assert_eq!(editor_text(svg_editor), source);
         assert!(app.keyboard_image(initial_svg, 0x4d, false, false, false));
-        assert!(app.image_down(initial_svg, start, false)?);
+        assert!(app.image_down(initial_svg, start, Default::default())?);
         app.image_up(initial_svg)?;
         assert_eq!(editor_text(svg_editor), source);
         assert!(app.keyboard_image(initial_svg, 0x27, false, false, false));
@@ -5874,24 +5880,25 @@ mod tests {
         assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
         assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
         assert_eq!(editor_text(svg_editor), source);
-        assert!(app.image_down(initial_svg, start, false)?);
+        assert!(app.image_down(initial_svg, start, Default::default())?);
         app.image_move(
             initial_svg,
             Point {
                 x: start.x + 22,
                 y: start.y - 25,
             },
+            Default::default(),
         );
         app.image_up(initial_svg)?;
         assert!(editor_text(svg_editor).contains("transform="));
         assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
         assert_eq!(editor_text(svg_editor), source);
-        assert!(app.image_down(initial_svg, start, false)?);
+        assert!(app.image_down(initial_svg, start, Default::default())?);
         app.image_up(initial_svg)?;
         app.verify_selection_resize(initial_svg)?;
 
         app.begin_image_insert(index, attachment)?;
-        assert!(!app.image_down(initial_svg, start, false)?);
+        assert!(!app.image_down(initial_svg, start, Default::default())?);
         assert_eq!(editor_text(svg_editor), source);
         assert!(!app.image_down(
             initial_svg,
@@ -5899,7 +5906,7 @@ mod tests {
                 x: start.x + 15,
                 y: start.y + 15,
             },
-            false,
+            Default::default(),
         )?);
         assert!(editor_text(svg_editor).contains("<image "));
         assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
@@ -5918,23 +5925,23 @@ mod tests {
             },
         ];
         for point in points {
-            assert!(!app.image_down(initial_svg, point, false)?);
+            assert!(!app.image_down(initial_svg, point, Default::default())?);
             app.image_up(initial_svg)?;
         }
         assert_eq!(editor_text(svg_editor), source);
         assert!(app.keyboard_image(initial_svg, 0x08, false, false, false));
-        assert!(!app.image_down(initial_svg, points[2], false)?);
+        assert!(!app.image_down(initial_svg, points[2], Default::default())?);
         assert!(app.keyboard_image(initial_svg, 0x0d, false, false, false));
         let drawn = editor_text(svg_editor);
         assert_eq!(drawn.matches(" C").count(), 2);
         assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));
         assert_eq!(editor_text(svg_editor), source);
-        assert!(!app.image_down(initial_svg, start, false)?);
+        assert!(!app.image_down(initial_svg, start, Default::default())?);
         assert!(app.keyboard_image(initial_svg, 0x1b, false, false, false));
         assert_eq!(editor_text(svg_editor), source);
         app.begin_image_text(index, image_text())?;
         assert_eq!(editor_text(svg_editor), source);
-        assert!(!app.image_down(initial_svg, start, false)?);
+        assert!(!app.image_down(initial_svg, start, Default::default())?);
         assert!(editor_text(svg_editor).contains("font-weight=\"700\""));
         assert!(editor_text(svg_editor).contains("Maker &amp; 한글"));
         assert!(app.keyboard_image(initial_svg, 0x5a, true, false, false));

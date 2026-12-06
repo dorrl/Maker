@@ -1,6 +1,6 @@
 [package]
 name = "maker"
-version = "0.2.12"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -23,6 +23,9 @@ syn = { version = "2", default-features = false, features = ["full", "parsing"] 
 windows = { version = "0.62.2", features = ["Media_MediaProperties", "Media_Transcoding", "Storage_Streams", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_WinRT"] }
 windows-core = "0.62.2"
 pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125", "thread_safe"] }
+
+[build-dependencies]
+find-msvc-tools = "0.1"
 
 [profile.release]
 lto = true

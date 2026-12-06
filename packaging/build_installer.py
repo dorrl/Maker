@@ -40,6 +40,7 @@ def write_package_tables(work, version, files):
         ("Manufacturer", "dorrl"),
         ("ARPNOMODIFY", 1),
         ("ARPNOREPAIR", 1),
+        ("MSIRESTARTMANAGERCONTROL", "DisableShutdown"),
         ("SecureCustomProperties", "OLDERMAKER;NEWERMAKER"),
     ])
     table("Directory", "Directory Directory_Parent DefaultDir", "s72 S72 l255", "Directory", [
@@ -94,7 +95,7 @@ def write_package_tables(work, version, files):
               (guid(UPGRADE_CODE), version, "", "", 2, "", "NEWERMAKER"),
           ])
     table("LaunchCondition", "Condition Description", "s255 l255", "Condition", [
-        ("NOT NEWERMAKER", "A newer version of Maker is already installed."),
+        ("Installed OR NOT NEWERMAKER", "A newer version of Maker is already installed."),
     ])
     costing = [
         ("CostInitialize", "", 800), ("FileCost", "", 900), ("CostFinalize", "", 1000),
@@ -103,7 +104,8 @@ def write_package_tables(work, version, files):
     table("InstallExecuteSequence", "Action Condition Sequence", "s72 S255 I2", "Action", [
         ("FindRelatedProducts", "", 25), ("LaunchConditions", "", 100),
         *costing,
-        ("RemoveExistingProducts", "OLDERMAKER", 1550),
+        # Keep removal inside the install transaction, before it stages replacement files.
+        ("RemoveExistingProducts", "NOT Installed AND OLDERMAKER", 1550),
         ("ProcessComponents", "", 1600),
         ("UnpublishFeatures", "", 1800),
         ("RemoveRegistryValues", "", 2600),

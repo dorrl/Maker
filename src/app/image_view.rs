@@ -23,6 +23,24 @@ const RASTER_OVERVIEW_SIDE: u32 = 1024;
 const TILE_MARGIN: i32 = 96;
 const SVG_SOURCE_LIMIT: usize = 8 * 1024 * 1024;
 const OBJECT_PICK_RADIUS: u32 = 5;
+const MK_SHIFT: usize = 0x0004;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PointerInput {
+    shift: bool,
+    alt: bool,
+    pan: bool,
+}
+
+impl PointerInput {
+    fn from_mouse(flags: usize, pan: bool) -> Self {
+        Self {
+            shift: flags & MK_SHIFT != 0,
+            alt: unsafe { GetKeyState(0x12) < 0 },
+            pan,
+        }
+    }
+}
 
 pub(super) fn is_svg(path: &Path) -> bool {
     path.extension()
@@ -968,6 +986,7 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
             });
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN => {
+            let input = PointerInput::from_mouse(wp, message == WM_MBUTTONDOWN);
             unsafe {
                 SetFocus(window);
             }
@@ -987,7 +1006,7 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
                     app.update_image_status();
                     return false;
                 }
-                match app.image_down(window, point, message == WM_MBUTTONDOWN) {
+                match app.image_down(window, point, input) {
                     Ok(capture) => capture,
                     Err(error) => {
                         app.show_error(error);
@@ -1001,21 +1020,24 @@ extern "system" fn surface_proc(window: Handle, message: u32, wp: usize, lp: isi
             }
         }
         WM_MOUSEMOVE if wp & (1 | 0x10) != 0 => {
-            with_app(|app| app.image_move(window, Point::packed(lp)));
+            let input = PointerInput::from_mouse(wp, false);
+            with_app(|app| app.image_move(window, Point::packed(lp), input));
         }
         WM_MOUSEMOVE => {
             watch_mouse(window);
-            with_app(|app| app.image_hover(window, Some(Point::packed(lp))));
+            let input = PointerInput::from_mouse(wp, false);
+            with_app(|app| app.image_hover(window, Some(Point::packed(lp)), input));
         }
         WM_MOUSELEAVE => {
-            with_app(|app| app.image_hover(window, None));
+            with_app(|app| app.image_hover(window, None, PointerInput::default()));
         }
         WM_RBUTTONDOWN if with_app(|app| app.cancel_image_edit(window)).unwrap_or(false) => {
             return 0;
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
+            let input = PointerInput::from_mouse(wp, false);
             with_app(|app| {
-                app.image_move(window, Point::packed(lp));
+                app.image_move(window, Point::packed(lp), input);
                 if let Err(error) = app.image_up(window) {
                     app.show_error(error);
                 }

@@ -267,6 +267,14 @@ impl ScrollBar {
         })
     }
 
+    fn scroll_info(self) -> Option<ScrollInfo> {
+        if self.horizontal {
+            horizontal_editor_info(self.target)
+        } else {
+            scrollbar(self.target, false)
+        }
+    }
+
     fn sync(&mut self, parent: Handle, target: Option<Handle>) {
         let previous = self.target;
         let was_visible = self.visible;
@@ -305,7 +313,7 @@ impl ScrollBar {
                 if moved {
                     show_overlay(self.handle, rect);
                 }
-                let info = scrollbar(target, self.horizontal);
+                let info = self.scroll_info();
                 if moved || previous != target || self.info != info {
                     repaint(self.handle);
                 }
@@ -320,13 +328,49 @@ impl ScrollBar {
 
     fn redraw_position(&mut self, target: Handle) {
         if self.visible && self.target == target {
-            let info = scrollbar(target, self.horizontal);
+            let info = self.scroll_info();
             if self.info != info {
                 self.info = info;
                 repaint(self.handle);
             }
         }
     }
+}
+
+fn horizontal_editor_info(editor: Handle) -> Option<ScrollInfo> {
+    // The Win32 scrollbar can retain an old range after the contents or wrapping change.
+    let mut info = rich_edit_horizontal_scroll(editor).or_else(|| scrollbar(editor, true))?;
+    let mut format = Rect::default();
+    send(editor, EM_GETRECT, 0, &mut format as *mut _ as isize);
+    // Rich Edit can report a zero page size even though its range is in pixels.
+    info.page = format.width().max(1) as u32;
+    Some(info)
+}
+
+fn set_editor_horizontal_position(editor: Handle, x: i32) {
+    let mut position = Point::default();
+    send(editor, EM_GETSCROLLPOS, 0, &mut position as *mut _ as isize);
+    if position.x != x {
+        position.x = x;
+        send(editor, EM_SETSCROLLPOS, 0, &position as *const _ as isize);
+    }
+}
+
+fn sync_editor_horizontal_scroll(editor: Handle, enabled: bool) -> Option<Handle> {
+    let info = horizontal_editor_info(editor)?;
+    let end = (info.max - (info.page - 1) as i32).max(info.min);
+    let limit = if enabled { end } else { info.min };
+    if info.position >= limit {
+        let mut position = Point::default();
+        send(editor, EM_GETSCROLLPOS, 0, &mut position as *mut _ as isize);
+        if position.x > limit {
+            position.x = limit;
+            send(editor, EM_SETSCROLLPOS, 0, &position as *const _ as isize);
+        }
+    }
+    let visible = limit > info.min;
+    show_native_horizontal_scroll(editor, visible);
+    visible.then_some(editor)
 }
 
 #[derive(Clone, Copy)]
@@ -987,20 +1031,21 @@ extern "system" fn control_proc(
     {
         post_explorer_click(parent, window, item, Point::packed(lp));
     }
-    if (rich_edit || row_list)
-        && matches!(
-            message,
-            WM_MOUSEWHEEL
-                | WM_HSCROLL
-                | WM_VSCROLL
-                | WM_KEYDOWN
-                | WM_LBUTTONUP
-                | 0x0102
-                | EM_SCROLL
-                | EM_LINESCROLL
-                | EM_SETSCROLLPOS
-                | EM_SCROLLCARET
-        )
+    if rich_edit && matches!(message, WM_SIZE | WM_SETTEXT | EM_SETTARGETDEVICE)
+        || (rich_edit || row_list)
+            && matches!(
+                message,
+                WM_MOUSEWHEEL
+                    | WM_HSCROLL
+                    | WM_VSCROLL
+                    | WM_KEYDOWN
+                    | WM_LBUTTONUP
+                    | 0x0102
+                    | EM_SCROLL
+                    | EM_LINESCROLL
+                    | EM_SETSCROLLPOS
+                    | EM_SCROLLCARET
+            )
     {
         queue_scroll_sync(parent, window);
     }
@@ -1230,45 +1275,55 @@ impl App {
             .filter(|&list| is_shown(list));
         self.chrome.browser_scroll.sync(self.window, secondary);
         for group in 0..self.chrome.panes.len() {
-            let input = self
-                .group_document(group)
-                .and_then(|index| {
-                    self.documents[index]
-                        .codex
-                        .as_ref()
-                        .map(|tab| tab.input_window())
-                })
-                .filter(|&input| is_shown(input));
-            let target = self.group_document(group).and_then(|index| {
-                let document = &self.documents[index];
-                if document.source_visible() {
-                    Some((document.editor, !self.settings.wrap))
-                } else if let Some(tab) = &document.codex {
-                    Some((tab.transcript_window(), false))
-                } else if let Some(browser) = &document.browser {
-                    Some((browser.list, false))
-                } else {
-                    let view = document.data_view.as_ref()?;
-                    view.tree_list().map(|list| (list, false)).or_else(|| {
-                        view.pretty_editor()
-                            .map(|editor| (editor, !self.settings.wrap))
-                    })
-                }
-                .filter(|(editor, _)| is_shown(*editor))
-            });
-            let [vertical, horizontal] = &mut self.chrome.panes[group].bars;
-            vertical.explorer = target.is_some_and(
-                |(window, _)| unsafe { GetDlgCtrlID(window) } as usize == browser::RESULTS,
-            );
-            vertical.sync(self.window, target.map(|(editor, _)| editor));
-            horizontal.sync(
-                self.window,
-                target.and_then(|(editor, show)| show.then_some(editor)),
-            );
-            self.chrome.panes[group]
-                .codex_input_scroll
-                .sync(self.window, input);
+            self.sync_pane_scrollbars(group);
         }
+    }
+
+    fn sync_pane_scrollbars(&mut self, group: usize) {
+        let document = self
+            .group_document(group)
+            .map(|index| &self.documents[index]);
+        let input = document
+            .and_then(|doc| doc.codex.as_ref().map(|tab| tab.input_window()))
+            .filter(|&input| is_shown(input));
+        let target = document.and_then(|document| {
+            if document.source_visible() {
+                Some((document.editor, !self.settings.wrap))
+            } else if let Some(tab) = &document.codex {
+                Some((tab.transcript_window(), false))
+            } else if let Some(browser) = &document.browser {
+                Some((browser.list, false))
+            } else {
+                let view = document.data_view.as_ref()?;
+                view.tree_list().map(|list| (list, false)).or_else(|| {
+                    view.pretty_editor().map(|editor| {
+                        (
+                            editor,
+                            !self.settings.wrap && view.mode() != data_view::ViewMode::Markdown,
+                        )
+                    })
+                })
+            }
+            .filter(|(editor, _)| is_shown(*editor))
+        });
+        let horizontal_target = target.and_then(|(editor, enabled)| {
+            if matches!(
+                unsafe { GetDlgCtrlID(editor) } as usize,
+                EDITOR | data_view::PRETTY_EDITOR
+            ) {
+                sync_editor_horizontal_scroll(editor, enabled)
+            } else {
+                None
+            }
+        });
+        let pane = &mut self.chrome.panes[group];
+        let [vertical, horizontal] = &mut pane.bars;
+        vertical.explorer = target.is_some_and(
+            |(window, _)| unsafe { GetDlgCtrlID(window) } as usize == browser::RESULTS,
+        );
+        vertical.sync(self.window, target.map(|(editor, _)| editor));
+        horizontal.sync(self.window, horizontal_target);
+        pane.codex_input_scroll.sync(self.window, input);
     }
 
     #[cfg(test)]
@@ -1283,27 +1338,35 @@ impl App {
     }
 
     pub(super) fn redraw_scroll_position(&mut self, target: Handle) {
-        if matches!(
-            unsafe { GetDlgCtrlID(target) } as usize,
-            codex::INPUT_ID | codex::TRANSCRIPT_ID
-        ) {
+        let id = unsafe { GetDlgCtrlID(target) } as usize;
+        if matches!(id, codex::INPUT_ID | codex::TRANSCRIPT_ID) {
             self.sync_scrollbars();
             return;
         }
         swatches::scrolled(target);
-        self.chrome.file_scroll.redraw_position(target);
-        self.chrome.graph_scroll.redraw_position(target);
-        self.chrome.browser_scroll.redraw_position(target);
-        for pane in &mut self.chrome.panes {
-            for bar in &mut pane.bars {
-                bar.redraw_position(target);
+        if matches!(id, EDITOR | data_view::PRETTY_EDITOR)
+            && let Some(group) = self
+                .chrome
+                .panes
+                .iter()
+                .position(|pane| pane.bars[0].target == target)
+        {
+            self.sync_pane_scrollbars(group);
+        } else {
+            self.chrome.file_scroll.redraw_position(target);
+            self.chrome.graph_scroll.redraw_position(target);
+            self.chrome.browser_scroll.redraw_position(target);
+            for pane in &mut self.chrome.panes {
+                for bar in &mut pane.bars {
+                    bar.redraw_position(target);
+                }
+                pane.codex_input_scroll.redraw_position(target);
             }
-            pane.codex_input_scroll.redraw_position(target);
         }
         if target == self.list && self.explorer_editing() {
             self.layout_explorer_edit();
         }
-        if unsafe { GetDlgCtrlID(target) } as usize == data_view::TREE {
+        if id == data_view::TREE {
             self.layout_tree_edits(Some(target));
         }
         if let Some((index, doc)) = self
@@ -1356,11 +1419,11 @@ impl App {
     }
 
     fn thumb(&self, bar: ScrollBar, rect: Rect) -> Option<Thumb> {
-        let info = scrollbar(bar.target, bar.horizontal)?;
+        let info = bar.scroll_info()?;
         Thumb::measure(
             info,
             if bar.horizontal {
-                rect.width()
+                rect.width().min(bounds(bar.target).width())
             } else {
                 rect.height()
             },
@@ -1379,32 +1442,24 @@ impl App {
         let position = thumb.position(coord.saturating_sub(grab));
         if bar.is_list() {
             send(bar.target, LB_SETTOPINDEX, position as usize, 0);
+        } else if bar.horizontal {
+            set_editor_horizontal_position(bar.target, position);
         } else if thumb.range > u16::MAX.into()
             || matches!(
                 unsafe { GetDlgCtrlID(bar.target) } as usize,
                 codex::TRANSCRIPT_ID | codex::INPUT_ID
             )
         {
-            let mut scroll = Point {
+            let scroll = Point {
                 x: scrollbar(bar.target, true).map_or(0, |bar| bar.position),
-                y: scrollbar(bar.target, false).map_or(0, |bar| bar.position),
+                y: position,
             };
-            if bar.horizontal {
-                scroll.x = position;
-            } else {
-                scroll.y = position;
-            }
             send(bar.target, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
         } else {
-            set_scroll_thumb(bar.target, bar.horizontal, position);
-            let message = if bar.horizontal {
-                WM_HSCROLL
-            } else {
-                WM_VSCROLL
-            };
+            set_scroll_thumb(bar.target, false, position);
             send(
                 bar.target,
-                message,
+                WM_VSCROLL,
                 5 | ((position as u16 as usize) << 16),
                 0,
             );
@@ -3805,6 +3860,86 @@ mod tests {
         );
         unsafe { DestroyWindow(window) };
         Ok(())
+    }
+
+    #[test]
+    fn editor_horizontal_scrollbar_follows_content() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let class = "MakerHorizontalScrollbarTest";
+        setup(class, window_proc)?;
+        register()?;
+        let window = main_window(class)?;
+        let result = (|| {
+            let mut app = App::new(window)?;
+            app.settings.wrap = false;
+            app.settings.font = "Consolas".into();
+            app.settings.points = 11;
+            app.apply_preferences();
+            app.add_document(None, "Horizontal".into(), "short", Encoding::default())?;
+            let group = app.active_group();
+            let editor = app.editor().unwrap();
+            show(window, true);
+            let bar = |app: &App| app.chrome.panes[group].bars[1];
+            let scroll = || {
+                let mut position = Point::default();
+                send(editor, EM_GETSCROLLPOS, 0, &mut position as *mut _ as isize);
+                position
+            };
+            let height = bounds(editor).height();
+            assert!(!bar(&app).visible);
+            let mut long = "wide text ".repeat(180);
+            long.push_str(&"\nMore text".repeat(120));
+            set_editor_text(editor, &long);
+            app.redraw_scroll_position(editor);
+            let horizontal = bar(&app);
+            assert!(horizontal.visible);
+            assert!(bounds(editor).height() < height);
+            let info = horizontal.scroll_info().unwrap();
+            let end = info.max - info.page as i32 + 1;
+            assert!(end > 0 && end < info.max);
+            let position = Point { x: 0, y: 80 };
+            send(editor, EM_SETSCROLLPOS, 0, &position as *const _ as isize);
+            let y = scroll().y;
+            assert!(y > 0);
+            app.scroll_to(EDITOR_SCROLL_FIRST + 2 * group + 1, i32::MAX, 0);
+            assert_eq!(scroll().x, end);
+            assert_eq!(scroll().y, y);
+            let overflow = Point { x: info.max, y };
+            send(editor, EM_SETSCROLLPOS, 0, &overflow as *const _ as isize);
+            app.redraw_scroll_position(editor);
+            assert_eq!(scroll().x, end);
+            set_editor_text(editor, "short once more");
+            unsafe { UpdateWindow(editor) };
+            app.redraw_scroll_position(editor);
+            assert!(!bar(&app).visible);
+            assert_eq!(bounds(editor).height(), height);
+            assert_eq!(scroll().x, 0);
+            set_editor_text(editor, &long);
+            app.redraw_scroll_position(editor);
+            assert!(bar(&app).visible);
+            app.settings.wrap = true;
+            app.apply_preferences();
+            assert!(!bar(&app).visible);
+            assert_eq!(bounds(editor).height(), height);
+            app.settings.wrap = false;
+            app.apply_preferences();
+            assert!(bar(&app).visible);
+            set_editor_text(editor, &"x".repeat(52));
+            unsafe { UpdateWindow(editor) };
+            app.redraw_scroll_position(editor);
+            assert!(!bar(&app).visible);
+            let full = relative_rect(editor, window);
+            place(editor, full.left, full.top, app.px(240), full.height());
+            app.redraw_scroll_position(editor);
+            assert!(bar(&app).visible);
+            place(editor, full.left, full.top, full.width(), full.height());
+            app.redraw_scroll_position(editor);
+            assert!(!bar(&app).visible);
+            assert_eq!(bounds(editor).height(), height);
+            Ok(())
+        })();
+        unsafe { DestroyWindow(window) };
+        result
     }
 
     #[test]
