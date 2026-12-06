@@ -479,7 +479,7 @@ impl Drop for RangeColor {
 
 #[repr(C)]
 struct UnknownVtable {
-    query: unsafe extern "system" fn(*mut Unknown, *const Guid, *mut *mut TextDocument) -> i32,
+    query: unsafe extern "system" fn(*mut Unknown, *const Guid, *mut *mut c_void) -> i32,
     add_ref: usize,
     release: unsafe extern "system" fn(*mut Unknown) -> u32,
 }
@@ -487,6 +487,26 @@ struct UnknownVtable {
 #[repr(C)]
 struct Unknown {
     vtable: *const UnknownVtable,
+}
+
+#[repr(C)]
+struct TextServicesVtable {
+    unknown: UnknownVtable,
+    send_message: usize,
+    draw: usize,
+    horizontal_scroll: unsafe extern "system" fn(
+        *mut TextServices,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+    ) -> i32,
+}
+
+#[repr(C)]
+struct TextServices {
+    vtable: *const TextServicesVtable,
 }
 
 #[repr(C)]
@@ -654,7 +674,7 @@ struct TrackMouse {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScrollInfo {
     size: u32,
     mask: u32,
@@ -754,6 +774,7 @@ unsafe extern "system" {
     fn EndPaint(window: Handle, paint: *const PaintStruct) -> i32;
     fn GetScrollInfo(window: Handle, axis: i32, info: *mut ScrollInfo) -> i32;
     fn SetScrollInfo(window: Handle, axis: i32, info: *const ScrollInfo, redraw: i32) -> i32;
+    fn ShowScrollBar(window: Handle, axis: i32, show: i32) -> i32;
     pub fn GetDpiForWindow(window: Handle) -> u32;
     fn SetProcessDpiAwarenessContext(context: Handle) -> i32;
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
@@ -1250,16 +1271,23 @@ pub fn setup(class: &str, proc: Proc) -> io::Result<()> {
 }
 
 pub fn register_class(class: &str, proc: Proc) -> io::Result<()> {
+    const MAKER_ICON: usize = 101;
     let class = wide(class);
     unsafe {
+        let instance = GetModuleHandleW(null());
+        let maker_icon = LoadIconW(instance, MAKER_ICON as *const u16);
         let description = WindowClass {
             size: size_of::<WindowClass>() as u32,
             style: 0x000b,
             proc: Some(proc),
             class_extra: 0,
             window_extra: 0,
-            instance: GetModuleHandleW(null()),
-            icon: LoadIconW(0, 32512 as *const u16),
+            instance,
+            icon: if maker_icon != 0 {
+                maker_icon
+            } else {
+                LoadIconW(0, 32512 as *const u16)
+            },
             cursor: LoadCursorW(0, 32512 as *const u16),
             background: 0,
             menu: null(),
@@ -1908,6 +1936,16 @@ pub fn hide_native_vertical_scroll(window: Handle, recalculate: bool) {
     }
 }
 
+pub fn show_native_horizontal_scroll(window: Handle, visible: bool) {
+    const GWL_STYLE: i32 = -16;
+    unsafe {
+        let shown = GetWindowLongW(window, GWL_STYLE) & WS_HSCROLL as i32 != 0;
+        if shown != visible {
+            ShowScrollBar(window, 0, i32::from(visible)); // SB_HORZ
+        }
+    }
+}
+
 fn paint_region(window: Handle, draw: impl FnOnce(Handle, Rect, Rect)) {
     let mut context: PaintStruct = unsafe { std::mem::zeroed() };
     let dc = unsafe { BeginPaint(window, &mut context) };
@@ -2003,6 +2041,39 @@ pub fn scrollbar(window: Handle, horizontal: bool) -> Option<ScrollInfo> {
     };
     let result = unsafe { GetScrollInfo(window, i32::from(!horizontal), &mut info) };
     (result != 0).then_some(info)
+}
+
+pub fn rich_edit_horizontal_scroll(window: Handle) -> Option<ScrollInfo> {
+    const IID: Guid = Guid(
+        0x8d33f740,
+        0xcf58,
+        0x11ce,
+        [0xa8, 0x9d, 0, 0xaa, 0, 0x6c, 0xad, 0xc5],
+    );
+    let service = editor_interface::<TextServices>(window, &IID)?;
+    let mut info = ScrollInfo::default();
+    let mut page = 0;
+    let mut enabled = 0;
+    unsafe {
+        let table = &*(*service).vtable;
+        let result = (table.horizontal_scroll)(
+            service,
+            &mut info.min,
+            &mut info.max,
+            &mut info.position,
+            &mut page,
+            &mut enabled,
+        );
+        (table.unknown.release)(service.cast());
+        if result < 0 {
+            return None;
+        }
+    }
+    info.page = page.max(0) as u32;
+    if enabled == 0 {
+        info.max = info.min;
+    }
+    Some(info)
 }
 
 impl ScrollInfo {
@@ -3442,21 +3513,21 @@ fn text_document(window: Handle) -> Option<*mut TextDocument> {
         0x11ce,
         [0x80, 0x98, 0, 0xaa, 0, 0x47, 0xbe, 0x5d],
     );
+    editor_interface(window, &IID)
+}
+
+fn editor_interface<T>(window: Handle, iid: &Guid) -> Option<*mut T> {
     let mut rich: *mut Unknown = null_mut();
     send(window, 0x0400 + 60, 0, &mut rich as *mut _ as isize);
     if rich.is_null() {
         return None;
     }
-    // IRichEditOle and ITextDocument both start with the three IUnknown methods.
     unsafe {
-        let mut doc: *mut TextDocument = null_mut();
+        let mut interface = null_mut();
         let rich_table = &*(*rich).vtable;
-        let queried = (rich_table.query)(rich, &IID, &mut doc);
+        let queried = (rich_table.query)(rich, iid, &mut interface);
         (rich_table.release)(rich);
-        if queried < 0 || doc.is_null() {
-            return None;
-        }
-        Some(doc)
+        (queried >= 0 && !interface.is_null()).then_some(interface.cast())
     }
 }
 

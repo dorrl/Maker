@@ -516,6 +516,7 @@ dependencies = [
  "base64",
  "crc32fast",
  "ego-tree",
+ "find-msvc-tools",
  "gif",
  "image",
  "pdfium-render",

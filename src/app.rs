@@ -4299,7 +4299,10 @@ impl App {
             (audio_view::PITCH_LABEL | audio_view::SPEED_LABEL | audio_view::GAIN_LABEL, 0) => {
                 self.focus_audio_field(sender)
             }
-            (data_view::PRETTY_EDITOR, EN_CHANGE) => self.pretty_changed(sender),
+            (data_view::PRETTY_EDITOR, EN_CHANGE) => {
+                self.pretty_changed(sender);
+                chrome::queue_scroll_sync(self.window, sender);
+            }
             (data_view::TREE_INPUT, EN_CHANGE) => self.layout_tree_edits(Some(sender)),
             (data_view::EDIT_VALUE, 0) => self.edit_selected_tree_value(sender),
             (data_view::TREE, 4)
@@ -4333,6 +4336,7 @@ impl App {
             }
             (EDITOR, EN_CHANGE) => {
                 self.changed(sender);
+                chrome::queue_scroll_sync(self.window, sender);
                 if self.editor() == Some(sender)
                     && unsafe { GetFocus() } == sender
                     && (!chrome::deleting_text(sender)
