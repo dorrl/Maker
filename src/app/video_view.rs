@@ -803,7 +803,7 @@ impl View {
         if let Some(bitmap) = self.gif.as_ref().and_then(|gif| gif.bitmap.as_ref())
             && let Some(frame) = fit_video(area, self.aspect)
         {
-            bitmap.draw(
+            bitmap.draw_smooth(
                 dc,
                 Rect {
                     left: frame.left,

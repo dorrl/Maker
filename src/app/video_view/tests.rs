@@ -139,14 +139,21 @@ fn animated_gif_plays_seeks_rewinds_and_releases_its_frame() -> io::Result<()> {
                     view.paint_surface(dc, Rect::from_size(0, 0, 20, 20), PAINT.get().unwrap());
                 })
             };
-            if view.ready && sample(Point { x: 15, y: 15 })? == color {
-                assert_eq!(sample(Point { x: 5, y: 5 })?, rgb(255, 0, 0));
+            let matches_color = |sample: u32, expected: u32| {
+                (0..3).all(|channel| {
+                    let shift = channel * 8;
+                    ((sample >> shift) as u8).abs_diff((expected >> shift) as u8) <= 24
+                })
+            };
+            let sampled = sample(Point { x: 15, y: 15 })?;
+            if view.ready && matches_color(sampled, color) {
+                assert!(matches_color(sample(Point { x: 5, y: 5 })?, rgb(255, 0, 0)));
                 assert!((view.duration - 0.5).abs() < 0.001);
                 return Ok(());
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "GIF frame was not rendered"
+                "GIF frame sampled {sampled:#08x}, expected {color:#08x}"
             );
             thread::sleep(std::time::Duration::from_millis(4));
         }

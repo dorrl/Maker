@@ -1,5 +1,5 @@
 use super::{
-    Pixels,
+    Pixels, TileRegion,
     edit::{Position, Region},
     i18n, raster_pixels,
 };
@@ -7,8 +7,14 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use image::Rgba;
 use pdfium_render::prelude::*;
 use resvg::tiny_skia;
-use std::collections::VecDeque;
-use std::{io, path::Path, sync::LazyLock};
+use std::collections::{BTreeSet, VecDeque};
+use std::{
+    io::{self, Cursor},
+    path::Path,
+    sync::{Arc, LazyLock},
+};
+
+mod text_move;
 
 const DRAFT: &str = "\0Maker PDF\n";
 const HISTORY_BYTES: usize = 48 * 1024 * 1024;
@@ -49,13 +55,14 @@ struct Object {
 }
 
 struct Snapshot {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     revision: u64,
     page: i32,
 }
 
 pub(in crate::app) struct Document {
     document: PdfDocument<'static>,
+    source: Arc<[u8]>,
     page: i32,
     revision: u64,
     next_revision: u64,
@@ -68,15 +75,15 @@ pub(in crate::app) struct Document {
 
 impl Document {
     pub fn open(bytes: Vec<u8>, dirty: bool, page: i32) -> io::Result<Self> {
-        let document = engine()?
-            .load_pdf_from_byte_vec(bytes, None)
-            .map_err(io::Error::other)?;
+        let source = Arc::from(bytes);
+        let document = load(Arc::clone(&source))?;
         if document.pages().is_empty() {
             return Err(io::Error::other(i18n::text("pdf.empty")));
         }
         Ok(Self {
             page: page.clamp(0, document.pages().len() - 1),
             document,
+            source,
             revision: 0,
             next_revision: 1,
             saved: (!dirty).then_some(0),
@@ -101,11 +108,11 @@ impl Document {
     }
 
     pub fn bytes(&self) -> io::Result<Vec<u8>> {
-        self.document.save_to_bytes().map_err(io::Error::other)
+        Ok(self.source.to_vec())
     }
 
     pub fn draft(&self) -> io::Result<String> {
-        Ok(format!("{DRAFT}{}", STANDARD.encode(self.bytes()?)))
+        Ok(format!("{DRAFT}{}", STANDARD.encode(&self.source)))
     }
 
     pub(super) fn render(&mut self) -> io::Result<Pixels> {
@@ -117,6 +124,15 @@ impl Document {
         self.objects = objects;
         self.device_to_page = device_to_page;
         Ok(pixels)
+    }
+
+    pub(super) fn tile_job(
+        &self,
+        region: TileRegion,
+    ) -> io::Result<impl FnOnce() -> io::Result<Pixels> + Send + 'static> {
+        let bytes = Arc::clone(&self.source);
+        let index = self.page;
+        Ok(move || render_tile(bytes, index, region))
     }
 
     pub(super) fn navigate(&mut self, step: i32) -> io::Result<Option<Pixels>> {
@@ -211,7 +227,7 @@ impl Document {
         if self.text(id)? == value {
             return Ok(None);
         }
-        self.edit(|page| {
+        self.edit(None, |page| {
             let mut object = page.objects().get(id).map_err(io::Error::other)?;
             if let Some(text) = object.as_text_object_mut() {
                 if text.set_text(&value).is_err() || text.text() != value {
@@ -235,7 +251,7 @@ impl Document {
         let transform = map
             .pre_concat(change)
             .pre_concat(map.invert().unwrap_or_default());
-        self.edit(|page| {
+        self.edit(Some((ids, transform)), |page| {
             for &id in ids {
                 page.objects()
                     .get(id)
@@ -258,7 +274,7 @@ impl Document {
 
     pub(super) fn recolor(&mut self, id: usize, color: Rgba<u8>) -> io::Result<Pixels> {
         let [r, g, b, a] = color.0;
-        self.edit(|page| {
+        self.edit(None, |page| {
             let mut object = page.objects().get(id).map_err(io::Error::other)?;
             let color = PdfColor::new(r, g, b, a);
             object.set_fill_color(color).map_err(io::Error::other)?;
@@ -279,7 +295,7 @@ impl Document {
         }
         let mut ids = ids.to_vec();
         ids.sort_unstable_by(|a, b| b.cmp(a));
-        self.edit(|page| {
+        self.edit(None, |page| {
             for &id in &ids {
                 page.objects_mut()
                     .remove_object_at_index(id)
@@ -292,25 +308,58 @@ impl Document {
 
     fn edit(
         &mut self,
+        transform: Option<(&[usize], tiny_skia::Transform)>,
         apply: impl FnOnce(&mut PdfPage<'static>) -> io::Result<()>,
     ) -> io::Result<Pixels> {
-        let before = self.snapshot()?;
-        // Edit a copy so a rejected font, failed redraw or incomplete mutation leaves the open PDF intact.
-        let document = engine()?
-            .load_pdf_from_byte_vec(before.bytes.clone(), None)
-            .map_err(io::Error::other)?;
-        {
-            let mut page = document.pages().get(self.page).map_err(io::Error::other)?;
-            page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
-            apply(&mut page)?;
-            page.regenerate_content().map_err(io::Error::other)?;
-        }
-        let Frame {
-            pixels,
-            objects,
-            device_to_page,
-        } = render(&document, self.page)?;
+        let before = self.snapshot();
+        let working = load(Arc::clone(&before.bytes))?;
+        let mut page = working.pages().get(self.page).map_err(io::Error::other)?;
+        page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+        let localized = transform.and_then(|(ids, matrix)| {
+            let objects = page.objects();
+            let (text_ids, origins): (Vec<_>, Vec<_>) = objects
+                .as_range()
+                .filter_map(|id| {
+                    let object = objects.get(id).ok()?;
+                    let text = object.as_text_object()?;
+                    let origin = text
+                        .matrix()
+                        .ok()
+                        .map(|matrix| tiny_skia::Point::from_xy(matrix.e(), matrix.f()));
+                    Some((id, origin))
+                })
+                .unzip();
+            let selected = ids
+                .iter()
+                .map(|id| text_ids.binary_search(id).ok())
+                .collect::<Option<BTreeSet<_>>>()?;
+            text_move::write(&before.bytes, self.page, &selected, &origins, matrix)
+        });
+        apply(&mut page)?;
+        // Rendering the edited object graph before serialization still uses the original fonts.
+        let (expected, _) = render_bitmap(&page)?;
+        let expected_text = page_text(&page)?;
+        let candidate =
+            localized.and_then(|bytes| verified(bytes, self.page, &expected, &expected_text).ok());
+        let (
+            source,
+            document,
+            Frame {
+                pixels,
+                objects,
+                device_to_page,
+            },
+        ) = match candidate {
+            Some(candidate) => candidate,
+            None => {
+                page.regenerate_content().map_err(io::Error::other)?;
+                drop(page);
+                let bytes = working.save_to_bytes().map_err(io::Error::other)?;
+                verified(bytes, self.page, &expected, &expected_text)?
+            }
+        };
         self.document = document;
+        self.source = source;
         self.objects = objects;
         self.device_to_page = device_to_page;
         self.revision = self.next_revision;
@@ -320,12 +369,12 @@ impl Document {
         Ok(pixels)
     }
 
-    fn snapshot(&self) -> io::Result<Snapshot> {
-        Ok(Snapshot {
-            bytes: self.bytes()?,
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            bytes: Arc::clone(&self.source),
             revision: self.revision,
             page: self.page,
-        })
+        }
     }
 
     fn record(&mut self, snapshot: Snapshot) {
@@ -352,10 +401,9 @@ impl Document {
         let Some(next) = next else {
             return Ok(None);
         };
-        let current = self.snapshot()?;
-        let document = engine()?
-            .load_pdf_from_byte_vec(next.bytes.clone(), None)
-            .map_err(io::Error::other)?;
+        let current = self.snapshot();
+        let source = Arc::clone(&next.bytes);
+        let document = load(Arc::clone(&source))?;
         let Frame {
             pixels,
             objects,
@@ -364,6 +412,7 @@ impl Document {
         self.page = next.page;
         self.revision = next.revision;
         self.document = document;
+        self.source = source;
         self.objects = objects;
         self.device_to_page = device_to_page;
         if redo {
@@ -377,14 +426,99 @@ impl Document {
     }
 }
 
+fn load(bytes: Arc<[u8]>) -> io::Result<PdfDocument<'static>> {
+    engine()?
+        .load_pdf_from_reader(Cursor::new(bytes), None)
+        .map_err(io::Error::other)
+}
+
+fn verified(
+    bytes: Vec<u8>,
+    index: i32,
+    expected: &Pixels,
+    expected_text: &str,
+) -> io::Result<(Arc<[u8]>, PdfDocument<'static>, Frame)> {
+    let bytes: Arc<[u8]> = Arc::from(bytes);
+    let document = load(Arc::clone(&bytes))?;
+    let page = document.pages().get(index).map_err(io::Error::other)?;
+    let frame = render_page(&page)?;
+    if !same_appearance(expected, &frame.pixels) || page_text(&page)? != expected_text {
+        return Err(io::Error::other(i18n::text("pdf.edit.preserve")));
+    }
+    drop(page);
+    Ok((bytes, document, frame))
+}
+
+fn page_text(page: &PdfPage<'_>) -> io::Result<String> {
+    Ok(page
+        .text()
+        .map_err(io::Error::other)?
+        .all()
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect())
+}
+
+fn same_appearance(expected: &Pixels, actual: &Pixels) -> bool {
+    if (expected.width, expected.height) != (actual.width, actual.height) {
+        return false;
+    }
+    const BLOCK: usize = 24;
+    let width = expected.width as usize;
+    let mut changed = vec![0u8; width.div_ceil(BLOCK)];
+    for (y, (a, b)) in expected
+        .bgra
+        .chunks_exact(width * 4)
+        .zip(actual.bgra.chunks_exact(width * 4))
+        .enumerate()
+    {
+        if y % BLOCK == 0 {
+            changed.fill(0);
+        }
+        for (x, (a, b)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+            // Allow small antialiasing differences at glyph edges, even within otherwise white pages.
+            if a.iter().zip(b).any(|(&a, &b)| a.abs_diff(b) > 36) {
+                changed[x / BLOCK] += 1;
+                if changed[x / BLOCK] > 8 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 pub(in crate::app) fn draft_bytes(draft: &str) -> Option<io::Result<Vec<u8>>> {
     draft
         .strip_prefix(DRAFT)
         .map(|encoded| STANDARD.decode(encoded).map_err(io::Error::other))
 }
 
+fn render_tile(bytes: Arc<[u8]>, index: i32, region: TileRegion) -> io::Result<Pixels> {
+    let document = load(bytes)?;
+    let page = document.pages().get(index).map_err(io::Error::other)?;
+    let crop = region.area;
+    let config = PdfRenderConfig::new()
+        .set_fixed_size(region.size.0, region.size.1)
+        .set_origin(-crop.left, -crop.top);
+    let mut bitmap = PdfBitmap::empty(crop.width(), crop.height(), PdfBitmapFormat::BGRA)
+        .map_err(io::Error::other)?;
+    page.render_into_bitmap_with_config(&mut bitmap, &config)
+        .map_err(io::Error::other)?;
+    let mut pixels = raster_pixels(
+        (crop.width() as u32, crop.height() as u32),
+        bitmap.as_rgba_bytes(),
+    );
+    pixels.tile = Some(region);
+    Ok(pixels)
+}
+
 fn render(document: &PdfDocument<'_>, index: i32) -> io::Result<Frame> {
     let page = document.pages().get(index).map_err(io::Error::other)?;
+    render_page(&page)
+}
+
+fn render_bitmap(page: &PdfPage<'_>) -> io::Result<(Pixels, PdfRenderConfig)> {
     let (width, height) = (page.width().value, page.height().value);
     let scale = RENDER_SIDE / width.max(height);
     let (w, h) = (
@@ -393,6 +527,16 @@ fn render(document: &PdfDocument<'_>, index: i32) -> io::Result<Frame> {
     );
     let config = PdfRenderConfig::new().set_fixed_size(w, h);
     let bitmap = page.render_with_config(&config).map_err(io::Error::other)?;
+    let pixels = raster_pixels(
+        (bitmap.width() as u32, bitmap.height() as u32),
+        bitmap.as_rgba_bytes(),
+    );
+    Ok((pixels, config))
+}
+
+fn render_page(page: &PdfPage<'_>) -> io::Result<Frame> {
+    let (pixels, config) = render_bitmap(page)?;
+    let (w, h) = (pixels.width, pixels.height);
     let coord = |x, y| {
         page.pixels_to_points(x, y, &config)
             .map_err(io::Error::other)
@@ -462,10 +606,6 @@ fn render(document: &PdfDocument<'_>, index: i32) -> io::Result<Frame> {
             })
         })
         .collect();
-    let pixels = raster_pixels(
-        (bitmap.width() as u32, bitmap.height() as u32),
-        bitmap.as_rgba_bytes(),
-    );
     Ok(Frame {
         pixels,
         objects,
@@ -512,6 +652,164 @@ pub(super) fn test_pdf() -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win::Rect;
+    use lopdf::{Dictionary, Stream, dictionary};
+
+    fn pdf_with_embedded_formula_font() -> io::Result<Vec<u8>> {
+        let mut document = lopdf::Document::with_version("1.7");
+        let glyph = document.add_object(Stream::new(
+            Dictionary::new(),
+            b"600 0 0 0 550 680 d1 0 0 530 640 re f".to_vec(),
+        ));
+        let formula_font = document.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type3", "Name" => "Formula",
+            "FontBBox" => vec![0.into(), 0.into(), 600.into(), 700.into()],
+            "FontMatrix" => vec![0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into()],
+            "CharProcs" => dictionary! { "A" => glyph },
+            "Encoding" => dictionary! { "Type" => "Encoding", "Differences" => vec![65.into(), "A".into()] },
+            "FirstChar" => 65, "LastChar" => 65, "Widths" => vec![600.into()],
+            "Resources" => Dictionary::new(),
+        });
+        let regular_font = document.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let contents = document.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 1.2 0 0 0.8 4 10 cm BT /Regular 20 Tf 1 0 0 1 16 115 Tm (Move) Tj /Formula 22 Tf 5 Ts [100 (A) 80 (A)] TJ
+              0 Ts 0 -36 Td (AA) Tj ET Q
+              BT /Regular 13 Tf 1 0 0 1 12 22 Tm (Other text) Tj ET"
+                .to_vec(),
+        ));
+        let pages = document.new_object_id();
+        let page = document.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => contents,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 160.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "Regular" => regular_font, "Formula" => formula_font },
+            },
+        });
+        document.set_object(
+            pages,
+            dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            },
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        document.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).map_err(io::Error::other)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn pdf_moves_text_without_rewriting_nearby_embedded_glyphs() -> io::Result<()> {
+        let original = pdf_with_embedded_formula_font()?;
+        let mut pdf = Document::open(original.clone(), false, 0)?;
+        let before = pdf.render()?;
+        let start = pdf.bounds(0).unwrap().low;
+        let formula = pdf.bounds(1).unwrap();
+        let x = formula.low.0.floor() as usize..formula.high.0.ceil() as usize;
+        let y = formula.low.1.floor() as usize..formula.high.1.ceil() as usize;
+        let glyph_pixels = |pixels: &Pixels| -> Vec<u8> {
+            y.clone()
+                .flat_map(|row| {
+                    let offset = row * pixels.width as usize;
+                    pixels.bgra[(offset + x.start) * 4..(offset + x.end) * 4]
+                        .iter()
+                        .copied()
+                })
+                .collect()
+        };
+        let expected_glyphs = glyph_pixels(&before);
+        assert!(expected_glyphs.chunks_exact(4).any(|pixel| pixel[0] < 32));
+        let after = pdf
+            .transform(&[0], tiny_skia::Transform::from_translate(60.0, -200.0))?
+            .unwrap();
+        let average_difference = glyph_pixels(&after)
+            .iter()
+            .zip(&expected_glyphs)
+            .map(|(&a, &b)| usize::from(a.abs_diff(b)))
+            .sum::<usize>() as f32
+            / expected_glyphs.len() as f32;
+        assert!(
+            average_difference < 0.2,
+            "embedded glyph pixel difference {average_difference}"
+        );
+        let moved = pdf.bounds(0).unwrap().low;
+        assert!((moved.0 - start.0 - 60.0).abs() < 0.01);
+        assert!((moved.1 - start.1 + 200.0).abs() < 0.01);
+        let saved = pdf.bytes()?;
+        assert!(saved.starts_with(&original));
+        let mut reopened = Document::open(saved.clone(), false, 0)?;
+        assert!(reopened.render()?.bgra == after.bgra);
+        assert!(pdf.history(false)?.unwrap().bgra == before.bgra);
+        assert!(pdf.bytes()? == original);
+        assert!(pdf.history(true)?.unwrap().bgra == after.bgra);
+        assert!(pdf.history(false)?.unwrap().bgra == before.bgra);
+        pdf.transform(&[1], tiny_skia::Transform::from_translate(0.0, 60.0))?;
+        let formula_moved = pdf.bounds(1).unwrap().low;
+        assert!((formula_moved.1 - formula.low.1 - 60.0).abs() < 0.01);
+        assert!(pdf.bytes()?.starts_with(&original));
+        assert!(reopened.bytes()? == saved);
+        reopened.transform(&[0], tiny_skia::Transform::from_translate(0.0, 90.0))?;
+        assert!(reopened.bytes()?.starts_with(&saved));
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_rejects_a_rewrite_that_would_drop_embedded_glyphs() -> io::Result<()> {
+        let original = pdf_with_embedded_formula_font()?;
+        let mut pdf = Document::open(original.clone(), false, 0)?;
+        let before = pdf.render()?;
+        let error = pdf.recolor(0, Rgba([255, 0, 0, 255])).err().unwrap();
+        assert_eq!(error.to_string(), i18n::text("pdf.edit.preserve"));
+        assert!(pdf.render()?.bgra == before.bgra);
+        assert!(pdf.bytes()? == original);
+        assert!(pdf.history(false)?.is_none());
+        assert!(!pdf.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_detail_matches_the_full_page_crop_and_antialiases_text() -> io::Result<()> {
+        let pdf = Document::open(test_pdf()?, false, 0)?;
+        let size = (1700, 2400);
+        let crop = Rect::from_size(200, 380, 300, 110);
+        let full = pdf
+            .document
+            .pages()
+            .get(0)
+            .map_err(io::Error::other)?
+            .render_with_config(&PdfRenderConfig::new().set_fixed_size(size.0, size.1))
+            .map_err(io::Error::other)?
+            .as_rgba_bytes();
+        let tile = pdf.tile_job(TileRegion { area: crop, size })?()?;
+        assert_eq!((tile.width, tile.height), (crop.width(), crop.height()));
+        assert!(
+            tile.bgra
+                .chunks_exact(4)
+                .any(|pixel| pixel[0] > 0 && pixel[0] < 255)
+        );
+        let mut difference = 0_u64;
+        for (row, y) in tile
+            .bgra
+            .chunks_exact(crop.width() as usize * 4)
+            .zip(crop.top..crop.bottom)
+        {
+            let start = (y * size.0 + crop.left) as usize * 4;
+            difference += row
+                .iter()
+                .zip(&full[start..start + row.len()])
+                .map(|(&tile, &full)| u64::from(tile.abs_diff(full)))
+                .sum::<u64>();
+        }
+        // PDFium may differ by a level of coverage at an antialiased glyph edge.
+        assert!(
+            difference * 4 < tile.bgra.len() as u64,
+            "pixel difference: {difference}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn pdf_page_objects_remain_editable_after_save() -> io::Result<()> {

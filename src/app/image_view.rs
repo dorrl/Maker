@@ -1,4 +1,5 @@
 use super::*;
+use image::GenericImageView;
 use resvg::{tiny_skia, usvg};
 use std::sync::LazyLock;
 
@@ -239,7 +240,7 @@ fn raster_overview(
     let mut overview = if side <= RASTER_OVERVIEW_SIDE {
         image.clone()
     } else {
-        image::imageops::thumbnail(image, bound(size.0), bound(size.1))
+        filtered_thumbnail(image, bound(size.0), bound(size.1))
     };
     if let Some(layers) = layers {
         let transform = tiny_skia::Transform::from_scale(
@@ -253,6 +254,38 @@ fn raster_overview(
     Ok(pixels)
 }
 
+fn filtered_thumbnail(
+    image: &impl GenericImageView<Pixel = image::Rgba<u8>>,
+    width: u32,
+    height: u32,
+) -> image::RgbaImage {
+    if image.dimensions() == (width, height) {
+        return image::RgbaImage::from_fn(width, height, |x, y| image.get_pixel(x, y));
+    }
+    struct Premultiplied<'a, T>(&'a T);
+    impl<T: GenericImageView<Pixel = image::Rgba<u8>>> GenericImageView for Premultiplied<'_, T> {
+        type Pixel = image::Rgba<u16>;
+
+        fn dimensions(&self) -> (u32, u32) {
+            self.0.dimensions()
+        }
+
+        fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+            let [r, g, b, a] = self.0.get_pixel(x, y).0.map(u16::from);
+            image::Rgba([r * a, g * a, b * a, a * 255])
+        }
+    }
+    let reduced = image::imageops::thumbnail(&Premultiplied(image), width, height);
+    image::RgbaImage::from_fn(width, height, |x, y| {
+        let [r, g, b, a] = reduced.get_pixel(x, y).0.map(u32::from);
+        if a < 128 {
+            return image::Rgba([0; 4]);
+        }
+        let channel = |value: u32| ((value * 255 + a / 2) / a).min(255) as u8;
+        image::Rgba([channel(r), channel(g), channel(b), ((a + 127) / 255) as u8])
+    })
+}
+
 fn raster_tile(bytes: &[u8], region: TileRegion, display: Rect) -> Pixels {
     raster_tile_with_layers(bytes, region, display, None).expect("plain raster tile")
 }
@@ -264,21 +297,22 @@ fn raster_tile_with_layers(
     layers: Option<&project::Layers>,
 ) -> io::Result<Pixels> {
     let crop = region.area;
-    let width = display.width().clamp(1, crop.width()) as usize;
-    let height = display.height().clamp(1, crop.height()) as usize;
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        let sy = crop.top as usize + y * crop.height() as usize / height;
-        let row = sy * region.size.0 as usize;
-        for x in 0..width {
-            let sx = crop.left as usize + x * crop.width() as usize / width;
-            let start = (row + sx) * 4;
-            rgba.extend_from_slice(&bytes[start..start + 4]);
-        }
-    }
+    let width = display.width().clamp(1, crop.width()) as u32;
+    let height = display.height().clamp(1, crop.height()) as u32;
+    let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+        region.size.0 as u32,
+        region.size.1 as u32,
+        bytes,
+    )
+    .expect("raster dimensions");
+    let view = source.view(
+        crop.left as u32,
+        crop.top as u32,
+        crop.width() as u32,
+        crop.height() as u32,
+    );
+    let mut image = filtered_thumbnail(&*view, width, height);
     if let Some(layers) = layers {
-        let mut image =
-            image::RgbaImage::from_raw(width as u32, height as u32, rgba).expect("tile dimensions");
         let sx = width as f32 / crop.width() as f32;
         let sy = height as f32 / crop.height() as f32;
         let transform = tiny_skia::Transform::from_row(
@@ -290,9 +324,8 @@ fn raster_tile_with_layers(
             -crop.top as f32 * sy,
         );
         layers.composite(&mut image, transform)?;
-        rgba = image.into_raw();
     }
-    let mut pixels = raster_pixels((width as u32, height as u32), rgba);
+    let mut pixels = raster_pixels((width, height), image.into_raw());
     pixels.tile = Some(region);
     Ok(pixels)
 }
@@ -417,7 +450,7 @@ impl View {
         let pixels = document.render()?;
         let mut view = Self::new(parent, false)?;
         view.pdf = Some(document);
-        view.tools.open_pdf();
+        view.tools = tools::Controls::for_pdf();
         view.set_preview(pixels)?;
         Ok(view)
     }
@@ -529,8 +562,14 @@ impl View {
         };
         let target = self.image_rect(area, preview.size, dpi);
         let display_side = target.width().max(target.height());
-        let basis = if self.svg {
-            if preview.svg_tree.is_none() || display_side <= SVG_MAX_RENDER_SIDE as i32 {
+        let vector = self.svg || self.pdf.is_some();
+        let basis = if vector {
+            if self.pdf.is_some() && display_side <= preview.render_side as i32 {
+                return false;
+            }
+            if self.svg
+                && (preview.svg_tree.is_none() || display_side <= SVG_MAX_RENDER_SIDE as i32)
+            {
                 return false;
             }
             (target.width(), target.height())
@@ -549,7 +588,7 @@ impl View {
                 return false;
             }
             let display = tile.region.display(target);
-            let needed = |side: i32, source| if self.svg { side } else { side.min(source) };
+            let needed = |side: i32, source| if vector { side } else { side.min(source) };
             tile.resolution.0 * 9 / 8 >= needed(display.width(), tile.region.area.width())
                 && tile.resolution.1 * 9 / 8 >= needed(display.height(), tile.region.area.height())
         }) {
@@ -559,7 +598,10 @@ impl View {
             return false;
         };
         let display = region.display(target);
-        let result = if let Some(tree) = preview.svg_tree.clone() {
+        let result = if let Some(pdf) = &self.pdf {
+            pdf.tile_job(region)
+                .and_then(|render| self.queue_render(render))
+        } else if let Some(tree) = preview.svg_tree.clone() {
             self.queue_render(move || {
                 svg_pixels(tree, (basis.0 as u32, basis.1 as u32), Some(region))
             })
@@ -691,6 +733,9 @@ impl View {
                 repaint(self.surface);
             }
         } else {
+            if let Some(preview) = &mut self.preview {
+                preview.tile = None;
+            }
             if let Some(preview) = self
                 .preview
                 .as_mut()
@@ -847,9 +892,9 @@ impl View {
                 .as_ref()
                 .filter(|tile| tile.covers(area, target))
             {
-                tile.bitmap.draw(dc, tile.region.display(target));
+                tile.bitmap.draw_smooth(dc, tile.region.display(target));
             } else {
-                preview.bitmap.draw(dc, target);
+                preview.bitmap.draw_smooth(dc, target);
             }
         });
         self.paint_raster_resize(dc, area, target, preview.size, palette);
@@ -1216,4 +1261,14 @@ mod tests {
         assert!(parse_svg("<svg").is_err());
         Ok(())
     }
+}
+#[test]
+fn raster_detail_downsampling_averages_coverage_and_preserves_alpha() {
+    let pixels = [255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 0, 255, 0, 0, 255];
+    let region = TileRegion {
+        area: Rect::from_size(0, 0, 2, 2),
+        size: (2, 2),
+    };
+    let preview = raster_tile(&pixels, region, Rect::from_size(0, 0, 1, 1));
+    assert_eq!(preview.bgra, [0, 0, 128, 128]);
 }

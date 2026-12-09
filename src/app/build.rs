@@ -44,7 +44,7 @@ impl Tools {
         }
     }
 
-    fn program(&self, name: &'static str) -> Option<PathBuf> {
+    pub(super) fn program(&self, name: &'static str) -> Option<PathBuf> {
         self.programs
             .borrow_mut()
             .entry(name)

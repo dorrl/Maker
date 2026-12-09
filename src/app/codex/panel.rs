@@ -514,13 +514,18 @@ fn clamp_transcript_scroll(window: Handle) {
     let end = transcript_scroll_end(bar);
     if bar.position == end {
         // Rich Edit clamps the scrollbar thumb before it clamps the actual viewport.
-        let mut scroll = Point::default();
-        send(window, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
+        let mut scroll = transcript_scroll_position(window);
         if scroll.y != end {
             scroll.y = end;
-            send(window, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
+            unsafe { DefSubclassProc(window, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize) };
         }
     }
+}
+
+fn transcript_scroll_position(window: Handle) -> Point {
+    let mut scroll = Point::default();
+    send(window, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
+    scroll
 }
 
 extern "system" fn transcript_proc(
@@ -532,30 +537,56 @@ extern "system" fn transcript_proc(
     data: usize,
 ) -> isize {
     let inline = unsafe { &*(data as *const preview::Inline) };
+    if message == WM_ERASEBKGND {
+        return 1;
+    }
+    if message == WM_PAINT && wp == 0 {
+        buffered_paint(window, |dc, area| {
+            if let Some(palette) = PAINT.get() {
+                fill_color(dc, area, palette.editor_rgb);
+            }
+            unsafe { DefSubclassProc(window, WM_PRINTCLIENT, dc as usize, 4) }; // PRF_CLIENT
+            inline.paint(window, dc);
+        });
+        return 0;
+    }
+    if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+        let result = unsafe { DefSubclassProc(window, message, wp, lp) };
+        inline.paint(window, wp as Handle);
+        return result;
+    }
     if inline.mouse(window, message, lp) {
         return 0;
     }
     let owner = unsafe { GetParent(GetParent(window)) };
-    if message == WM_MOUSEWHEEL && wp & 0x0c == 0 {
-        chrome::scroll_editor_wheel(window, wp);
-        clamp_transcript_scroll(window);
-        chrome::queue_scroll_sync(owner, window);
-        if !inline.is_empty() {
-            repaint(window);
-        }
-        return 0;
+    let scrolling = matches!(
+        message,
+        WM_MOUSEWHEEL | WM_VSCROLL | EM_SETSCROLLPOS | EM_SCROLLCARET
+    );
+    let buffered = scrolling && unsafe { IsWindowVisible(window) } != 0;
+    let before = buffered.then(|| transcript_scroll_position(window));
+    if buffered {
+        // Keep Rich Edit from copying old viewport pixels before the buffered paint.
+        painting(window, false);
     }
-    let result = unsafe { DefSubclassProc(window, message, wp, lp) };
+    let result = if message == WM_MOUSEWHEEL && wp & 0x0c == 0 {
+        chrome::scroll_editor_wheel(window, wp);
+        0
+    } else {
+        unsafe { DefSubclassProc(window, message, wp, lp) }
+    };
     if matches!(
         message,
         WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | EM_SCROLLCARET | WM_SIZE
     ) {
         clamp_transcript_scroll(window);
     }
-    match message {
-        WM_PAINT => with_client_dc(window, |dc| inline.paint(window, dc)),
-        WM_PRINTCLIENT => inline.paint(window, wp as Handle),
-        _ => {}
+    if let Some(before) = before {
+        painting(window, true);
+        let after = transcript_scroll_position(window);
+        if (before.x, before.y) != (after.x, after.y) || message == EM_SCROLLCARET {
+            repaint(window);
+        }
     }
     if matches!(
         message,
@@ -568,7 +599,7 @@ extern "system" fn transcript_proc(
             | WM_SIZE
     ) {
         chrome::queue_scroll_sync(owner, window);
-        if !inline.is_empty() {
+        if !scrolling && !inline.is_empty() {
             repaint(window);
         }
     }
