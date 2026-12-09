@@ -919,6 +919,7 @@ struct BitmapInfoHeader {
 
 pub struct AlphaBitmap {
     bitmap: Handle,
+    pixels: *const u8,
     width: i32,
     height: i32,
 }
@@ -952,6 +953,7 @@ impl AlphaBitmap {
             std::ptr::copy_nonoverlapping(bgra.as_ptr(), pixels.cast(), bgra.len());
             Ok(Self {
                 bitmap,
+                pixels: pixels.cast(),
                 width,
                 height,
             })
@@ -960,6 +962,17 @@ impl AlphaBitmap {
 
     pub fn draw(&self, dc: Handle, rect: Rect) {
         self.blend(dc, rect, 255);
+    }
+
+    pub fn draw_smooth(&self, dc: Handle, rect: Rect) {
+        if rect.width() == 0 || rect.height() == 0 {
+            return;
+        }
+        if (rect.width(), rect.height()) == (self.width, self.height)
+            || !bitmap_scale::draw(self, dc, rect)
+        {
+            self.draw(dc, rect);
+        }
     }
 
     pub(crate) fn from_pixmap(pixmap: tiny_skia::Pixmap) -> io::Result<Self> {
@@ -974,22 +987,17 @@ impl AlphaBitmap {
     pub fn thumbnail(&self) -> io::Result<Self> {
         let width = (self.width / 2).max(1);
         let height = (self.height / 2).max(1);
-        let bitmap = Self::new(
-            width,
-            height,
-            &vec![0; width as usize * height as usize * 4],
-        )?;
-        unsafe {
-            let dc = CreateCompatibleDC(0);
-            if dc == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let previous = SelectObject(dc, bitmap.bitmap);
-            self.draw(dc, Rect::from_size(0, 0, width, height));
-            SelectObject(dc, previous);
-            DeleteDC(dc);
-        }
-        Ok(bitmap)
+        let pixels = unsafe {
+            std::slice::from_raw_parts(self.pixels, self.width as usize * self.height as usize * 4)
+        };
+        let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+            self.width as u32,
+            self.height as u32,
+            pixels,
+        )
+        .expect("bitmap dimensions match the DIB");
+        let reduced = image::imageops::thumbnail(&source, width as u32, height as u32);
+        Self::new(width, height, reduced.as_raw())
     }
 
     pub fn draw_clipped(&self, dc: Handle, rect: Rect, clip: Rect, opacity: u8) {
@@ -1029,6 +1037,8 @@ impl AlphaBitmap {
         }
     }
 }
+
+mod bitmap_scale;
 
 fn blend_pixels(dc: Handle, rect: Rect, source: Handle, area: Rect, opacity: u8) {
     unsafe {
@@ -1100,6 +1110,30 @@ pub fn update_includes(window: Handle, point: Point) -> bool {
         DeleteObject(region);
         includes
     }
+}
+
+#[cfg(test)]
+#[test]
+fn smooth_bitmap_scaling_interpolates_without_changing_unscaled_pixels() -> io::Result<()> {
+    let bitmap = AlphaBitmap::new(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255])?;
+    let scaled = Rect::from_size(0, 0, 16, 4);
+    let middle = rendered_pixel(Point { x: 8, y: 2 }, |dc| bitmap.draw_smooth(dc, scaled))?;
+    assert!(
+        middle > rgb(48, 48, 48) && middle < rgb(224, 224, 224),
+        "{middle:#08x}"
+    );
+    let native = rendered_pixel(Point { x: 1, y: 0 }, |dc| {
+        bitmap.draw_smooth(dc, Rect::from_size(0, 0, 2, 1));
+    })?;
+    assert_eq!(native, rgb(255, 255, 255));
+    let translucent = AlphaBitmap::new(2, 1, &[0, 0, 255, 255, 0, 0, 0, 0])?;
+    let edge = rendered_pixel(Point { x: 8, y: 2 }, |dc| {
+        fill_color(dc, scaled, rgb(255, 255, 255));
+        translucent.draw_smooth(dc, scaled);
+    })?;
+    assert_eq!(edge & 255, 255);
+    assert!((48..224).contains(&((edge >> 16) & 255)), "{edge:#08x}");
+    Ok(())
 }
 
 #[cfg(test)]

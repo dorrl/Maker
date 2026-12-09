@@ -1340,7 +1340,11 @@ impl App {
     pub(super) fn redraw_scroll_position(&mut self, target: Handle) {
         let id = unsafe { GetDlgCtrlID(target) } as usize;
         if matches!(id, codex::INPUT_ID | codex::TRANSCRIPT_ID) {
-            self.sync_scrollbars();
+            if let Some(group) = self.chrome.panes.iter().position(|pane| {
+                pane.bars[0].target == target || pane.codex_input_scroll.target == target
+            }) {
+                self.sync_pane_scrollbars(group);
+            }
             return;
         }
         swatches::scrolled(target);

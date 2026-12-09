@@ -670,7 +670,7 @@ impl Editor {
         fill(dc, area, palette.background);
         let rect = self.preview_area(area);
         if let Some(frame) = &self.composed {
-            frame.draw(dc, rect);
+            frame.draw_smooth(dc, rect);
         }
         if let Some(clip) = self
             .selected

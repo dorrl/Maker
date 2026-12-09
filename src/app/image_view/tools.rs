@@ -341,9 +341,11 @@ impl ShapeMenuLayout {
 }
 
 impl Controls {
-    pub(super) fn open_pdf(&mut self) {
-        self.editing = true;
-        self.tool = Tool::Select;
+    pub(super) fn for_pdf() -> Self {
+        Self {
+            tool: Tool::Select,
+            ..Self::default()
+        }
     }
 
     pub(super) fn cancel_selection_resize(&mut self) -> bool {
@@ -494,9 +496,10 @@ impl Controls {
         (y + row).min(area.bottom)
     }
 
-    fn label(&self, button: Button) -> String {
+    fn label(&self, button: Button, pdf: bool) -> String {
         let key = match button {
             Button::Toggle if self.editing => "image.edit.done",
+            Button::Toggle if pdf => "pdf.edit",
             Button::Toggle => "image.edit",
             Button::Tool(Tool::Select) => "image.select",
             Button::Tool(Tool::Pan) => "image.pan",
@@ -753,7 +756,7 @@ impl View {
                                     left: glyph_rect.right + 4,
                                     ..rect
                                 },
-                                &self.tools.label(button),
+                                &self.tools.label(button, self.pdf.is_some()),
                                 palette.font,
                                 palette.foreground,
                                 false,
@@ -777,7 +780,7 @@ impl View {
                         return;
                     }
                     let px = |n| n * palette.dpi / 96;
-                    let label = self.tools.label(button);
+                    let label = self.tools.label(button, self.pdf.is_some());
                     let w = (px(22) + (label.chars().count() as i32 * px(11))).min(area.width());
                     let x = rc.left.min(area.right - w).max(area.left);
                     let tooltip = Rect::from_size(x, top + px(3), w, px(25));
@@ -844,7 +847,7 @@ impl View {
                     right: row.right - px(25),
                     ..row
                 },
-                &self.tools.label(Button::Tool(tool)),
+                &self.tools.label(Button::Tool(tool), false),
                 palette.font,
                 palette.foreground,
                 false,
@@ -2631,7 +2634,12 @@ impl App {
         view.tools.clear_element_selection();
         view.tools.svg_selected = element.filter(|id| view.object_bounds(*id).is_some());
         view.tools.selected = None;
+        view.pending = None;
+        view.failed = false;
         let result = view.set_preview(pixels);
+        if result.is_ok() {
+            view.update_tile(view.canvas(bounds(view.surface), self.dpi), self.dpi);
+        }
         repaint(view.surface);
         self.update_document_dirty(index);
         self.update_status();
@@ -2971,7 +2979,9 @@ impl App {
             return false;
         }
         if ctrl && matches!(key, 0x59 | 0x5a) {
-            if let Err(error) = self.image_history(index, key == 0x59 || shift) {
+            if (view.pdf.is_none() || view.tools.editing)
+                && let Err(error) = self.image_history(index, key == 0x59 || shift)
+            {
                 self.show_error(error);
             }
             return true;
@@ -3402,14 +3412,47 @@ fn native_pdf_tab_selects_saves_and_reopens_objects() -> io::Result<()> {
         let index = app.active.unwrap();
         let view = app.documents[index].image.as_ref().unwrap();
         let surface = view.surface;
-        let original = view.object_bounds(0).unwrap();
-        let size = view.preview.as_ref().unwrap().size;
-        let target = view.image_rect(view.canvas(bounds(surface), app.dpi), size, app.dpi);
-        let rect = View::region_rect(original, target, size);
-        let point = Point {
+        assert!(!view.tools.editing);
+        let center = |rect: Rect| Point {
             x: (rect.left + rect.right) / 2,
             y: (rect.top + rect.bottom) / 2,
         };
+        let button_point = |app: &App, wanted| {
+            let view = app.documents[index].image.as_ref().unwrap();
+            let mut point = None;
+            view.tools
+                .layout(bounds(surface), app.dpi, false, true, |button, rect| {
+                    if button == wanted {
+                        point = Some(center(rect));
+                    }
+                });
+            point
+        };
+        assert!(button_point(&app, Button::Tool(Tool::Select)).is_none());
+        let original = view.object_bounds(0).unwrap();
+        let size = view.preview.as_ref().unwrap().size;
+        let target = view.image_rect(view.canvas(bounds(surface), app.dpi), size, app.dpi);
+        let point = center(View::region_rect(original, target, size));
+        app.image_hover(surface, Some(point), Default::default());
+        assert!(app.image_down(surface, point, Default::default())?);
+        let view = app.documents[index].image.as_ref().unwrap();
+        assert!(view.drag.is_some());
+        assert_eq!(view.tools.svg_hover, None);
+        assert_eq!(view.selected_text(), None);
+        app.image_up(surface)?;
+        assert!(!app.documents[index].modified());
+        let next = button_point(&app, Button::NextPage).unwrap();
+        assert!(!app.image_down(surface, next, Default::default())?);
+        assert_eq!(app.documents[index].pdf().unwrap().page(), 1);
+        assert!(app.keyboard_image(surface, 0x21, false, false, false));
+        assert_eq!(app.documents[index].pdf().unwrap().page(), 0);
+        let edit = button_point(&app, Button::Toggle).unwrap();
+        assert!(!app.image_down(surface, edit, Default::default())?);
+        let view = app.documents[index].image.as_ref().unwrap();
+        assert!(view.tools.editing);
+        assert!(view.tools.tool == Tool::Select);
+        let target = view.image_rect(view.canvas(bounds(surface), app.dpi), size, app.dpi);
+        let point = center(View::region_rect(original, target, size));
         let marquee = PointerInput::from_mouse(MK_SHIFT, false);
         app.image_hover(surface, Some(point), marquee);
         assert_eq!(
@@ -3447,6 +3490,12 @@ fn native_pdf_tab_selects_saves_and_reopens_objects() -> io::Result<()> {
         assert!(moved.low.0 > original.low.0);
         assert!(app.documents[index].modified());
         app.recolor_selected_object(index, 0, Rgba([50, 20, 120, 190]))?;
+        assert!(app.keyboard_image(surface, 0x45, false, false, false));
+        assert!(app.keyboard_image(surface, 0x5a, true, false, false));
+        assert_eq!(
+            app.documents[index].pdf().unwrap().color(0),
+            Some(Rgba([50, 20, 120, 190]))
+        );
         assert!(app.keyboard_image(surface, 0x22, false, false, false));
         assert_eq!(app.documents[index].pdf().unwrap().page(), 1);
         assert!(app.save_document(index, false)?);

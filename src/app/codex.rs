@@ -2436,6 +2436,9 @@ mod tests {
             tab.draw();
         }
         app.sync_scrollbars();
+        // Exercise the visible control's scroll path without bringing a test window on screen.
+        unsafe { SetWindowPos(window, 0, -20000, -20000, 0, 0, 0x0055) };
+        assert_ne!(unsafe { IsWindowVisible(transcript) }, 0);
         let start = Point { x: 0, y: 120 };
         send(transcript, EM_SETSCROLLPOS, 0, &start as *const _ as isize);
         let before = scrollbar(transcript, false).unwrap();
@@ -2479,6 +2482,7 @@ mod tests {
         send(transcript, WM_MOUSEWHEEL, (120usize) << 16, 0);
         let bar = scrollbar(transcript, false).unwrap();
         assert!(bar.position < bar.max - bar.page as i32 + 1);
+        unsafe { UpdateWindow(transcript) };
         send(transcript, EM_SETSCROLLPOS, 0, &start as *const _ as isize);
         let panel = &app.documents[index].codex.as_ref().unwrap().panel;
         let moved = panel.inline.rect(transcript, 0).unwrap();

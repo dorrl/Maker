@@ -130,7 +130,7 @@ pub(super) fn audio_length(path: &Path) -> Option<f64> {
 
 fn scale((width, height): (u32, u32)) -> String {
     format!(
-        "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        "scale={width}:{height}:flags=lanczos:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
 }
 
@@ -247,7 +247,7 @@ pub(super) fn composite(
     let mut canvas = Pixmap::from_vec(pixels, IntSize::from_wh(width, height).unwrap())
         .expect("video frame dimensions");
     let paint = PixmapPaint {
-        quality: FilterQuality::Bilinear,
+        quality: FilterQuality::Bicubic,
         ..Default::default()
     };
     for (clip, asset) in project.clips.iter().zip(assets) {

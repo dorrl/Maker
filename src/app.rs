@@ -19,6 +19,7 @@ mod image_view;
 mod media_picker;
 mod media_volume;
 mod motion;
+mod navigation;
 mod panes;
 mod preferences;
 mod session;
@@ -554,6 +555,7 @@ struct App {
     open_anything: Handle,
     editor_panes: Vec<EditorPane>,
     build_tools: build::Tools,
+    navigation: navigation::Navigation,
     chrome: chrome::Chrome,
     dock: dock::Dock,
     audio_drop: Option<audio_view::DropLocation>,
@@ -771,6 +773,10 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
     match message {
         diagnostics::READY => {
             with_app(|app| app.complete_syntax_check(wp as Handle));
+            return 0;
+        }
+        navigation::READY => {
+            with_app(App::complete_definition);
             return 0;
         }
         swatches::OPEN => {
@@ -1289,6 +1295,7 @@ impl App {
             open_anything: button(OPEN_ANYTHING, i18n::text("ui.open.a.file.folder.or.url"))?,
             editor_panes: vec![EditorPane::new(window, 0)?],
             build_tools: build::Tools::new(),
+            navigation: navigation::Navigation::default(),
             chrome: chrome::Chrome::new(window)?,
             dock: dock::Dock::new(window)?,
             audio_drop: None,
@@ -3251,6 +3258,7 @@ impl App {
         if !self.confirm_all_documents() {
             return false;
         }
+        self.navigation = navigation::Navigation::default();
         self.dismiss_completion();
         self.finish_terminal_rename(false, false);
         self.clear_tab_motion();
@@ -4506,6 +4514,8 @@ impl App {
             WORKSPACE => self.show_mode(Mode::Workspace),
             QUICK => self.show_mode(Mode::Quick),
             GOTO => self.show_mode(Mode::Goto),
+            navigation::DEFINITION => self.request_definition()?,
+            navigation::BACK => self.return_from_definition()?,
             EXPLORER => {
                 self.cancel_explorer_edit(false);
                 self.sidebar = !self.sidebar;
@@ -4648,6 +4658,8 @@ impl App {
                 (REPLACE, crate::i18n::text("ui.find.and.replace_2")),
                 (WORKSPACE, crate::i18n::text("ui.search.workspace_2")),
                 (GOTO, crate::i18n::text("ui.go.to.line")),
+                (navigation::DEFINITION, i18n::text("navigation.definition")),
+                (navigation::BACK, i18n::text("navigation.back")),
             ],
             TOOLS => &[
                 (
@@ -4947,6 +4959,14 @@ impl App {
             return true;
         }
         match key {
+            0x7b if !ctrl && !shift && !alt && self.editor() == Some(target) => {
+                self.command(navigation::DEFINITION);
+                return true;
+            }
+            0x25 if alt && !ctrl && !shift && self.editor() == Some(target) => {
+                self.command(navigation::BACK);
+                return true;
+            }
             0x70 if !ctrl && !alt => {
                 if !shift
                     && self.editor() == Some(target)
