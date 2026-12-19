@@ -112,7 +112,6 @@ pub(super) struct Tab {
     diff: String,
     new_changes: bool,
     changed_paths: HashSet<PathBuf>,
-    open_files: Vec<(PathBuf, Option<FileStamp>)>,
     refresh_files: bool,
     redraw_chat: bool,
     redraw_files: bool,
@@ -157,7 +156,6 @@ impl Tab {
             diff: String::new(),
             new_changes: false,
             changed_paths: HashSet::new(),
-            open_files: Vec::new(),
             refresh_files: false,
             redraw_chat: true,
             redraw_files: true,
@@ -1102,20 +1100,6 @@ fn chat(value: &Value) -> Option<Chat> {
     })
 }
 
-#[derive(PartialEq, Eq)]
-struct FileStamp {
-    size: u64,
-    modified: std::time::SystemTime,
-}
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = fs::metadata(path).ok()?;
-    Some(FileStamp {
-        size: metadata.len(),
-        modified: metadata.modified().ok()?,
-    })
-}
-
 fn inside_workspace(path: &Path, root: &Path) -> bool {
     path.ancestors().any(|ancestor| same_path(ancestor, root))
 }
@@ -1205,69 +1189,8 @@ impl App {
         if !std::mem::take(&mut tab.refresh_files) {
             return;
         }
-        let mut changed = std::mem::take(&mut tab.changed_paths);
-        for (path, before) in std::mem::take(&mut tab.open_files) {
-            if file_stamp(&path) != before {
-                changed.insert(path);
-            }
-        }
-        self.reload_codex_changes(&changed);
-        self.files_stale = true;
-        if self.is_tree() && !self.git.open {
-            self.show_files("");
-        }
-        self.request_git_refresh();
-    }
-
-    fn reload_codex_changes(&mut self, changed: &HashSet<PathBuf>) {
-        for index in 0..self.documents.len() {
-            let doc = &self.documents[index];
-            let Some(path) = doc
-                .path
-                .as_deref()
-                .filter(|path| changed.iter().any(|other| same_path(path, other)))
-            else {
-                continue;
-            };
-            if doc.is_preview() || doc.image.is_some() || doc.audio.is_some() || doc.video.is_some()
-            {
-                continue;
-            }
-            if doc.dirty || doc.modified() {
-                self.documents[index].codex_external_change = true;
-                continue;
-            }
-            let Ok((source, encoding)) = text::read(path) else {
-                self.documents[index].codex_external_change = true;
-                continue;
-            };
-            if self.wake_tab(index).is_err() {
-                continue;
-            }
-            let doc = &mut self.documents[index];
-            let editor = doc.editor;
-            let range = selection(editor);
-            let mut scroll = Point::default();
-            send(editor, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
-            if editor_text(editor) != source {
-                doc.data_view = None;
-                doc.auto_pairs.clear();
-                doc.indent = editor_input::Indentation::detect(&source, self.settings.spaces);
-                doc.revision = doc.revision.wrapping_add(1);
-                set_editor_text(editor, &source);
-                send(editor, EM_EMPTYUNDOBUFFER, 0, 0);
-            }
-            doc.encoding = encoding;
-            doc.saved_text = Some(tab_cache::SavedText::capture(editor));
-            doc.codex_external_change = false;
-            send(editor, EM_SETMODIFY, 0, 0);
-            let end = editor_size(editor) as i32;
-            select(editor, range.start.min(end), range.end.min(end));
-            send(editor, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
-            self.format(index, true);
-        }
-        self.layout();
-        self.update_status();
+        let changed = std::mem::take(&mut tab.changed_paths);
+        self.codex_disk_changes(changed);
     }
 
     pub(super) fn codex_control(&mut self, id: usize, event: u16, sender: Handle) {
@@ -1623,23 +1546,7 @@ impl App {
             return Ok(());
         }
         let write = tab.edit_mode;
-        let mut files = Vec::new();
-        if write {
-            for doc in &self.documents {
-                if let Some(path) = doc
-                    .path
-                    .as_ref()
-                    .filter(|path| inside_workspace(path, tab.root()))
-                {
-                    if doc.dirty || doc.modified() {
-                        return Err(io::Error::other(i18n::text("codex.save_first")));
-                    }
-                    files.push((path.clone(), file_stamp(path)));
-                }
-            }
-        }
         let tab = self.documents[index].codex.as_mut().unwrap();
-        tab.open_files = files;
         tab.submit(prompt, write)?;
         tab.draw();
         Ok(())
@@ -1750,13 +1657,6 @@ impl App {
             return Some(true);
         }
         Some(false)
-    }
-
-    pub(super) fn codex_blocks_save(&self, path: &Path) -> bool {
-        self.documents
-            .iter()
-            .filter_map(|doc| doc.codex.as_ref())
-            .any(|tab| tab.writing() && inside_workspace(path, tab.root()))
     }
 }
 
@@ -2328,7 +2228,11 @@ mod tests {
         );
         let wire = start["params"]["input"][1]["text"].as_str().unwrap();
         assert!(wire.ends_with(context));
-        assert!(app.codex_blocks_save(&path));
+        let editor = app.documents[0].editor;
+        set_editor_text(editor, "fn saved_while_codex_runs() {}");
+        app.changed(editor);
+        assert!(app.save_document(0, false)?);
+        assert_eq!(fs::read_to_string(&path)?, "fn saved_while_codex_runs() {}");
         reply(&start, json!({"turn":{"id":"turn-id"}}));
         let command = r#""C:\Windows\PowerShell\powershell.exe" -NoProfile -Command "cargo check""#;
         note(
@@ -2425,7 +2329,6 @@ mod tests {
         );
         app.codex_tick();
         assert!(caption(app.documents[index].codex.as_ref().unwrap().panel.usage).contains("45%"));
-        assert!(!app.codex_blocks_save(&path));
         assert_eq!(editor_text(app.documents[0].editor), source);
         assert!(!app.documents[0].modified());
         {

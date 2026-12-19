@@ -855,6 +855,91 @@ impl App {
         self.sync_scrollbars();
     }
 
+    pub(super) fn rebase_watched_browsers(&mut self, rebase: impl Fn(&Path) -> Option<PathBuf>) {
+        for doc in &mut self.documents {
+            if let Some(view) = &mut doc.browser
+                && let Some(folder) = view.folder().and_then(&rebase)
+            {
+                view.base = folder.clone();
+                doc.label = file_name(&folder).into_owned();
+            }
+        }
+        for view in self
+            .documents
+            .iter_mut()
+            .filter_map(|doc| doc.browser.as_mut())
+            .chain(self.secondary_browser.iter_mut())
+        {
+            if !view.folder {
+                continue;
+            }
+            if let Some(folder) = rebase(&view.base) {
+                view.base = folder;
+            }
+            view.expanded = view
+                .expanded
+                .drain()
+                .map(|path| rebase(&path).unwrap_or(path))
+                .collect();
+        }
+    }
+
+    pub(super) fn refresh_watched_browsers(&mut self, changed: &HashSet<PathBuf>, all: bool) {
+        let mut refreshed = false;
+        for view in self
+            .documents
+            .iter_mut()
+            .filter_map(|doc| doc.browser.as_mut())
+            .chain(self.secondary_browser.iter_mut())
+        {
+            if !view.folder
+                || !(all
+                    || changed.iter().any(|path| {
+                        path.starts_with(&view.base)
+                            && (path == &view.base
+                                || path.parent().is_some_and(|parent| {
+                                    parent == view.base || view.expanded.contains(parent)
+                                }))
+                    }))
+            {
+                continue;
+            }
+            refreshed = true;
+            let query = caption(view.query);
+            if query.is_empty() {
+                let selected = list_selection(view.list).first().copied().and_then(|row| {
+                    view.rows
+                        .get(row)
+                        .and_then(Row::file)
+                        .map(|row| row.path.clone())
+                });
+                let top = send(view.list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+                view.reload_tree();
+                if let Some(path) = selected
+                    && let Some(index) = view
+                        .rows
+                        .iter()
+                        .position(|row| row.file().is_some_and(|row| same_path(&row.path, &path)))
+                {
+                    list_select(view.list, index);
+                }
+                if !view.rows.is_empty() {
+                    send(view.list, LB_SETTOPINDEX, top.min(view.rows.len() - 1), 0);
+                }
+            } else {
+                view.search = None;
+                view.search_due = !is_url(query.trim().trim_matches('"'));
+                if view.search_due {
+                    unsafe { SetTimer(self.window, TIMER, 125, 0) };
+                }
+            }
+        }
+        if refreshed {
+            self.layout_browsers();
+            self.sync_scrollbars();
+        }
+    }
+
     pub(super) fn browser_row_path(&self, window: Handle, row: usize) -> Option<PathBuf> {
         self.browser_for(window)?
             .rows
@@ -1281,6 +1366,28 @@ impl App {
 }
 
 fn get(url: &str) -> io::Result<Response> {
+    let (bytes, status, media, effective_url) = download(url, "=http,https")?;
+    let (body, _) = text::decode(&bytes)
+        .map_err(|_| io::Error::other("본문을 UTF-8 텍스트로 읽을 수 없습니다."))?;
+    let language = response_language(&media, &body);
+    Ok(Response {
+        body,
+        status,
+        language,
+        url: if is_url(&effective_url) {
+            effective_url
+        } else {
+            url.to_owned()
+        },
+    })
+}
+
+pub(super) fn markdown_image(url: &str) -> Option<Vec<u8>> {
+    let (bytes, status, _, _) = download(url, "=https").ok()?;
+    (200..300).contains(&status).then_some(bytes)
+}
+
+fn download(url: &str, protocols: &str) -> io::Result<(Vec<u8>, u16, String, String)> {
     let curl = system_program("curl.exe")?;
     let mut process = Command::new(curl)
         .args([
@@ -1288,9 +1395,9 @@ fn get(url: &str) -> io::Result<Response> {
             "--silent",
             "--globoff",
             "--proto",
-            "=http,https",
+            protocols,
             "--proto-redir",
-            "=http,https",
+            protocols,
             "--location",
             "--max-redirs",
             "5",
@@ -1343,19 +1450,11 @@ fn get(url: &str) -> io::Result<Response> {
     if body.len() as u64 > MAX_RESPONSE {
         return Err(io::Error::other("HTTP 응답이 4 MiB를 초과했습니다."));
     }
-    let (body, _) = text::decode(body)
-        .map_err(|_| io::Error::other("본문을 UTF-8 텍스트로 읽을 수 없습니다."))?;
-    let language = response_language(media, &body);
-    Ok(Response {
-        body,
-        status,
-        language,
-        url: if is_url(effective_url) {
-            effective_url.to_owned()
-        } else {
-            url.to_owned()
-        },
-    })
+    let length = body.len();
+    let media = media.to_owned();
+    let effective_url = effective_url.to_owned();
+    bytes.truncate(length);
+    Ok((bytes, status, media, effective_url))
 }
 
 fn response_language(content_type: &str, body: &str) -> Language {

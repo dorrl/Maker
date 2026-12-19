@@ -1,7 +1,10 @@
+pub(super) mod pictures;
+
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use std::fmt::Write;
+use pictures::{Image, Picture};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Parser, Tag, TagEnd};
+use std::{cell::Cell, collections::HashMap, fmt::Write};
 
 const LINK_PREFIX: &str = "maker-file:";
 pub(in crate::app) const EN_LINK: u32 = 0x070b;
@@ -47,7 +50,18 @@ impl App {
             cursor(32649); // IDC_HAND
             return true;
         }
-        let Some((path, position)) = link.destination().as_deref().and_then(local_target) else {
+        let Some(destination) = link.destination() else {
+            return false;
+        };
+        if browser::is_url(&destination) && !destination.chars().any(char::is_control) {
+            if message == WM_LBUTTONUP
+                && let Err(error) = shell_open(self.window, OsStr::new(&destination))
+            {
+                self.show_error(error);
+            }
+            return true;
+        }
+        let Some((path, position)) = local_target(&destination) else {
             return false;
         };
         let doc = &self.documents[index];
@@ -140,52 +154,115 @@ pub(in crate::app) fn local_target(url: &str) -> Option<(PathBuf, Option<(usize,
     Some((local.to_path_buf(), line.or(position)))
 }
 
-pub(in crate::app) struct Preview(String);
+#[derive(Default)]
+pub(in crate::app) struct Preview {
+    body: String,
+    inserts: Vec<(usize, Insert)>,
+    table_bytes: usize,
+    pub(super) pictures: HashMap<String, Picture>,
+    width: Cell<i32>,
+}
+
+enum Insert {
+    Row { columns: usize, header: bool },
+    Image(Image),
+}
 
 impl Preview {
     pub fn parse(source: &str) -> io::Result<Self> {
-        Self::parse_with_colors(source, false)
-    }
-
-    pub fn parse_colored(source: &str) -> io::Result<Self> {
-        Self::parse_with_colors(source, true)
-    }
-
-    fn parse_with_colors(source: &str, color_code: bool) -> io::Result<Self> {
         if source.len() > model::MAX_INPUT {
             return Err(io::Error::other(i18n::text("markdown.too_large")));
         }
-        let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-        let mut renderer = Renderer {
-            color_code,
-            ..Renderer::default()
-        };
-        for event in Parser::new_ext(source, options) {
+        let mut renderer = Renderer::default();
+        for event in Parser::new_ext(source, text::MARKDOWN_OPTIONS) {
             renderer.event(event);
-            if renderer.body.len() > model::MAX_OUTPUT {
+            if renderer.body.len() + renderer.table_bytes > model::MAX_OUTPUT
+                || renderer.inserts.len() > 32768
+            {
                 return Err(io::Error::other(i18n::text("markdown.too_large")));
             }
         }
-        Ok(Self(renderer.body))
+        Ok(Self {
+            body: renderer.body,
+            inserts: renderer.inserts,
+            table_bytes: renderer.table_bytes,
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn sources(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.inserts
+            .iter()
+            .filter_map(|(_, insert)| {
+                if let Insert::Image(image) = insert
+                    && seen.insert(&image.src)
+                {
+                    Some(image.src.clone())
+                } else {
+                    None
+                }
+            })
+            .take(48)
+            .collect()
+    }
+
+    pub(in crate::app) fn write_body(&self, out: &mut String, width: i32) {
+        let mut offset = 0;
+        let mut cell_width = width;
+        let mut budget = model::MAX_OUTPUT.saturating_sub(self.body.len() + self.table_bytes);
+        for (at, insert) in &self.inserts {
+            out.push_str(&self.body[offset..*at]);
+            offset = *at;
+            match insert {
+                Insert::Row { columns, header } => {
+                    // Give the row labels more room in multi-column comparison tables.
+                    let extra = i32::from(*columns >= 4);
+                    let unit = width / (*columns as i32 * 2 + extra);
+                    cell_width = (2 * unit - 180).max(90);
+                    out.push_str(r"{\trowd\trleft0\trgaph80");
+                    for column in 1..=*columns {
+                        out.push_str(r"\clvertalc\clbrdrt\brdrs\brdrw10\brdrcf5\clbrdrl\brdrs\brdrw10\brdrcf5\clbrdrb\brdrs\brdrw10\brdrcf5\clbrdrr\brdrs\brdrw10\brdrcf5");
+                        if *header {
+                            out.push_str(r"\clcbpat4");
+                        }
+                        let _ = write!(out, r"\cellx{}", (2 * column as i32 + extra) * unit);
+                    }
+                }
+                Insert::Image(image) => {
+                    let available = if image.in_table { cell_width } else { width };
+                    let picture = self.pictures.get(&image.src);
+                    image.write(out, picture, available, &mut budget);
+                }
+            }
+        }
+        out.push_str(&self.body[offset..]);
     }
 
     pub fn show(&self, editor: Handle, palette: Paint) -> io::Result<()> {
+        let width = self.width.get();
         let mut rtf = document(palette);
-        rtf.reserve(self.0.len() + 1);
-        rtf.push_str(&self.0);
+        rtf.reserve(self.body.len() + 1);
+        self.write_body(&mut rtf, if width == 0 { 9600 } else { width });
         rtf.push('}');
         let range = selection(editor);
         let mut scroll = Point::default();
         send(editor, EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
         send(editor, EM_SETTARGETDEVICE, 0, 0);
+        // Rich Edit drops embedded pictures when streaming into a read-only control.
+        send(editor, EM_SETREADONLY, 0, 0);
         let result = set_editor_rtf(editor, &rtf);
+        send(editor, EM_SETREADONLY, 1, 0);
         select(editor, range.start, range.end);
         send(editor, EM_SETSCROLLPOS, 0, &scroll as *const _ as isize);
         result
     }
 
-    pub fn body(&self) -> &str {
-        &self.0
+    pub(super) fn fit(&self, editor: Handle, pixels: i32, palette: Paint) {
+        let width = ((pixels * 1440 / palette.dpi) - 360).clamp(720, 30000);
+        if !self.inserts.is_empty() && self.width.replace(width) != width {
+            let _ = self.show(editor, palette);
+        }
     }
 }
 
@@ -217,10 +294,16 @@ pub(in crate::app) fn document(palette: Paint) -> String {
 #[derive(Default)]
 struct Renderer {
     body: String,
+    inserts: Vec<(usize, Insert)>,
+    table_bytes: usize,
+    alignments: Vec<Alignment>,
+    column: usize,
+    header: bool,
+    image: Option<Image>,
+    html_block: Option<String>,
     lists: Vec<Option<u64>>,
     quotes: usize,
     paragraph: bool,
-    color_code: bool,
     code_language: Option<Language>,
     file_link: bool,
 }
@@ -249,8 +332,49 @@ impl Renderer {
     }
 
     fn event(&mut self, event: Event<'_>) {
+        if let Some(image) = &mut self.image {
+            match event {
+                Event::Text(text) | Event::Code(text) => image.alt.push_str(&text),
+                Event::End(TagEnd::Image) => {
+                    let image = self.image.take().unwrap();
+                    self.inserts.push((self.body.len(), Insert::Image(image)));
+                }
+                _ => {}
+            }
+            return;
+        }
         match event {
             Event::Start(tag) => match tag {
+                Tag::Table(alignments) => {
+                    self.end_paragraph();
+                    self.alignments = alignments;
+                }
+                Tag::TableHead | Tag::TableRow => {
+                    // Account for the RTF cell borders and widths emitted during layout.
+                    self.table_bytes += 32 + 180 * self.alignments.len();
+                    self.header = matches!(tag, Tag::TableHead);
+                    self.column = 0;
+                    self.inserts.push((
+                        self.body.len(),
+                        Insert::Row {
+                            columns: self.alignments.len(),
+                            header: self.header,
+                        },
+                    ));
+                }
+                Tag::TableCell => {
+                    self.body.push_str(r"{\pard\intbl\sb65\sa65\fs20");
+                    self.body.push_str(match self.alignments.get(self.column) {
+                        Some(Alignment::Center) => r"\qc",
+                        Some(Alignment::Right) => r"\qr",
+                        _ => r"\ql",
+                    });
+                    if self.header {
+                        self.body.push_str(r"\b");
+                    }
+                    self.body.push(' ');
+                    self.column += 1;
+                }
                 Tag::Paragraph => self.begin_paragraph(false),
                 Tag::Heading { level, .. } => {
                     self.begin_paragraph(false);
@@ -263,16 +387,13 @@ impl Renderer {
                 }
                 Tag::CodeBlock(kind) => {
                     self.begin_paragraph(false);
-                    if self.color_code
-                        && let CodeBlockKind::Fenced(info) = kind
-                    {
+                    if let CodeBlockKind::Fenced(info) = kind {
                         self.code_language = Some(fenced_language(&info));
                     }
                     self.body.push_str(r"{\f1\cf3\highlight4 ");
                 }
                 Tag::HtmlBlock => {
-                    self.begin_paragraph(false);
-                    self.body.push_str(r"{\f1\cf3\highlight4 ");
+                    self.html_block = Some(String::new());
                 }
                 Tag::List(start) => {
                     self.end_paragraph();
@@ -291,7 +412,8 @@ impl Renderer {
                 Tag::Strong => self.body.push_str(r"{\b "),
                 Tag::Strikethrough => self.body.push_str(r"{\strike "),
                 Tag::Link { dest_url, .. } => {
-                    self.file_link = local_target(&dest_url).is_some();
+                    self.file_link =
+                        browser::is_url(&dest_url) || local_target(&dest_url).is_some();
                     if self.file_link {
                         let encoded = URL_SAFE_NO_PAD.encode(dest_url.as_bytes());
                         let _ = write!(
@@ -301,12 +423,27 @@ impl Renderer {
                     }
                     self.body.push_str(r"{\ul\cf2 ");
                 }
-                Tag::Image { .. } => self.body.push_str(r"{\i\cf5 ["),
+                Tag::Image { dest_url, .. } => {
+                    self.image = Some(Image::new(&dest_url, !self.alignments.is_empty()));
+                }
                 _ => {}
             },
             Event::End(tag) => match tag {
                 TagEnd::Paragraph | TagEnd::Item => self.end_paragraph(),
-                TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::HtmlBlock => {
+                TagEnd::TableCell => self.body.push_str(r"\cell}"),
+                TagEnd::TableHead | TagEnd::TableRow => self.body.push_str(r"\row}"),
+                TagEnd::Table => {
+                    self.alignments.clear();
+                    self.body.push_str(r"{\pard\fs4\sa80\par}");
+                }
+                TagEnd::HtmlBlock => {
+                    if let Some(html) = self.html_block.take() {
+                        self.begin_paragraph(false);
+                        self.html(&html);
+                        self.end_paragraph();
+                    }
+                }
+                TagEnd::Heading(_) | TagEnd::CodeBlock => {
                     self.code_language = None;
                     self.end_paragraph();
                     self.body.push('}');
@@ -327,10 +464,16 @@ impl Renderer {
                         self.body.push_str("}}");
                     }
                 }
-                TagEnd::Image => self.body.push_str("]}"),
                 _ => {}
             },
-            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+            Event::Html(html) | Event::InlineHtml(html) => {
+                if let Some(block) = &mut self.html_block {
+                    block.push_str(&html);
+                } else {
+                    self.html(&html);
+                }
+            }
+            Event::Text(text) => {
                 if let Some(language) = self.code_language {
                     highlight_code(&mut self.body, &text, language);
                 } else {
@@ -354,6 +497,29 @@ impl Renderer {
                     .push_str(if checked { r"\u9745?\~" } else { r"\u9744?\~" });
             }
             _ => {}
+        }
+    }
+
+    fn html(&mut self, html: &str) {
+        let fragment = scraper::Html::parse_fragment(html);
+        for node in fragment.tree.nodes() {
+            match node.value() {
+                scraper::Node::Element(element) if element.name() == "img" => {
+                    let mut image = Image::new(
+                        element.attr("src").unwrap_or_default(),
+                        !self.alignments.is_empty(),
+                    );
+                    image.alt = element.attr("alt").unwrap_or_default().to_owned();
+                    image.width = element.attr("width").and_then(pictures::dimension);
+                    image.height = element.attr("height").and_then(pictures::dimension);
+                    self.inserts.push((self.body.len(), Insert::Image(image)));
+                }
+                scraper::Node::Element(element) if element.name() == "br" => {
+                    self.body.push_str(r"\line ");
+                }
+                scraper::Node::Text(text) => escape(&mut self.body, text.trim_matches('\n')),
+                _ => {}
+            }
         }
     }
 }
@@ -406,4 +572,146 @@ pub(in crate::app) fn escape(output: &mut String, text: &str) {
             _ => {}
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn github_readme_renders_images_links_and_aligned_table_cells() -> io::Result<()> {
+    let _ole = Ole::init()?;
+    let class = "MakerMarkdownReadmeTest";
+    setup(class, window_proc)?;
+    chrome::register()?;
+    let window = main_window(class)?;
+    let mut app = App::new(window)?;
+    let dir = std::env::temp_dir().join(format!("maker-readme-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let icon = dir.join("icon 1.png");
+    image::RgbImage::from_pixel(40, 25, image::Rgb([245, 5, 15]))
+        .save(&icon)
+        .map_err(io::Error::other)?;
+    let source = r#"<img width="1200" height="750" src="icon%201.png" alt="screenshot" />
+
+## Official Docs
+
+1. [Official Docs](https://example.com/)
+2. More
+
+## Comparison Chart
+
+Application Name | <img width="48" alt="" src="icon%201.png"> Quantum | Beta
+--- | :---: | ---:
+Linux | ☑ | ✕ |
+Memory | **512 MB** | 31 MB |
+Text | left\|right | ![missing](missing.png)
+
+![icon](icon%201.png)
+
+After table
+"#;
+    let tokens = text::highlighting(source, Language::Markdown);
+    for (part, color) in [
+        ("img", Color::Markup),
+        ("width", Color::Property),
+        ("[Official Docs](https://example.com/)", Color::Function),
+        ("--- | :---: | ---:", Color::Markup),
+        ("|", Color::Markup),
+    ] {
+        assert!(
+            tokens
+                .iter()
+                .any(|token| token.color == color && &source[token.start..token.end] == part),
+            "missing highlight for {part}"
+        );
+    }
+    app.add_document(
+        Some(dir.join("README.md")),
+        "README.md".into(),
+        source,
+        Encoding::default(),
+    )?;
+    let index = app.active.unwrap();
+    let editor = app.documents[index].editor;
+    app.change_document_data_mode(index, ViewMode::Markdown)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    loop {
+        app.complete_data_view(editor);
+        if app.documents[index]
+            .data_view
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_none()
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let view = app.documents[index].data_view.as_ref().unwrap();
+    let preview = view.markdown.as_ref().unwrap();
+    let mut rtf = String::new();
+    preview.write_body(&mut rtf, 13500);
+    assert_eq!(rtf.matches(r"\pngblip").count(), 3);
+    assert!(rtf.contains(r"\picwgoal720\pichgoal450"));
+    assert!(rtf.contains(r"\picwgoal13500\pichgoal8438"));
+    assert!(rtf.contains(r"\qc\b ") && rtf.contains(r"\qr\b "));
+    assert!(rtf.contains(&URL_SAFE_NO_PAD.encode("https://example.com/")));
+    assert_eq!(rtf.matches(r"\trowd").count(), 4);
+    let edit = view.pretty;
+    let text = editor_visible_text(edit);
+    for expected in [
+        "Quantum",
+        "Linux",
+        "☑",
+        "✕",
+        "512 MB",
+        "left|right",
+        "[missing]",
+        "After table",
+    ] {
+        assert!(text.contains(expected), "{text:?}");
+    }
+    assert!(!text.contains("<img") && !text.contains("---") && !text.contains("screenshot"));
+    let raw = editor_raw_utf16(edit);
+    let at = |s: &str| {
+        let word: Vec<_> = s.encode_utf16().collect();
+        let offset = raw
+            .windows(word.len())
+            .position(|window| window == word)
+            .unwrap();
+        let mut p = Point::default();
+        send(
+            edit,
+            EM_POSFROMCHAR,
+            &mut p as *mut _ as usize,
+            offset as isize,
+        );
+        (p.x, p.y)
+    };
+    let linux = at("Linux");
+    let check = at("☑");
+    let cross = at("✕");
+    // Fallback symbol fonts can have different ascenders on the same baseline.
+    let tolerance = app.px(5);
+    assert!((linux.1 - check.1).abs() <= tolerance);
+    assert!((check.1 - cross.1).abs() <= tolerance);
+    assert!(
+        linux.0 < check.0 && check.0 < cross.0,
+        "{linux:?} {check:?} {cross:?}"
+    );
+    assert!(at("Memory").1 > linux.1);
+    let pixel = rendered_pixel(Point { x: 30, y: 30 }, |dc| {
+        send(edit, WM_PRINTCLIENT, dc as usize, 4);
+    })?;
+    assert_eq!(raw.iter().filter(|&&unit| unit == 0xfffc).count(), 3);
+    assert!(editor_read_only(edit));
+    assert_eq!(pixel, 0x0f05f5);
+    preview.fit(edit, app.px(450), PAINT.get().unwrap());
+    assert!(at("Linux").1 < linux.1);
+    assert!(at("✕").0 < cross.0);
+    assert_eq!(editor_text(editor), source);
+    drop(app);
+    unsafe { DestroyWindow(window) };
+    fs::remove_file(icon)?;
+    fs::remove_dir(dir)
 }

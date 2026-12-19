@@ -779,7 +779,7 @@ impl App {
         Ok(())
     }
 
-    fn rebase_explorer_paths(&mut self, before: &Path, after: &Path) {
+    pub(super) fn rebase_explorer_paths(&mut self, before: &Path, after: &Path) {
         self.explorer.archive.reset();
         for index in 0..self.documents.len() {
             if self.documents[index]
@@ -836,6 +836,11 @@ impl App {
                 *path = updated;
             }
         }
+        for path in &mut self.explorer.selected {
+            if let Some(updated) = rebase(path, before, after) {
+                *path = updated;
+            }
+        }
         self.rebase_terminal_paths(|path| rebase(path, before, after));
         self.layout();
     }
@@ -850,7 +855,7 @@ pub(super) fn row_path(item: &ListItem) -> Option<&Path> {
     }
 }
 
-fn rebase(path: &Path, before: &Path, after: &Path) -> Option<PathBuf> {
+pub(super) fn rebase(path: &Path, before: &Path, after: &Path) -> Option<PathBuf> {
     for candidate in path.ancestors() {
         if same_path(candidate, before) {
             let rest = path.strip_prefix(candidate).ok()?;

@@ -605,7 +605,7 @@ impl App {
                         if let Err(error) = result {
                             app.show_error(error);
                         }
-                        run_window(app, false)?;
+                        run_window(app, false, None)?;
                     } else {
                         unsafe {
                             DestroyWindow(window);

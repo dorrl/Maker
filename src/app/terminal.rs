@@ -24,6 +24,8 @@ pub(super) const CONTEXT_LAST: usize = CONTEXT_SPLIT_BELOW;
 pub(super) const TIMER: usize = 3;
 pub(super) const BODY: usize = 341;
 pub(super) const RENAME: usize = 342;
+const COMPOSER: usize = 343;
+const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 pub(super) const MAX_SPLIT_PANES: usize = 128;
 const CLASS: &str = "MakerTerminalPanel";
 const WM_CHAR: u32 = 0x0102;
@@ -48,6 +50,8 @@ pub(super) struct Tab {
     high_surrogate: Option<u16>,
     drag: Option<BodyDrag>,
     hover: Option<Point>,
+    composer: Handle,
+    shell_prompt: bool,
 }
 
 #[derive(Default)]
@@ -81,6 +85,8 @@ impl Tab {
             high_surrogate: None,
             drag: None,
             hover: None,
+            composer: 0,
+            shell_prompt: false,
         })
     }
 
@@ -105,12 +111,43 @@ impl Tab {
         }
     }
 
-    fn send(&mut self, bytes: Vec<u8>) {
-        if let Some(session) = &self.session {
-            session.clear_prompt();
-            session.send(bytes);
-            self.scroll = 0;
-            self.selection = None;
+    fn send(&mut self, bytes: Vec<u8>) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        session.clear_prompt();
+        if !session.send(bytes) {
+            return false;
+        }
+        self.scroll = 0;
+        self.selection = None;
+        true
+    }
+
+    fn send_key(&mut self, bytes: Vec<u8>) {
+        if bytes.last() == Some(&b'\r') || matches!(bytes.as_slice(), [3] | [4] | [10]) {
+            self.shell_prompt = false;
+        }
+        self.send(bytes);
+    }
+
+    fn native_multiline(&self) -> bool {
+        !self.screen.alternate() && (self.screen.bracketed_paste || self.powershell_multiline())
+    }
+
+    fn powershell_multiline(&self) -> bool {
+        self.shell_prompt
+            && self
+                .session
+                .as_ref()
+                .is_some_and(Session::multiline_editing)
+    }
+
+    pub(super) fn input_focus(&self, body: Handle) -> Handle {
+        if self.composer != 0 {
+            self.composer
+        } else {
+            body
         }
     }
 
@@ -162,6 +199,7 @@ impl Tab {
         if updated {
             self.link_revision = self.link_revision.wrapping_add(1);
         }
+        self.shell_prompt |= self.session.as_ref().is_some_and(Session::at_prompt);
         updated
     }
 
@@ -267,11 +305,27 @@ impl Panel {
         };
     }
 
-    fn pane_size(&self, body: Handle, dpi: i32) -> Size {
+    fn pane_size(&self, body: Handle, dpi: i32, composing: bool) -> Size {
         let rect = bounds(body);
+        let height = if composing {
+            self.composer_rect(rect, dpi).top
+        } else {
+            rect.height()
+        };
         Size::new(
             (rect.width() - 26 * dpi / 96) / self.cell.x,
-            (rect.height() - 12 * dpi / 96) / self.cell.y,
+            (height - 12 * dpi / 96) / self.cell.y,
+        )
+    }
+
+    fn composer_rect(&self, area: Rect, dpi: i32) -> Rect {
+        let inset = 6 * dpi / 96;
+        let height = (5 * self.cell.y + 2 * inset).min((area.height() - inset).max(0) / 2);
+        Rect::from_size(
+            area.left + inset,
+            area.bottom - height - inset,
+            (area.width() - 2 * inset).max(0),
+            height,
         )
     }
 }
@@ -614,7 +668,7 @@ impl App {
     }
 
     pub(super) fn new_terminal_body(&self) -> io::Result<Handle> {
-        child(self.window, BODY, CLASS, "", WS_TABSTOP)
+        child(self.window, BODY, CLASS, "", WS_TABSTOP | WS_CLIPCHILDREN)
     }
 
     pub(super) fn attach_terminal(
@@ -625,6 +679,9 @@ impl App {
         group: usize,
         replace: Option<usize>,
     ) -> usize {
+        if tab.composer != 0 {
+            unsafe { SetParent(tab.composer, body) };
+        }
         let mut doc = Document::new(
             body,
             group,
@@ -664,7 +721,9 @@ impl App {
         let command = build::in_directory(&directory, &script)?;
         let ready = |doc: &Document| {
             doc.terminal.as_ref().is_some_and(|tab| {
-                tab.can_reuse && tab.session.as_ref().is_some_and(Session::at_prompt)
+                tab.composer == 0
+                    && tab.can_reuse
+                    && tab.session.as_ref().is_some_and(Session::at_prompt)
             })
         };
         let existing = self
@@ -678,6 +737,7 @@ impl App {
             if session.send(format!("{command}\r").into_bytes()) {
                 tab.scroll = 0;
                 tab.selection = None;
+                tab.shell_prompt = false;
                 self.activate(index, true);
                 repaint(self.documents[index].editor);
                 return Ok(());
@@ -705,6 +765,19 @@ impl App {
                 && pane.height() > 0;
             if visible {
                 place(doc.editor, pane.left, pane.top, pane.width(), pane.height());
+                if let Some(tab) = &doc.terminal
+                    && tab.composer != 0
+                {
+                    let area = self.terminal.composer_rect(bounds(doc.editor), self.dpi);
+                    place(
+                        tab.composer,
+                        area.left,
+                        area.top,
+                        area.width(),
+                        area.height(),
+                    );
+                    set_font(tab.composer, self.terminal.font);
+                }
             }
             show(doc.editor, visible);
         }
@@ -717,7 +790,9 @@ impl App {
         });
         for doc in &mut self.documents {
             if let Some(tab) = doc.terminal.as_mut().filter(|_| is_shown(doc.editor)) {
-                let size = self.terminal.pane_size(doc.editor, self.dpi);
+                let size = self
+                    .terminal
+                    .pane_size(doc.editor, self.dpi, tab.composer != 0);
                 if tab.screen.shape() != (size.cols as usize, size.rows as usize) {
                     tab.resize(size);
                     repaint(doc.editor);
@@ -841,6 +916,46 @@ impl App {
             return Some(false);
         }
         let KeyModifiers { ctrl, shift, alt } = modifiers;
+        if ctrl && !alt && key == 0xc0 {
+            self.command(if shift { NEW } else { TOGGLE });
+            return Some(true);
+        }
+        let workbench_key = ctrl
+            && !alt
+            && matches!(
+                key,
+                9 | 0x21
+                    | 0x22
+                    | 0x54
+                    | 0x57
+                    | 0x73
+                    | 0xbc
+                    | 0xdc
+                    | 0xbb
+                    | 0x6b
+                    | 0xbd
+                    | 0x6d
+                    | 0x60
+            );
+        if let Some(index) = self.documents.iter().position(|doc| {
+            target != 0
+                && doc
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|tab| tab.composer == target)
+        }) {
+            match key {
+                13 if !alt && !ctrl && !shift => self.finish_terminal_composition(index, true),
+                13 if !alt && !ctrl => replace_selection(target, "\n"),
+                0x1b if !alt => self.finish_terminal_composition(index, false),
+                0x56 if ctrl && !alt => self.paste_terminal(index),
+                0x2d if shift && !alt => self.paste_terminal(index),
+                0x71 if !ctrl && !shift && !alt => self.start_terminal_rename(index),
+                _ if workbench_key => return None,
+                _ => return Some(false),
+            }
+            return Some(true);
+        }
         if !ctrl && !alt && (key == 0x5d || shift && key == 0x79) {
             if let Some(index) = self.terminal_document(target) {
                 self.open_terminal_context(index, None, false);
@@ -856,10 +971,6 @@ impl App {
                 return Some(true);
             }
         }
-        if ctrl && !alt && key == 0xc0 {
-            self.command(if shift { NEW } else { TOGGLE });
-            return Some(true);
-        }
         if !ctrl && !shift && !alt && key == 0x71 {
             let index = self.terminal_document(target).or_else(|| {
                 self.chrome
@@ -872,6 +983,29 @@ impl App {
             }
         }
         let index = self.terminal_document(target)?;
+        if key == 13
+            && shift
+            && !ctrl
+            && !alt
+            && !self.documents[index]
+                .terminal
+                .as_ref()
+                .unwrap()
+                .screen
+                .alternate()
+        {
+            self.extend_terminal_input(index, "\n");
+            return Some(true);
+        }
+        if key == 13
+            && !shift
+            && !ctrl
+            && !alt
+            && self.documents[index].terminal.as_ref().unwrap().composer != 0
+        {
+            self.finish_terminal_composition(index, true);
+            return Some(true);
+        }
         if ctrl && !alt {
             match key {
                 0x43 if shift => {
@@ -882,8 +1016,7 @@ impl App {
                     self.paste_terminal(index);
                     return Some(true);
                 }
-                9 | 0x21 | 0x22 | 0x54 | 0x57 | 0x73 | 0xbc | 0xdc | 0xbb | 0x6b | 0xbd | 0x6d
-                | 0x60 => return None,
+                _ if workbench_key => return None,
                 _ => {}
             }
         }
@@ -937,6 +1070,10 @@ impl App {
             return;
         };
         let tab = self.documents[index].terminal.as_mut().unwrap();
+        if tab.composer != 0 {
+            send(tab.composer, WM_CHAR, unit as usize, 0);
+            return;
+        }
         if (0xd800..=0xdbff).contains(&unit) {
             tab.high_surrogate = Some(unit);
             return;
@@ -951,7 +1088,7 @@ impl App {
         };
         if let Some(ch) = value {
             let ch = if ch == '\x08' { '\x7f' } else { ch };
-            tab.send(ch.encode_utf8(&mut [0; 4]).as_bytes().to_vec());
+            tab.send_key(ch.encode_utf8(&mut [0; 4]).as_bytes().to_vec());
             repaint(body);
         }
     }
@@ -972,24 +1109,102 @@ impl App {
         let Some(text) = clipboard_text(self.window) else {
             return;
         };
+        self.paste_terminal_text(index, &text);
+    }
+
+    fn paste_terminal_text(&mut self, index: usize, text: &str) {
         let Some(tab) = self.documents[index].terminal.as_mut() else {
             return;
         };
         let normalized = text
-            .replace("\r\n", "\r")
-            .replace('\n', "\r")
-            .replace(['\x00', '\x1b'], "");
-        if normalized.trim_end_matches('\r').contains('\r') {
-            tab.can_reuse = false;
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace(|ch: char| ch.is_control() && ch != '\n' && ch != '\t', "");
+        if tab.composer != 0 || (normalized.contains('\n') && !tab.screen.alternate()) {
+            self.extend_terminal_input(index, &normalized);
+            return;
         }
-        let paste = if tab.screen.bracketed_paste {
-            let normalized = normalized.replace('\r', "\n");
-            format!("\x1b[200~{normalized}\x1b[201~")
-        } else {
-            normalized
-        };
+        let paste = pty::pending_input(
+            &normalized,
+            tab.screen.bracketed_paste,
+            tab.powershell_multiline(),
+        );
         tab.send(paste.into_bytes());
         repaint(self.documents[index].editor);
+    }
+
+    fn extend_terminal_input(&mut self, index: usize, text: &str) {
+        let doc = &mut self.documents[index];
+        let tab = doc.terminal.as_mut().unwrap();
+        if tab.composer == 0 && tab.native_multiline() {
+            let bytes =
+                pty::pending_input(text, tab.screen.bracketed_paste, tab.powershell_multiline());
+            if tab.send(bytes.into_bytes()) {
+                repaint(doc.editor);
+                return;
+            }
+        }
+        self.compose_terminal_input(index, text);
+    }
+
+    fn compose_terminal_input(&mut self, index: usize, text: &str) {
+        let doc = &mut self.documents[index];
+        let tab = doc.terminal.as_mut().unwrap();
+        if tab.session.is_none() {
+            return;
+        }
+        let body = doc.editor;
+        if tab.composer == 0 {
+            let Ok(input) = child(
+                body,
+                COMPOSER,
+                "RICHEDIT50W",
+                "",
+                WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+            ) else {
+                return;
+            };
+            tab.composer = input;
+            send(input, EM_EXLIMITTEXT, 0, 4 * 1024 * 1024);
+            if let Some(paint) = PAINT.get() {
+                send(input, EM_SETBKGNDCOLOR, 0, paint.terminal_rgb as isize);
+                char_format(input, 0, paint.terminal_foreground, None, None);
+            }
+        }
+        let input = tab.composer;
+        replace_selection(input, text);
+        self.layout_terminal_bodies();
+        self.update_terminal_geometry();
+        show(input, true);
+        unsafe { SetFocus(input) };
+        repaint(body);
+    }
+
+    fn finish_terminal_composition(&mut self, index: usize, submit: bool) {
+        let doc = &mut self.documents[index];
+        let tab = doc.terminal.as_mut().unwrap();
+        if submit {
+            let text = editor_text(tab.composer);
+            let mut bytes = pty::pending_input(
+                &text,
+                tab.screen.bracketed_paste,
+                tab.powershell_multiline(),
+            )
+            .into_bytes();
+            bytes.push(b'\r');
+            if !tab.send(bytes) {
+                return;
+            }
+            tab.shell_prompt = false;
+        }
+        let input = std::mem::take(&mut tab.composer);
+        let body = doc.editor;
+        unsafe {
+            SetFocus(body);
+            DestroyWindow(input);
+        }
+        self.update_terminal_geometry();
+        repaint(body);
     }
 
     fn terminal_scroll(&mut self, index: usize, delta: i32) {
@@ -1321,6 +1536,10 @@ impl App {
 
     fn paint_terminal_body(&self, body: Handle, tab: &Tab, dc: Handle, rect: Rect, palette: Paint) {
         fill_color(dc, rect, palette.terminal_rgb);
+        let mut rect = rect;
+        if tab.composer != 0 {
+            rect.bottom = self.terminal.composer_rect(rect, self.dpi).top;
+        }
         let cell = self.terminal.cell;
         let origin = self.terminal_text_origin(rect);
         let (cols, rows) = tab.screen.shape();
@@ -1553,6 +1772,56 @@ mod tests {
         chrome::register()?;
         register()?;
         App::new(main_window(class)?)
+    }
+
+    #[test]
+    fn cmd_keeps_shift_enter_and_pasted_lines_until_submission() -> io::Result<()> {
+        let _ole = Ole::init()?;
+        let mut app = workbench("MakerTerminalMultilineTest")?;
+        let result = (|| {
+            app.open_terminal_tab(Shell::CommandPrompt, std::env::temp_dir(), None, None, true)?;
+            let index = app.active.unwrap();
+            let body = app.documents[index].editor;
+            let plain = KeyModifiers {
+                ctrl: false,
+                shift: false,
+                alt: false,
+            };
+            let shift = KeyModifiers {
+                shift: true,
+                ..plain
+            };
+            for ch in "set MAKER_FLAVOR=DELAYCHECK".encode_utf16() {
+                app.terminal_char(body, ch);
+            }
+            assert_eq!(app.terminal_key(body, 13, shift), Some(true));
+            let input = app.documents[index].terminal.as_ref().unwrap().composer;
+            assert_ne!(input, 0);
+            app.paste_terminal_text(index, "echo ignored\r\necho MAKER_%MAKER_FLAVOR%");
+            assert_eq!(
+                editor_text(input),
+                "\necho ignored\necho MAKER_%MAKER_FLAVOR%"
+            );
+            for _ in 0..10 {
+                assert!(!app.task_output_contains("MAKER_DELAYCHECK"));
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            assert_eq!(app.terminal_key(input, 13, plain), Some(true));
+            assert_eq!(app.documents[index].terminal.as_ref().unwrap().composer, 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !app.task_output_contains("MAKER_DELAYCHECK") {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "CMD did not execute the submitted lines"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Ok(())
+        })();
+        let window = app.window;
+        drop(app);
+        unsafe { DestroyWindow(window) };
+        result
     }
 
     #[test]

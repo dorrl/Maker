@@ -1349,6 +1349,9 @@ impl App {
             project::Project::attach(view, document.label.clone());
             document.path = Some(path);
             document.label = label;
+            document.disk_stamp = None;
+            document.failed_disk_stamp = None;
+            document.external_change = false;
         }
         view.project.as_mut().unwrap().append(label, start, wave);
         view.update_tracks();
@@ -1413,6 +1416,18 @@ impl App {
             Ok(false) => {}
             Err(error) => self.report(&error.to_string()),
         }
+    }
+
+    pub(super) fn reload_external_audio(&mut self, index: usize, path: &Path) -> io::Result<()> {
+        let state = self.documents[index].audio.as_ref().unwrap().tab_state();
+        let audio = if is_project(path) {
+            project::Project::open(self.window, ProjectData::read(path)?, false, state)?
+        } else {
+            View::new(self.window, open(path)?, false, state)?
+        };
+        self.documents[index].audio = Some(audio);
+        self.queue_audio_output();
+        Ok(())
     }
 
     pub(super) fn add_audio_document(
@@ -1914,6 +1929,9 @@ impl App {
 
     pub(super) fn save_audio(&mut self, index: usize, save_as: bool) -> io::Result<bool> {
         self.finish_audio(index)?;
+        if !save_as && !self.confirm_disk_write(index)? {
+            return Ok(false);
+        }
         let document = &self.documents[index];
         let view = document.audio.as_ref().unwrap();
         if view.is_project() {
@@ -1941,6 +1959,7 @@ impl App {
                     .as_mut()
                     .unwrap()
                     .save_project(document.path.as_deref().unwrap())?;
+                document.capture_disk_stamp();
                 self.audio_changed(index);
                 self.refresh_tab();
                 self.report(i18n::text("ui.saved"));
@@ -1984,6 +2003,8 @@ impl App {
             .to_string_lossy()
             .into_owned();
         document.path = Some(path);
+        document.capture_disk_stamp();
+        self.sync_file_watches();
         self.audio_changed(index);
         self.refresh_tab();
         self.update_status();
@@ -2003,6 +2024,7 @@ impl App {
         let view = View::new(self.window, Wave::blank(), true, TabState::default())?;
         let doc = &mut self.documents[index];
         doc.path = Some(path);
+        doc.capture_disk_stamp();
         doc.audio = Some(view);
         if let Err(error) = self.save_audio(index, false) {
             let doc = &mut self.documents[index];

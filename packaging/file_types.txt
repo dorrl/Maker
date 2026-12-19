@@ -1,0 +1,58 @@
+201 md markdown
+202 txt
+203 log
+204 rst
+205 csv tsv
+206 diff patch
+207 pdf
+211 rs
+212 js mjs cjs
+213 ts mts cts
+214 jsx
+215 tsx
+216 py pyi pyw
+217 java
+218 go
+219 c
+220 h
+221 cpp cxx cc
+222 hpp hxx hh
+223 cs
+224 rb
+225 php
+226 sql
+227 sh bash zsh
+228 ps1
+231 html htm
+232 css
+233 scss
+234 less
+235 json jsonc
+236 yaml yml
+237 toml
+238 xml xaml csproj
+239 ini cfg conf
+240 lock
+251 png
+252 jpg jpeg jfif
+253 webp
+254 bmp
+255 gif
+256 svg
+257 ico
+261 wav
+262 mp3
+263 flac
+264 m4a
+265 wma
+266 aac
+267 sound
+271 mp4 m4v
+272 mov
+273 wmv
+274 avi
+275 mkv
+276 webm
+277 mpg mpeg
+278 m2ts
+279 3gp

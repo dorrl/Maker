@@ -129,6 +129,17 @@ mod tests {
         session.clear_prompt();
         assert!(session.send(b"Write-Host ('MAKER_RE' + 'USED')\r".to_vec()));
         collect_until(&|output| output.contains("MAKER_REUSED") && session.at_prompt());
+        session.clear_prompt();
+        let input = "$value = @'\n\tHi\n'@\nWrite-Host ('MAKER_MULTI' + 'LINE' + [int]$value[0])";
+        assert!(session.multiline_editing());
+        assert!(session.send(pending_input(input, false, true).into_bytes()));
+        std::thread::sleep(Duration::from_millis(180));
+        while let Ok(Event::Data(data)) = session.output.try_recv() {
+            assert!(!String::from_utf8_lossy(&data).contains("MAKER_MULTILINE9"));
+        }
+        assert!(!session.at_prompt());
+        assert!(session.send(b"\r".to_vec()));
+        collect_until(&|output| output.contains("MAKER_MULTILINE9") && session.at_prompt());
         Ok(())
     }
 }
@@ -286,7 +297,7 @@ pub struct Session {
     pub output: Receiver<Event>,
     stop: Arc<AtomicBool>,
     size: Arc<AtomicU32>,
-    prompt: Option<Owned>,
+    prompt: Option<PromptSignals>,
 }
 
 impl Session {
@@ -346,13 +357,19 @@ impl Session {
             && self
                 .prompt
                 .as_ref()
-                .is_some_and(|prompt| unsafe { WaitForSingleObject(prompt.0, 0) == 0 })
+                .is_some_and(|prompt| unsafe { WaitForSingleObject(prompt.ready.0, 0) == 0 })
     }
 
     pub fn clear_prompt(&self) {
         if let Some(prompt) = &self.prompt {
-            unsafe { ResetEvent(prompt.0) };
+            unsafe { ResetEvent(prompt.ready.0) };
         }
+    }
+
+    pub fn multiline_editing(&self) -> bool {
+        self.prompt
+            .as_ref()
+            .is_some_and(|prompt| unsafe { WaitForSingleObject(prompt.multiline.0, 0) == 0 })
     }
 }
 
@@ -484,23 +501,53 @@ fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
 }
 
-fn prompt_signal() -> (Option<Owned>, Option<String>) {
+struct PromptSignals {
+    ready: Owned,
+    multiline: Owned,
+}
+
+fn prompt_signal() -> (Option<PromptSignals>, Option<String>) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!(r"Local\Maker-terminal-{}-{id}", std::process::id());
-    let event = unsafe { CreateEventW(null(), 1, 0, wide(OsStr::new(&name)).as_ptr()) };
-    if event == 0 {
+    let open = |name: &str| unsafe { CreateEventW(null(), 1, 0, wide(OsStr::new(name)).as_ptr()) };
+    let ready = open(&name);
+    if ready == 0 {
         return (None, None);
     }
+    let ready = Owned(ready);
+    let multiline_name = format!("{name}-multiline");
+    let multiline = open(&multiline_name);
+    if multiline == 0 {
+        return (None, None);
+    }
+    let multiline = Owned(multiline);
     let setup = format!(
         "try {{ $global:MakerPromptSignal = [Threading.EventWaitHandle]::OpenExisting('{name}'); \
+         $global:MakerMultilineSignal = [Threading.EventWaitHandle]::OpenExisting('{multiline_name}'); \
          $global:MakerPreviousPrompt = $function:prompt; function global:prompt {{ \
+         if (-not $global:MakerMultilineKey) {{ \
+         try {{ Set-PSReadLineKeyHandler -Chord Ctrl+F12 -Function AddLine -ErrorAction Stop; \
+         Set-PSReadLineKeyHandler -Chord Ctrl+Shift+F12 -ScriptBlock {{ \
+         [Microsoft.PowerShell.PSConsoleReadLine]::Insert([string][char]9) }} -ErrorAction Stop; \
+         [void]$global:MakerMultilineSignal.Set(); $global:MakerMultilineKey = $true }} catch {{}} }}; \
          $makerPrompt = & $global:MakerPreviousPrompt; \
          $makerDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath; \
          [void]$global:MakerPromptSignal.Set(); \
          if ($makerDirectory) {{ [string][char]27 + ']9;9;' + $makerDirectory + [char]7 + $makerPrompt }} else {{ $makerPrompt }} }} }} catch {{}}"
     );
-    (Some(Owned(event)), Some(setup))
+    (Some(PromptSignals { ready, multiline }), Some(setup))
+}
+
+pub(super) fn pending_input(text: &str, bracketed: bool, power_shell: bool) -> String {
+    if bracketed {
+        format!("\x1b[200~{text}\x1b[201~")
+    } else if power_shell {
+        // PSReadLine inserts literal newlines into its command buffer with AddLine.
+        text.replace('\n', "\x1b[24;5~").replace('\t', "\x1b[24;6~")
+    } else {
+        text.replace('\n', "\r")
+    }
 }
 
 fn encode_script(script: &str) -> String {

@@ -3386,18 +3386,7 @@ pub(super) fn icon(dc: Handle, point: Point, code: usize, palette: Paint, dpi: i
     if rect.left < clip.left || rect.right > clip.right {
         return;
     }
-    let (glyph, tone) = match code {
-        4 => ("JS", 2),
-        5 => ("TS", 3),
-        6 => ("Py", 3),
-        7 => ("{}", 2),
-        8 => ("<>", 1),
-        9 => ("≡", 3),
-        11 => (">_", 5),
-        12 => ("# ", 4),
-        13 => ("!", 1),
-        _ => ("□", 0),
-    };
+    let (glyph, tone) = icons::file_marks::glyph(code);
     if folder_shape(code) {
         let folder = (code - 32) / 2;
         let open = !code.is_multiple_of(2);
@@ -3503,31 +3492,12 @@ fn paint_file_mark(dc: Handle, rect: Rect, code: usize, palette: Paint, dpi: i32
             } else {
                 rgb(186, 74, 26)
             };
-            for (x, y, w, h) in [
-                (5, 3, 8, 12),
-                (3, 5, 12, 8),
-                (8, 1, 2, 3),
-                (8, 14, 2, 3),
-                (1, 8, 3, 2),
-                (14, 8, 3, 2),
-                (3, 3, 3, 3),
-                (12, 3, 3, 3),
-                (3, 12, 3, 3),
-                (12, 12, 3, 3),
-            ] {
-                pixel(x, y, w, h, orange);
-            }
-            pixel(5, 5, 8, 8, background);
+            icons::file_marks::rust(pixel, orange, background);
             draw_label(dc, rect, "R", palette.icon_font, orange, true);
         }
         10 => {
             let green = rgb(74, 174, 163);
-            pixel(3, 2, 12, 14, green);
-            pixel(5, 4, 8, 10, background);
-            pixel(6, 5, 2, 2, green);
-            for (x, y, w, h) in [(6, 12, 6, 1), (7, 11, 5, 1), (9, 10, 3, 1), (10, 9, 2, 1)] {
-                pixel(x, y, w, h, green);
-            }
+            icons::file_marks::image(pixel, green, background);
         }
         15 => {
             let coral = rgb(212, 119, 122);

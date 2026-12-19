@@ -88,9 +88,24 @@ pub(super) fn pane_buttons(
     Ok(buttons)
 }
 
+fn preview_base(doc: &Document, root: Option<&Path>) -> Option<PathBuf> {
+    if doc.language != Language::Markdown || doc.is_preview() {
+        return None;
+    }
+    doc.path
+        .as_deref()
+        .and_then(Path::parent)
+        .or(root)
+        .map(Path::to_owned)
+}
+
 enum Parsed {
     Structured(Model),
-    Markdown(markdown::Preview),
+    Markdown(markdown::Preview, bool),
+    Pictures(
+        std::collections::HashMap<String, markdown::pictures::Picture>,
+        bool,
+    ),
 }
 
 pub(super) struct View {
@@ -112,6 +127,10 @@ pub(super) struct View {
 }
 
 impl View {
+    pub(super) fn editing_tree(&self) -> bool {
+        self.editing.is_some()
+    }
+
     fn new(parent: Handle, settings: &Settings, editable: bool) -> io::Result<Self> {
         let mut controls = Vec::new();
         let mut create = |id, class: &str, text: &str, style| {
@@ -367,7 +386,13 @@ impl View {
             .chain((self.editing.is_some()).then_some(self.list))
     }
 
-    fn start(&mut self, window: Handle, editor: Handle, language: Language) -> io::Result<()> {
+    fn start(
+        &mut self,
+        window: Handle,
+        editor: Handle,
+        language: Language,
+        base: Option<PathBuf>,
+    ) -> io::Result<()> {
         if self.pending.is_some() || self.data.is_some() || self.markdown.is_some() {
             return Ok(());
         }
@@ -388,14 +413,29 @@ impl View {
         thread::Builder::new()
             .name("maker-structured-view".into())
             .spawn(move || {
-                let result = if markdown {
-                    markdown::Preview::parse(&text).map(Parsed::Markdown)
-                } else {
-                    model::parse(&text, language).map(Parsed::Structured)
+                let deliver = |result| {
+                    tx.send(result).is_ok()
+                        && unsafe { PostMessageW(window, READY, editor as usize, 0) != 0 }
                 };
-                if tx.send(result).is_ok() {
-                    unsafe {
-                        PostMessageW(window, READY, editor as usize, 0);
+                if !markdown {
+                    deliver(model::parse(&text, language).map(Parsed::Structured));
+                    return;
+                }
+                match markdown::Preview::parse(&text) {
+                    Ok(preview) => {
+                        let sources = preview.sources();
+                        let load = base.is_some() && !sources.is_empty();
+                        if deliver(Ok(Parsed::Markdown(preview, load)))
+                            && load
+                            && let Some(base) = base
+                        {
+                            markdown::pictures::load(sources, &base, |pictures, done| {
+                                deliver(Ok(Parsed::Pictures(pictures, done)))
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        deliver(Err(error));
                     }
                 }
             })?;
@@ -413,7 +453,12 @@ impl View {
 
     fn receive(&mut self, settings: &Settings) -> Option<io::Result<()>> {
         let parsed = self.pending.as_ref()?.try_recv().ok()?;
-        self.pending = None;
+        if !matches!(
+            parsed,
+            Ok(Parsed::Markdown(_, true) | Parsed::Pictures(_, false))
+        ) {
+            self.pending = None;
+        }
         Some(parsed.and_then(|parsed| {
             match parsed {
                 Parsed::Structured(model) => {
@@ -424,7 +469,15 @@ impl View {
                     self.data = Some(model);
                     self.rebuild(None, 0);
                 }
-                Parsed::Markdown(markdown) => self.markdown = Some(markdown),
+                Parsed::Markdown(markdown, _) => self.markdown = Some(markdown),
+                Parsed::Pictures(pictures, _) => {
+                    if !pictures.is_empty()
+                        && let Some(preview) = &mut self.markdown
+                    {
+                        preview.pictures.extend(pictures);
+                        self.preview_ready = false;
+                    }
+                }
             }
             self.prepare(settings)
         }))
@@ -686,6 +739,27 @@ impl Drop for View {
 }
 
 impl App {
+    pub(super) fn refresh_external_data_view(&mut self, index: usize) {
+        let doc = &mut self.documents[index];
+        let base = preview_base(doc, self.root.as_deref());
+        if let Some(view) = &mut doc.data_view {
+            view.data = None;
+            view.markdown = None;
+            view.pending = None;
+            view.preview_ready = false;
+            if view.mode != ViewMode::Raw
+                && let Err(error) = view
+                    .start(self.window, doc.editor, doc.language, base)
+                    .and_then(|()| view.prepare(&self.settings))
+            {
+                title(view.notice, &error.to_string());
+            }
+        }
+        if let Some(view) = &mut doc.image {
+            view.reload_external_svg();
+        }
+    }
+
     fn replace_structured_source(&mut self, index: usize, text: &str) {
         let editor = self.documents[index].editor;
         let previous = selection(editor);
@@ -987,9 +1061,10 @@ impl App {
                     !doc.is_preview() && doc.language != Language::Markdown,
                 )?);
             }
+            let base = preview_base(doc, self.root.as_deref());
             if let Some(view) = doc.data_view.as_mut() {
                 if mode != ViewMode::Raw {
-                    view.start(self.window, doc.editor, doc.language)?;
+                    view.start(self.window, doc.editor, doc.language, base)?;
                 }
                 let previous = std::mem::replace(&mut view.mode, mode);
                 if mode != ViewMode::Raw
@@ -1051,7 +1126,15 @@ impl App {
         for (index, doc) in self.documents.iter().enumerate() {
             if let Some(view) = &doc.data_view {
                 let visible = self.group_document(doc.group) == Some(index);
-                view.layout(visible.then(|| self.pane_content(doc.group)), self.dpi);
+                let area = visible.then(|| self.pane_content(doc.group));
+                view.layout(area, self.dpi);
+                if !self.layout_resizing
+                    && view.mode == ViewMode::Markdown
+                    && let (Some(area), Some(preview), Some(palette)) =
+                        (area, &view.markdown, PAINT.get())
+                {
+                    preview.fit(view.pretty, area.width() - self.px(8), palette);
+                }
             }
         }
     }

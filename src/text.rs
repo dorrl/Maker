@@ -304,7 +304,7 @@ pub fn files(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn skipped_directory(name: &str) -> bool {
+pub(crate) fn skipped_directory(name: &str) -> bool {
     matches!(
         name,
         ".git" | ".hg" | "node_modules" | "target" | ".venv" | "__pycache__" | "dist" | "build"
@@ -507,7 +507,94 @@ pub fn tokens(text: &str, lang: Language) -> Vec<Token> {
     language_tokens(text, lang, false)
 }
 
+pub const MARKDOWN_OPTIONS: pulldown_cmark::Options = pulldown_cmark::Options::ENABLE_TABLES
+    .union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH)
+    .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
+
+fn markdown_tokens(source: &str) -> Vec<Token> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut tokens = Vec::new();
+    let mut next = 0;
+    let mut header = false;
+    for (event, span) in Parser::new_ext(source, MARKDOWN_OPTIONS).into_offset_iter() {
+        if matches!(event, Event::End(TagEnd::TableHead)) {
+            header = false;
+        }
+        if span.start < next || span.is_empty() {
+            continue;
+        }
+        let text = &source[span.clone()];
+        let start = span.start;
+        let (length, color) = match event {
+            Event::Start(Tag::Heading { .. }) | Event::Rule => {
+                (text.trim_end().len(), Color::Markup)
+            }
+            Event::Start(Tag::Item) => (
+                text.find(char::is_whitespace).unwrap_or(text.len()),
+                Color::Keyword,
+            ),
+            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => (text.len(), Color::Function),
+            Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => (text.len(), Color::String),
+            Event::TaskListMarker(_) => (text.len(), Color::Literal),
+            Event::Text(_) if header => (text.len(), Color::Property),
+            Event::InlineHtml(_) | Event::Html(_) => {
+                for token in language_tokens(text, Language::Html, false) {
+                    tokens.push(Token {
+                        start: start + token.start,
+                        end: start + token.end,
+                        color: token.color,
+                    });
+                }
+                next = span.end;
+                continue;
+            }
+            Event::Start(Tag::TableHead | Tag::TableRow) => {
+                header = matches!(event, Event::Start(Tag::TableHead));
+                if header && let Some(separator) = source[span.end..].lines().next() {
+                    tokens.push(Token {
+                        start: span.end,
+                        end: span.end + separator.len(),
+                        color: Color::Markup,
+                    });
+                }
+                for (i, _) in text.match_indices('|') {
+                    if !text[..i].ends_with('\\') {
+                        tokens.push(Token {
+                            start: start + i,
+                            end: start + i + 1,
+                            color: Color::Markup,
+                        });
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        next = start + length;
+        if next > start {
+            tokens.push(Token {
+                start,
+                end: next,
+                color,
+            });
+        }
+    }
+    tokens.sort_by_key(|token| token.start);
+    let mut end = 0;
+    tokens.retain(|token| {
+        if token.start < end || token.start == token.end {
+            return false;
+        }
+        end = token.end;
+        true
+    });
+    tokens
+}
+
 fn language_tokens(text: &str, lang: Language, jsx: bool) -> Vec<Token> {
+    if lang == Language::Markdown {
+        return markdown_tokens(text);
+    }
     if lang == Language::Plain {
         return Vec::new();
     }
@@ -592,11 +679,6 @@ fn language_tokens(text: &str, lang: Language, jsx: bool) -> Vec<Token> {
         } else if matches!(lang, Language::Html | Language::Xml) && ch == '<' {
             start += markup_tag(tail, start, &mut tokens);
             continue;
-        } else if lang == Language::Markdown
-            && ch == '#'
-            && (start == 0 || text.as_bytes()[start - 1] == b'\n')
-        {
-            Some((tail.find('\n').unwrap_or(tail.len()), Color::Markup))
         } else if identifier(ch) {
             let len = word_len();
             let word = &tail[..len];
