@@ -12,6 +12,7 @@ struct MakerClipboard {
 static FILE_CLIPBOARD: Mutex<Option<MakerClipboard>> = Mutex::new(None);
 
 fn copy_to_clipboard(window: Handle, paths: Vec<PathBuf>) -> bool {
+    editor_input::clear_line_clipboard();
     let private = paths_to_clipboard(window, &paths).is_err();
     *FILE_CLIPBOARD
         .lock()

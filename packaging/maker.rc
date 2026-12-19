@@ -1,1 +1,2 @@
 101 ICON "maker.ico"
+#include "file_types.rc"

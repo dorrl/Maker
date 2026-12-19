@@ -14,8 +14,13 @@ const VOLUME_ENTRY: i32 = 10;
 const VOLUME_SLIDER: i32 = 11;
 const IMPORT_THEME: i32 = 12;
 const OPEN_THEMES: i32 = 13;
-const THEME_ACTION_TOP: i32 = 209;
-const VOLUME_TOP: i32 = 538;
+const ASSOCIATION_STATUS: i32 = 14;
+const TOGGLE_REGISTRATION: i32 = 15;
+const DEFAULT_APPS: i32 = 16;
+const WM_ACTIVATE: u32 = 0x0006;
+const THEME_ACTION_TOP: i32 = 163;
+const VOLUME_TOP: i32 = 455;
+const ASSOCIATION_TOP: i32 = 537;
 const ACTION_TOP: i32 = 604;
 const WINDOW_HEIGHT: i32 = 678;
 const VOLUME: ui::SliderRange = ui::SliderRange {
@@ -41,18 +46,26 @@ thread_local! {
     static FONT_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static CHANGING_FONT_CHOICES: Cell<bool> = const { Cell::new(false) };
     static DISPLAYED_VOLUME: Cell<u32> = const { Cell::new(100) };
+    static DISPLAYED_REGISTRATION: Cell<bool> = const { Cell::new(false) };
     static THEME_FILES: RefCell<Vec<crate::theme::ThemeFile>> = const { RefCell::new(Vec::new()) };
 }
 
 const ROWS: [(i32, i32, &str); 7] = [
-    (LANGUAGE_ROW, 131, "settings.language"),
-    (THEME_ROW, 170, "settings.theme"),
-    (SIDEBAR_ROW, 247, "settings.sidebar"),
-    (FONT_ROW, 335, "settings.font"),
-    (SIZE_ROW, 374, "settings.size"),
-    (WRAP_ROW, 413, "settings.wrap"),
-    (INDENT_ROW, 452, "settings.indent"),
+    (LANGUAGE_ROW, 95, "settings.language"),
+    (THEME_ROW, 129, "settings.theme"),
+    (SIDEBAR_ROW, 197, "settings.sidebar"),
+    (FONT_ROW, 275, "settings.font"),
+    (SIZE_ROW, 309, "settings.size"),
+    (WRAP_ROW, 343, "settings.wrap"),
+    (INDENT_ROW, 377, "settings.indent"),
 ];
+
+fn panel_button(id: i32) -> bool {
+    matches!(
+        id,
+        IMPORT_THEME | OPEN_THEMES | TOGGLE_REGISTRATION | DEFAULT_APPS
+    )
+}
 
 pub(super) fn register() -> io::Result<()> {
     register_class(CLASS, procedure)
@@ -86,7 +99,7 @@ pub(super) fn keyboard(window: Handle, key: i32) -> bool {
     }
     let command = if key == 0x1b || id == CLOSE {
         CLOSE
-    } else if matches!(id, IMPORT_THEME | OPEN_THEMES) {
+    } else if panel_button(id) {
         id
     } else {
         APPLY
@@ -101,28 +114,21 @@ fn paint_settings(dc: Handle, area: Rect, paint: Paint) {
     let px = |n: i32| n * paint.dpi / 96;
     let rect = |x, y, w, h| Rect::from_size(px(x), px(y), px(w), px(h));
     fill(dc, area, paint.background);
-    fill(dc, rect(0, 0, 580, 79), paint.chrome);
-    fill(dc, rect(28, 23, 3, 33), paint.accent_brush);
+    fill(dc, rect(0, 0, 580, 52), paint.chrome);
+    fill(dc, rect(28, 13, 3, 26), paint.accent_brush);
     draw_label(
         dc,
-        rect(43, 12, 500, 35),
+        rect(43, 8, 500, 35),
         i18n::text("settings.title"),
         paint.large_font,
         paint.foreground,
         false,
     );
-    draw_label(
-        dc,
-        rect(44, 47, 500, 20),
-        i18n::text("settings.subtitle"),
-        paint.font,
-        paint.muted,
-        false,
-    );
     for (top, height, key) in [
-        (95, 192, "settings.appearance"),
-        (299, 190, "settings.editor"),
-        (501, 77, "settings.audio"),
+        (63, 170, "settings.appearance"),
+        (243, 170, "settings.editor"),
+        (423, 68, "settings.audio"),
+        (501, 77, "settings.associations"),
     ] {
         fill_rounded(dc, rect(24, top, 515, height), px(5), paint.border_rgb);
         fill_rounded(
@@ -133,7 +139,7 @@ fn paint_settings(dc: Handle, area: Rect, paint: Paint) {
         );
         draw_label(
             dc,
-            rect(39, top + 8, 320, 25),
+            rect(39, top + 4, 320, 25),
             i18n::text(key),
             paint.font,
             paint.accent,
@@ -395,8 +401,40 @@ extern "system" fn checkbox_proc(
     result
 }
 
+fn display_registration(window: Handle, registered: bool) {
+    DISPLAYED_REGISTRATION.set(registered);
+    let (status, action) = if registered {
+        ("settings.registered", "settings.unregister")
+    } else {
+        ("settings.not_registered", "settings.register")
+    };
+    title(
+        field(window, ASSOCIATION_STATUS),
+        &i18n::message(status, &[associations::registered_name().to_owned()]),
+    );
+    title(field(window, TOGGLE_REGISTRATION), i18n::text(action));
+}
+
+fn open_default_apps(window: Handle) -> io::Result<()> {
+    const DEFAULTS: &str = "ms-settings:defaultapps";
+    if DISPLAYED_REGISTRATION.get() {
+        // The app-specific link is available on recent versions of Windows 11.
+        let name = associations::registered_name().replace(' ', "%20");
+        let uri = format!("{DEFAULTS}?registeredAppUser={name}");
+        if shell_open(window, OsStr::new(&uri)).is_ok() {
+            return Ok(());
+        }
+    }
+    shell_open(window, OsStr::new(DEFAULTS))
+        .map_err(|_| io::Error::other(i18n::text("settings.default_apps_error")))
+}
+
 extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize) -> isize {
     match message {
+        WM_ACTIVATE if wp & 0xffff != 0 && field(window, DEFAULT_APPS) != 0 => {
+            // The installer or another Maker window may have changed the registration.
+            display_registration(window, associations::is_registered());
+        }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
             buffered_paint(window, |dc, area| {
@@ -410,8 +448,8 @@ extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize)
             if let Some(paint) = PAINT.get() {
                 let item = unsafe { &*(lp as *const DrawItem) };
                 let id = item.id as i32;
-                if matches!(id, APPLY | CLOSE | IMPORT_THEME | OPEN_THEMES) {
-                    let background = if matches!(id, IMPORT_THEME | OPEN_THEMES) {
+                if matches!(id, APPLY | CLOSE) || panel_button(id) {
+                    let background = if panel_button(id) {
                         paint.panel
                     } else {
                         paint.background
@@ -425,6 +463,13 @@ extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             if let Some(paint) = PAINT.get() {
+                if lp == field(window, ASSOCIATION_STATUS) {
+                    unsafe {
+                        SetTextColor(wp as Handle, paint.foreground);
+                        SetBkColor(wp as Handle, paint.panel_rgb);
+                    }
+                    return paint.panel;
+                }
                 return choice_colors(wp as Handle, paint);
             }
         }
@@ -434,6 +479,24 @@ extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize)
         }
         WM_COMMAND if wp & 0xffff == VOLUME_ENTRY as usize && wp >> 16 == EN_CHANGE as usize => {
             VOLUME.sync_from_input(lp, field(window, VOLUME_SLIDER));
+            return 0;
+        }
+        WM_COMMAND if wp as i32 == TOGGLE_REGISTRATION => {
+            let result = if DISPLAYED_REGISTRATION.get() {
+                associations::unregister()
+            } else {
+                associations::register()
+            };
+            display_registration(window, associations::is_registered());
+            if let Err(error) = result {
+                report_error(window, &error.to_string());
+            }
+            return 0;
+        }
+        WM_COMMAND if wp as i32 == DEFAULT_APPS => {
+            if let Err(error) = open_default_apps(window) {
+                report_error(window, &error.to_string());
+            }
             return 0;
         }
         WM_COMMAND if matches!(wp as i32, IMPORT_THEME | OPEN_THEMES) => {
@@ -576,6 +639,26 @@ impl App {
             let theme = relative_rect(field(window, THEME_ROW), window);
             let sidebar = relative_rect(field(window, SIDEBAR_ROW), window);
             assert!(theme.bottom < buttons[0].top && buttons[0].bottom < sidebar.top);
+            let controls =
+                [ASSOCIATION_STATUS, TOGGLE_REGISTRATION, DEFAULT_APPS].map(|id| field(window, id));
+            assert!(controls.iter().all(|&control| is_shown(control)));
+            let [status, toggle, defaults] = controls.map(|control| relative_rect(control, window));
+            assert!(status.right < toggle.left && toggle.right < defaults.left);
+            assert!(relative_rect(field(window, VOLUME_ENTRY), window).bottom < status.top);
+            assert!(defaults.bottom < relative_rect(field(window, APPLY), window).top);
+            let initial = DISPLAYED_REGISTRATION.get();
+            for (registered, key) in [(false, "settings.register"), (true, "settings.unregister")] {
+                display_registration(window, registered);
+                assert_eq!(caption(controls[1]), i18n::text(key));
+                assert!(caption(controls[0]).contains(associations::registered_name()));
+                with_client_dc(window, |dc| {
+                    for control in controls {
+                        let width = text_width(dc, &caption(control), PAINT.get().unwrap().font);
+                        assert!(width + 8 <= bounds(control).width());
+                    }
+                });
+            }
+            display_registration(window, initial);
             let wrap = field(window, WRAP_ROW);
             let checked = usize::from(self.settings.wrap);
             assert_eq!(send(wrap, GET_CHECK, 0, 0), checked as isize);
@@ -726,6 +809,29 @@ impl App {
             Rect::from_size(449, VOLUME_TOP, 53, 27),
         )?;
         send(input, 0x00c5, 3, 0); // EM_SETLIMITTEXT
+        let status = child(
+            window,
+            ASSOCIATION_STATUS as usize,
+            "STATIC",
+            "",
+            SS_CENTERIMAGE | SS_NOPREFIX,
+        )?;
+        place(
+            status,
+            self.px(42),
+            self.px(ASSOCIATION_TOP),
+            self.px(234),
+            self.px(28),
+        );
+        show(status, true);
+        for (id, x, width) in [(TOGGLE_REGISTRATION, 284, 94), (DEFAULT_APPS, 386, 136)] {
+            add(
+                id,
+                "BUTTON",
+                BS_OWNERDRAW,
+                Rect::from_size(x, ASSOCIATION_TOP, width, 28),
+            )?;
+        }
         add(
             CLOSE,
             "BUTTON",
@@ -756,6 +862,11 @@ impl App {
         VOLUME.sync_from_input(input, track);
         title(field(window, APPLY), i18n::text("settings.apply"));
         title(field(window, CLOSE), i18n::text("settings.close"));
+        title(
+            field(window, DEFAULT_APPS),
+            i18n::text("settings.default_apps"),
+        );
+        display_registration(window, associations::is_registered());
         title(
             field(window, IMPORT_THEME),
             i18n::text("settings.import_theme"),
@@ -824,7 +935,7 @@ impl App {
                 paint.chrome_rgb,
                 paint.foreground,
             );
-            for id in THEME_ROW..=OPEN_THEMES {
+            for id in THEME_ROW..=DEFAULT_APPS {
                 set_font(field(window, id), paint.font);
                 repaint(field(window, id));
             }

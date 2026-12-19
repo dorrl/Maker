@@ -925,6 +925,14 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn reload_external_video(&mut self, index: usize, size: u64) -> io::Result<()> {
+        let doc = &mut self.documents[index];
+        let playback = doc.video.as_ref().unwrap().saved();
+        let view = View::new(self.window, playback, size == 0)?;
+        doc.video = Some(Box::new(view));
+        Ok(())
+    }
+
     pub(super) fn add_video_document(
         &mut self,
         path: PathBuf,

@@ -339,7 +339,7 @@ fn svg_fonts() -> &'static Arc<usvg::fontdb::Database> {
     &FONTS
 }
 
-fn parse_svg(source: &str) -> io::Result<Arc<usvg::Tree>> {
+pub(super) fn parse_svg(source: &str) -> io::Result<Arc<usvg::Tree>> {
     if source.len() > SVG_SOURCE_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -445,6 +445,12 @@ impl Viewport {
 }
 
 impl View {
+    pub(super) fn reload_external_svg(&mut self) {
+        self.preview = None;
+        self.pending = None;
+        self.failed = false;
+    }
+
     pub fn pdf(parent: Handle, bytes: Vec<u8>, dirty: bool, page: i32) -> io::Result<Self> {
         let mut document = pdf::Document::open(bytes, dirty, page)?;
         let pixels = document.render()?;
@@ -919,6 +925,22 @@ impl View {
             width,
             height,
         )
+    }
+}
+
+impl App {
+    pub(super) fn reload_external_image(&mut self, index: usize, path: &Path) -> io::Result<()> {
+        let old = self.documents[index].image.as_ref().unwrap();
+        let mut view = if let Some(pdf) = &old.pdf {
+            View::pdf(self.window, fs::read(path)?, false, pdf.page())?
+        } else {
+            View::raster(self.window)?
+        };
+        view.zoom = old.zoom;
+        view.offset = old.offset;
+        view.tools.editing = old.tools.editing;
+        self.documents[index].image = Some(view);
+        Ok(())
     }
 }
 

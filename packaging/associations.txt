@@ -1,0 +1,11 @@
+Software\Classes\{id}.{ext}||{type} File
+Software\Classes\{id}.{ext}\DefaultIcon||"{exe}",-{icon}
+Software\Classes\{id}.{ext}\shell\open\command||"{exe}" "%1"
+Software\Classes\{id}.{ext}\Application|ApplicationName|{name}
+Software\Classes\{id}.{ext}\Application|ApplicationIcon|"{exe}",0
+Software\Classes\.{ext}\OpenWithProgids|{id}.{ext}|
+Software\{id}\Capabilities\FileAssociations|.{ext}|{id}.{ext}
+Software\{id}\Capabilities|ApplicationName|{name}
+Software\{id}\Capabilities|ApplicationDescription|Maker code editor
+Software\{id}\Capabilities|ApplicationIcon|"{exe}",0
+Software\RegisteredApplications|{name}|Software\{id}\Capabilities

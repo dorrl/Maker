@@ -105,6 +105,7 @@ pub const EM_REDO: u32 = 0x0400 + 84;
 pub const EM_UNDO: u32 = 0x00c7;
 pub const EM_EXLIMITTEXT: u32 = 0x0400 + 53;
 pub const EM_SETEVENTMASK: u32 = 0x0400 + 69;
+pub const EM_GETEVENTMASK: u32 = 0x0400 + 59;
 pub const EM_SETBKGNDCOLOR: u32 = 0x0400 + 67;
 pub const EM_SETTARGETDEVICE: u32 = 0x0400 + 72;
 pub const EM_SETUNDOLIMIT: u32 = 0x0400 + 82;
@@ -2895,15 +2896,19 @@ pub fn clipboard_image(window: Handle) -> Option<ClipboardImage> {
 }
 
 pub fn copy_text(window: Handle, text: &str) {
+    let _ = try_copy_text(window, text);
+}
+
+pub fn try_copy_text(window: Handle, text: &str) -> bool {
     let text = wide(text);
     unsafe {
         if OpenClipboard(window) == 0 {
-            return;
+            return false;
         }
         let memory = GlobalAlloc(2, text.len() * 2);
+        let mut saved = false;
         if memory != 0 {
             let data: *mut u16 = GlobalLock(memory).cast();
-            let mut saved = false;
             if !data.is_null() {
                 data.copy_from_nonoverlapping(text.as_ptr(), text.len());
                 GlobalUnlock(memory);
@@ -2914,6 +2919,7 @@ pub fn copy_text(window: Handle, text: &str) {
             }
         }
         CloseClipboard();
+        saved
     }
 }
 pub fn set_font(window: Handle, font: Handle) {
@@ -3609,6 +3615,29 @@ pub fn editor_paragraph(window: Handle, position: i32) -> Option<(usize, i32)> {
         };
         (table.release)(range);
         ok.then(|| (index as usize - 1, start))
+    }
+}
+
+pub fn editor_paragraph_range(window: Handle, position: i32) -> Option<Selection> {
+    const TOM_PARAGRAPH: i32 = 4;
+    const TOM_MOVE: i32 = 0;
+    let (index, start) = editor_paragraph(window, position)?;
+    let document = text_document(window)?;
+    let end = editor_size(window) as i32;
+    unsafe {
+        let range = tom_range(document, position);
+        ((*(*document).vtable).release)(document);
+        let range = range?;
+        let table = &*(*range).vtable;
+        let mut next = end;
+        if (table.set_index)(range, TOM_PARAGRAPH, index as i32 + 2, TOM_MOVE) == 0 {
+            (table.get_start)(range, &mut next);
+        }
+        (table.release)(range);
+        Some(Selection {
+            start,
+            end: next.clamp(position, end),
+        })
     }
 }
 

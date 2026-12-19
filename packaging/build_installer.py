@@ -27,6 +27,28 @@ def write_table(work, name, columns, types, keys, rows):
     (work / f"{name[:8]}.idt").write_text(contents, encoding="ascii", newline="\r\n")
 
 
+def association_rows():
+    # Keep the install marker separate from the settings toggle. Windows
+    # Installer owns only the installed ProgIDs, never Maker Portable's.
+    yield ("MakerPath", 1, r"Software\Maker\Installer", "Executable", "[#MakerExe]", "MakerExe")
+    spec = ROOT / "packaging"
+    templates = (spec / "associations.txt").read_text(encoding="ascii").splitlines()
+    types = (spec / "file_types.txt").read_text(encoding="ascii").splitlines()
+    variables = dict(id="Maker", name="Maker", exe="[#MakerExe]")
+    entries = []
+    for line in types:
+        icon, *extensions = line.split()
+        for ext in extensions:
+            entries.extend(row.format(**variables, ext=ext, type=ext.upper(), icon=icon)
+                           for row in templates if "{ext}" in row)
+    entries.extend(row.format(**variables) for row in templates if "{ext}" not in row)
+    for index, row in enumerate(entries):
+        key, name, value = row.split("|")
+        # Format an absent private property as an empty REG_SZ for OpenWithProgids.
+        # A null MSI Value field has special key creation/deletion semantics.
+        yield (f"Association{index}", 1, key, name, value or "[MakerEmpty]", "MakerExe")
+
+
 def write_package_tables(work, version, files):
     def table(name, columns, types, keys, rows):
         write_table(work, name, columns.split(), types.split(), keys.split(), rows)
@@ -80,7 +102,7 @@ def write_package_tables(work, version, files):
               (key, 1, r"Software\Maker\Installer", key, "#1", key)
               for key, _, _, _ in files
           ] + [("ShortcutInstalled", 1, r"Software\Maker\Installer", "StartMenuShortcut",
-                "#1", "MakerShortcut")])
+                "#1", "MakerShortcut"), *association_rows()])
     table("Shortcut", "Shortcut Directory_ Name Component_ Target Arguments Description Hotkey "
           "Icon_ IconIndex ShowCmd WkDir DisplayResourceDLL DisplayResourceId "
           "DescriptionResourceDLL DescriptionResourceId",

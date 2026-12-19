@@ -1,4 +1,5 @@
 mod archive;
+mod associations;
 mod audio_view;
 mod browser;
 mod build;
@@ -9,7 +10,9 @@ mod diagnostics;
 mod dock;
 mod editor_input;
 mod explorer;
+mod external_open;
 mod file_actions;
+mod file_watch;
 mod git;
 mod guide;
 mod gutter;
@@ -344,7 +347,9 @@ struct Document {
     terminal: Option<terminal::Tab>,
     terminal_move: Option<dock::MovingTerminal>,
     codex: Option<codex::Tab>,
-    codex_external_change: bool,
+    disk_stamp: Option<file_watch::Stamp>,
+    failed_disk_stamp: Option<file_watch::Stamp>,
+    external_change: bool,
     build_buttons: build::Buttons,
 }
 
@@ -389,7 +394,9 @@ impl Document {
             terminal: None,
             terminal_move: None,
             codex: None,
-            codex_external_change: false,
+            disk_stamp: None,
+            failed_disk_stamp: None,
+            external_change: false,
         }
     }
 
@@ -603,14 +610,28 @@ struct App {
     settings: Settings,
     pending_chord: bool,
     fresh_window: bool,
+    pending_files: Vec<PathBuf>,
     fullscreen: Option<SavedWindow>,
     video_timer_interval: u32,
+    file_watch: file_watch::Watcher,
     preferences_window: Handle,
     recent_file_list: Handle,
     dpi: i32,
 }
 
 pub fn run() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let fresh_window = args.next_if(|arg| arg == "--new-window").is_some();
+    let paths = args.map(PathBuf::from).collect::<Vec<_>>();
+    let startup = if !fresh_window && external_open::file_request(&paths) {
+        let guard = external_open::Startup::acquire()?;
+        if external_open::forward(&paths)? {
+            return Ok(());
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let _ole = Ole::init()?;
     setup(WINDOW_CLASS, window_proc)?;
     chrome::register()?;
@@ -618,27 +639,36 @@ pub fn run() -> io::Result<()> {
     preferences::register()?;
     let window = main_window(WINDOW_CLASS)?;
     let mut app = App::new(window)?;
-    let mut args = std::env::args_os().skip(1).peekable();
-    app.fresh_window = args.next_if(|arg| arg == "--new-window").is_some();
-    let paths = args.map(PathBuf::from).collect::<Vec<_>>();
-    let maximized = if paths.is_empty() && !app.fresh_window {
+    app.fresh_window = fresh_window;
+    let maximized = if startup.is_some() {
+        // A file-only launch must never overwrite the regular workspace or its drafts.
+        app.detached = true;
+        app.queue_external_files(paths)?;
+        false
+    } else if paths.is_empty() && !fresh_window {
         app.restore_session()
     } else {
         app.open_paths(paths);
         false
     };
-    let result = run_window(app, maximized);
+    let result = run_window(app, maximized, startup);
     dock::wait_for_windows();
     result
 }
 
-fn run_window(mut app: App, maximized: bool) -> io::Result<()> {
+fn run_window(
+    mut app: App,
+    maximized: bool,
+    startup: Option<external_open::Startup>,
+) -> io::Result<()> {
     let window = app.window;
     let _registration = app.dock.register(window);
     let restore_fullscreen = app.fullscreen.is_some();
     app.layout();
     APP.with_borrow_mut(|slot| *slot = Some(app));
     show_main_window(window, maximized);
+    external_open::mark_active(window);
+    drop(startup);
     if restore_fullscreen {
         fullscreen(window, None);
     }
@@ -771,6 +801,7 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
         return 0;
     }
     match message {
+        external_open::COPY_DATA => return unsafe { external_open::receive(window, lp) },
         diagnostics::READY => {
             with_app(|app| app.complete_syntax_check(wp as Handle));
             return 0;
@@ -846,6 +877,9 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             return 0;
         }
         0x0006 => {
+            if wp & 0xffff != 0 {
+                external_open::mark_active(window);
+            }
             with_app(|app| {
                 if wp & 0xffff == 0 {
                     app.close_menu(false);
@@ -857,6 +891,7 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
             });
         }
         WM_DESTROY => {
+            external_open::forget(window);
             with_app(|app| {
                 app.cancel_tab_drag();
                 app.clear_dock();
@@ -965,6 +1000,7 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                 return 0;
             }
             with_app(|app| match wp {
+                external_open::TIMER => app.open_pending_files(),
                 COLOR_TIMER => app.repaint_editor(),
                 codex::TIMER => app.codex_tick(),
                 VIEWPORT_TIMER => app.repaint_viewport(),
@@ -987,6 +1023,7 @@ extern "system" fn window_proc(window: Handle, message: u32, wp: usize, lp: isiz
                     }
                 }
                 git::TIMER => app.git_tick(),
+                file_watch::TIMER => app.file_watch_tick(),
                 tab_cache::TIMER => app.suspend_hidden_tabs(),
                 _ => {}
             });
@@ -1361,14 +1398,17 @@ impl App {
             settings,
             pending_chord: false,
             fresh_window: false,
+            pending_files: Vec::new(),
             fullscreen: None,
             video_timer_interval: 0,
+            file_watch: file_watch::Watcher::default(),
             preferences_window: 0,
             recent_file_list: 0,
             dpi: unsafe { GetDpiForWindow(window) }.max(96) as i32,
         };
         unsafe {
             DragAcceptFiles(window, 1);
+            SetTimer(window, file_watch::TIMER, 110, 0);
         }
         chrome::watch_control(app.list, false);
         app.refresh_locale_labels();
@@ -2093,8 +2133,8 @@ impl App {
                     if let Some(tab) = &doc.codex {
                         return Some(tab.focus());
                     }
-                    if doc.is_terminal() {
-                        return Some(doc.editor);
+                    if let Some(tab) = &doc.terminal {
+                        return Some(tab.input_focus(doc.editor));
                     }
                     if let Some(view) = &doc.image {
                         return Some(view.surface);
@@ -2247,6 +2287,7 @@ impl App {
         doc.image = image;
         doc.audio = audio;
         doc.video = video;
+        doc.capture_disk_stamp();
         let index = self.install_document(doc, replace);
         self.format(index, true);
         self.activate(index, true);
@@ -2257,7 +2298,7 @@ impl App {
     }
 
     fn install_document(&mut self, mut doc: Document, replace: Option<usize>) -> usize {
-        if let Some(index) = replace {
+        let index = if let Some(index) = replace {
             let group = self.documents[index].group;
             doc.group = group;
             if self.editor_panes[group].selected == Some(self.documents[index].editor) {
@@ -2271,7 +2312,9 @@ impl App {
             let index = self.documents.len();
             self.documents.push(doc);
             index
-        }
+        };
+        self.sync_file_watches();
+        index
     }
 
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
@@ -2910,6 +2953,8 @@ impl App {
             .and_then(|view| view.pdf.as_mut())
             .unwrap()
             .saved();
+        document.capture_disk_stamp();
+        self.sync_file_watches();
         self.update_document_dirty(index);
         self.refresh_tab();
         self.update_status();
@@ -2923,29 +2968,23 @@ impl App {
         if self.documents[index].is_terminal() || self.documents[index].codex.is_some() {
             return Ok(false);
         }
-        if !save_as
-            && self.documents[index]
-                .path
-                .as_deref()
-                .is_some_and(|path| self.codex_blocks_save(path))
-        {
-            self.report(i18n::text("codex.wait_save"));
-            return Ok(false);
-        }
         if self.documents[index].video.is_some() {
             self.report(i18n::text("ui.preview.tabs.are.read.only"));
             return Ok(false);
         }
         self.wake_tab(index)?;
         self.pin_tab(index);
+        self.commit_tree_edit(index)?;
+        self.sync_pretty_to_source(index);
         if self.documents[index].audio.is_some() {
             return self.save_audio(index, save_as);
+        }
+        if !save_as && !self.confirm_disk_write(index)? {
+            return Ok(false);
         }
         if self.documents[index].pdf().is_some() {
             return self.save_pdf(index, save_as);
         }
-        self.commit_tree_edit(index)?;
-        self.sync_pretty_to_source(index);
         let document = &self.documents[index];
         if document.is_preview() || document.browser.is_some() {
             self.report(crate::i18n::text("ui.preview.tabs.are.read.only"));
@@ -3014,23 +3053,6 @@ impl App {
             }
             path
         };
-        if self.codex_blocks_save(&path) {
-            self.report(i18n::text("codex.wait_save"));
-            return Ok(false);
-        }
-        if document.codex_external_change
-            && document
-                .path
-                .as_deref()
-                .is_some_and(|saved| same_path(saved, &path))
-            && ui::prompt(
-                self.window,
-                i18n::text("codex.overwrite"),
-                MB_YESNOCANCEL | MB_ICONWARNING,
-            ) != 6
-        {
-            return Ok(false);
-        }
         if self.documents.iter().enumerate().any(|(i, other)| {
             i != index
                 && other
@@ -3119,7 +3141,7 @@ impl App {
         }
         document.path = Some(path);
         document.dirty = false;
-        document.codex_external_change = false;
+        document.capture_disk_stamp();
         if !document.is_raster() {
             document.saved_text = Some(tab_cache::SavedText::capture(editor));
             send(editor, EM_STOPGROUPTYPING, 0, 0);
@@ -3141,6 +3163,7 @@ impl App {
         self.report(crate::i18n::text("ui.saved"));
         self.queue_session_save();
         self.request_git_refresh();
+        self.sync_file_watches();
         Ok(true)
     }
 
@@ -3299,6 +3322,7 @@ impl App {
             self.explorer_top = 0;
         }
         self.root = Some(path);
+        self.sync_file_watches();
         self.files = files;
         self.files_stale = false;
         self.sidebar = true;
@@ -4755,6 +4779,14 @@ impl App {
         }
         if let Some(handled) = self.keyboard_codex(target, key, modifiers) {
             return handled;
+        }
+        if ctrl
+            && !shift
+            && !alt
+            && matches!(key, 0x43 | 0x56 | 0x58)
+            && self.editor_line_clipboard(target, key)
+        {
+            return true;
         }
         if matches!(key, 0x43 | 0x56) && self.workspace_list(target) && ctrl && !alt {
             if let Err(error) = self.file_clipboard(

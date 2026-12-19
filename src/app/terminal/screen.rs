@@ -236,6 +236,10 @@ impl Screen {
     pub fn shape(&self) -> (usize, usize) {
         (self.cols, self.rows)
     }
+
+    pub fn alternate(&self) -> bool {
+        self.normal.is_some()
+    }
     pub fn history(&self) -> usize {
         if self.normal.is_none() {
             self.history.len()

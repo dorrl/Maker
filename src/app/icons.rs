@@ -3,6 +3,8 @@ use resvg::tiny_skia;
 use std::collections::HashMap;
 use tiny_skia::{Paint as Ink, PathBuilder, Pixmap, Stroke, Transform};
 
+pub(super) mod file_marks;
+
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) enum Icon {
     Edit,
@@ -260,8 +262,9 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             path.close();
         }
         Icon::Video => {
-            lines(&[(3., 5.), (21., 5.), (21., 19.), (3., 19.), (3., 5.)]);
-            lines(&[(9.5, 8.5), (15.5, 12.), (9.5, 15.5), (9.5, 8.5)]);
+            for line in file_marks::VIDEO {
+                lines(line);
+            }
         }
         Icon::Stop => {
             filled = true;
@@ -303,8 +306,9 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             path.line_to(15., 16.);
         }
         Icon::Pitch => {
-            lines(&[(11., 17.), (11., 4.), (18., 7.)]);
-            path.push_oval(tiny_skia::Rect::from_xywh(4., 14., 7., 6.)?);
+            lines(file_marks::NOTE);
+            let (x, y, w, h) = file_marks::NOTE_HEAD;
+            path.push_oval(tiny_skia::Rect::from_xywh(x, y, w, h)?);
         }
         Icon::Speed => {
             lines(&[(12., 14.), (17., 9.)]);
@@ -377,9 +381,9 @@ fn render(icon: Icon, size: i32, color: u32) -> Option<AlphaBitmap> {
             lines(&[(13., 15.), (17., 15.)]);
         }
         Icon::Component => {
-            lines(&[(7., 6.), (2., 12.), (7., 18.)]);
-            lines(&[(17., 6.), (22., 12.), (17., 18.)]);
-            lines(&[(13.5, 5.), (10.5, 19.)]);
+            for line in file_marks::COMPONENT {
+                lines(line);
+            }
         }
     }
     if let Some(path) = path.finish() {

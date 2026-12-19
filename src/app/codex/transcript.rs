@@ -40,12 +40,17 @@ impl Speaker {
     }
 }
 
+enum Formatted {
+    Rtf(String),
+    Markdown(markdown::Preview),
+}
+
 struct Entry {
     speaker: Speaker,
     text: String,
     name: String,
     exit: Option<i64>,
-    formatted: OnceCell<String>,
+    formatted: OnceCell<Formatted>,
     path: Option<PathBuf>,
     thumbnail: Option<Rc<attachment::Thumbnail>>,
     sent: bool,
@@ -279,7 +284,18 @@ impl Transcript {
                 pictures.push(picture);
                 continue;
             }
-            let body = entry.formatted.get_or_init(|| format_entry(entry));
+            let body = match entry.formatted.get_or_init(|| format_entry(entry)) {
+                Formatted::Rtf(rtf) => rtf,
+                Formatted::Markdown(preview) => {
+                    document.push_str(r"{\pard\sb100\sa60\b\fs19\cf2 Codex\par}{\f0\fs22\cf1 ");
+                    preview.write_body(
+                        &mut document,
+                        (width * 1440 / palette.dpi - 360).clamp(720, 30000),
+                    );
+                    document.push('}');
+                    continue;
+                }
+            };
             if matches!(entry.speaker, Speaker::User) {
                 let natural_width = entry
                     .text
@@ -407,22 +423,19 @@ fn format_work_row(out: &mut String, entry: &Entry, columns: usize) {
     out.push_str(r"\par}");
 }
 
-fn format_entry(entry: &Entry) -> String {
+fn format_entry(entry: &Entry) -> Formatted {
     let mut out = String::new();
     match entry.speaker {
         Speaker::User => {
             markdown::escape(&mut out, &entry.text);
         }
         Speaker::Assistant => {
-            out.push_str(r"{\pard\sb100\sa60\b\fs19\cf2 Codex\par}{\f0\fs22\cf1 ");
-            if let Ok(preview) = markdown::Preview::parse_colored(&entry.text) {
-                out.push_str(preview.body());
-            } else {
-                out.push_str(r"\pard\sa120 ");
-                markdown::escape(&mut out, &entry.text);
-                out.push_str(r"\par ");
+            if let Ok(preview) = markdown::Preview::parse(&entry.text) {
+                return Formatted::Markdown(preview);
             }
-            out.push('}');
+            out.push_str(r"{\pard\sb100\sa60\b\fs19\cf2 Codex\par}{\pard\f0\fs22\cf1\sa120 ");
+            markdown::escape(&mut out, &entry.text);
+            out.push_str(r"\par}");
         }
         Speaker::Activity(label) => {
             out.push_str(r"{\pard\li105\sb55\sa70\cf5\fs18\brdrl\brdrs\brdrw15\brdrcf4\brsp75 ");
@@ -469,7 +482,7 @@ fn format_entry(entry: &Entry) -> String {
             out.push_str(r"\par}");
         }
     }
-    out
+    Formatted::Rtf(out)
 }
 
 pub(super) fn excerpt(text: &str) -> String {

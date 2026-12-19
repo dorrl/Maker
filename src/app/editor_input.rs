@@ -1,4 +1,116 @@
 use super::*;
+use std::sync::Mutex;
+
+struct LineClipboard {
+    sequence: u32,
+    private_text: Option<String>,
+}
+
+static LINE_CLIPBOARD: Mutex<Option<LineClipboard>> = Mutex::new(None);
+
+fn line_clipboard_text(window: Handle) -> Option<String> {
+    let clipboard = LINE_CLIPBOARD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let copied = clipboard.as_ref()?;
+    if copied.sequence != clipboard_sequence() {
+        return None;
+    }
+    if let Some(text) = &copied.private_text {
+        return Some(text.clone());
+    }
+    let text = clipboard_text(window)?;
+    (copied.sequence == clipboard_sequence()).then_some(text)
+}
+
+pub(super) fn clear_line_clipboard() {
+    LINE_CLIPBOARD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+}
+
+impl App {
+    pub(super) fn editor_line_clipboard(&mut self, editor: Handle, key: i32) -> bool {
+        let Some(index) = self.active else {
+            return false;
+        };
+        let doc = &self.documents[index];
+        let pretty = doc
+            .data_view
+            .as_ref()
+            .and_then(data_view::View::pretty_editor)
+            == Some(editor);
+        if (!pretty && self.editor() != Some(editor)) || (key != 0x43 && editor_read_only(editor)) {
+            return false;
+        }
+        let caret = selection(editor);
+        if caret.start != caret.end {
+            if key != 0x56 {
+                clear_line_clipboard();
+            }
+            return false;
+        }
+        let Some(line) = editor_paragraph_range(editor, caret.start) else {
+            return false;
+        };
+        if key == 0x56 {
+            let Some(text) = line_clipboard_text(self.window) else {
+                return false;
+            };
+            let text = text.replace("\r\n", "\n");
+            self.replace_clipboard_line(index, editor, pretty, line.start, line.start, &text);
+            let position = caret.start + text.encode_utf16().count() as i32;
+            select(editor, position, position);
+            return true;
+        }
+        let mut text = editor_range(editor, line.start, line.end).replace('\n', "\r\n");
+        if !text.ends_with("\r\n") {
+            text.push_str("\r\n");
+        }
+        let copied = try_copy_text(self.window, &text);
+        *LINE_CLIPBOARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(LineClipboard {
+            sequence: clipboard_sequence(),
+            private_text: (!copied).then_some(text),
+        });
+        if key == 0x58 {
+            // Cutting the last line also removes its preceding separator.
+            let start = if line.end == editor_size(editor) as i32
+                && (line.start == line.end || !editor_line_break_before(editor, line.end))
+            {
+                (line.start - 1).max(0)
+            } else {
+                line.start
+            };
+            self.replace_clipboard_line(index, editor, pretty, start, line.end, "");
+        }
+        true
+    }
+
+    fn replace_clipboard_line(
+        &mut self,
+        index: usize,
+        editor: Handle,
+        pretty: bool,
+        start: i32,
+        end: i32,
+        text: &str,
+    ) {
+        self.documents[index].auto_pairs.clear();
+        send(editor, EM_STOPGROUPTYPING, 0, 0);
+        select(editor, start, end);
+        replace_selection(editor, text);
+        send(editor, EM_STOPGROUPTYPING, 0, 0);
+        if pretty {
+            self.pretty_changed(editor);
+        } else {
+            self.changed(editor);
+        }
+        self.update_caret_status();
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Indentation {
@@ -431,6 +543,61 @@ impl App {
         self.update_caret_status();
         true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_clipboard_uses_logical_lines_and_cut_is_undoable() -> io::Result<()> {
+    let _ole = Ole::init()?;
+    let class = "MakerLineClipboardTest";
+    setup(class, window_proc)?;
+    chrome::register()?;
+    let window = main_window(class)?;
+    let result = (|| {
+        let mut app = App::new(window)?;
+        let line = "한🙂 wrapped text ".repeat(20);
+        let source = format!("first\n{line}\nlast");
+        app.add_document(None, "clipboard.txt".into(), &source, Encoding::default())?;
+        let editor = app.editor().unwrap();
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            shift: false,
+            alt: false,
+        };
+        place(editor, 0, 0, 100, 160);
+        let middle = 6 + 120;
+        select(editor, middle, middle);
+        assert_eq!(
+            editor_range(
+                editor,
+                6,
+                editor_paragraph_range(editor, middle).unwrap().end
+            ),
+            format!("{line}\n")
+        );
+        assert!(app.keyboard(editor, 0x43, ctrl));
+        assert_eq!(
+            line_clipboard_text(window).as_deref(),
+            Some(format!("{line}\r\n").as_str())
+        );
+        assert_eq!(selection(editor).start, middle);
+        select(editor, 2, 2);
+        assert!(app.keyboard(editor, 0x56, ctrl));
+        assert_eq!(editor_text(editor), format!("{line}\n{source}"));
+        assert!(app.keyboard(editor, 0x5a, ctrl));
+        assert_eq!(editor_text(editor), source);
+        let end = editor_size(editor) as i32;
+        select(editor, end, end);
+        assert!(app.keyboard(editor, 0x58, ctrl));
+        assert_eq!(line_clipboard_text(window).as_deref(), Some("last\r\n"));
+        assert_eq!(editor_text(editor), format!("first\n{line}"));
+        assert!(app.keyboard(editor, 0x5a, ctrl));
+        assert_eq!(editor_text(editor), source);
+        Ok(())
+    })();
+    clear_line_clipboard();
+    unsafe { DestroyWindow(window) };
+    result
 }
 
 #[cfg(test)]
