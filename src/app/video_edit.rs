@@ -65,6 +65,7 @@ struct Editor {
     facts: Source,
     probe: Option<mpsc::Receiver<io::Result<Source>>>,
     has_facts: bool,
+    source_error: Option<String>,
     time: f64,
     frame: Option<Frame>,
     requested_time: f64,
@@ -172,6 +173,7 @@ impl Editor {
             facts: Source::default(),
             probe: Some(probe),
             has_facts: false,
+            source_error: None,
             time: 0.0,
             frame: None,
             requested_time: -1.0,
@@ -185,10 +187,10 @@ impl Editor {
             job: None,
         };
         editor.layout();
+        editor.status(tr("loading"));
         editor.reload_assets();
         editor.inspector();
         editor.set_busy(false);
-        editor.status(tr("loading"));
         EDITOR.with_borrow_mut(|slot| *slot = Some(editor));
         unsafe { SetTimer(window, TIMER, 60, 0) };
         show(window, true);
@@ -205,13 +207,23 @@ impl Editor {
     }
 
     fn reload_assets(&mut self) {
+        let mut failed = None;
         self.assets = self
             .project
             .clips
             .iter()
-            .map(|clip| render::asset(&self.store, clip).ok().flatten())
+            .map(|clip| match render::asset(&self.store, clip) {
+                Ok(asset) => asset,
+                Err(error) => {
+                    failed.get_or_insert_with(|| format!("{}: {error}", clip.name));
+                    None
+                }
+            })
             .collect();
         self.repaint_preview();
+        if let Some(error) = failed {
+            self.status(&error);
+        }
     }
 
     fn repaint_preview(&mut self) {
@@ -222,7 +234,13 @@ impl Editor {
             },
             |frame| (frame.size, frame.pixels.clone()),
         );
-        let rgba = render::composite(&self.project, &self.assets, self.time, size, pixels);
+        let rgba = render::composite(
+            &self.project,
+            &self.assets,
+            self.preview_time(),
+            size,
+            pixels,
+        );
         let mut bgra = rgba;
         for pixel in bgra.chunks_exact_mut(4) {
             pixel.swap(0, 2);
@@ -238,7 +256,7 @@ impl Editor {
         }
         self.requested_time = self.time;
         let path = self.source.clone();
-        let time = self.time;
+        let time = self.preview_time();
         let source = self.facts;
         let size = source.size(640);
         if time >= source.length {
@@ -260,6 +278,10 @@ impl Editor {
         self.request_frame();
     }
 
+    fn preview_time(&self) -> f64 {
+        self.time.min((self.length() - 0.000_001).max(0.0))
+    }
+
     fn tick(&mut self) -> Option<(Handle, PathBuf)> {
         if let Some(result) = poll(&mut self.probe) {
             match result {
@@ -267,9 +289,16 @@ impl Editor {
                     self.facts = facts;
                     self.has_facts = true;
                     self.status(tr("ready"));
-                    self.request_frame();
+                    self.seek(self.time);
+                    if self.selected.is_none() {
+                        self.inspector();
+                    }
                 }
-                Err(error) => self.status(&error.to_string()),
+                Err(error) => {
+                    let message = error.to_string();
+                    self.status(&message);
+                    self.source_error = Some(message);
+                }
             }
         }
         if let Some(result) = poll(&mut self.frame_job) {
@@ -279,7 +308,12 @@ impl Editor {
                     self.repaint_preview();
                 }
                 Ok(_) => {}
-                Err(error) => self.status(&error.to_string()),
+                Err(error) if self.time == self.requested_time => {
+                    self.frame = None;
+                    self.repaint_preview();
+                    self.status(&error.to_string());
+                }
+                Err(_) => {}
             }
             self.request_frame();
         }
@@ -320,7 +354,12 @@ impl Editor {
         Ok(())
     }
 
-    fn add(&mut self, mut clip: Clip) -> io::Result<()> {
+    fn add(&mut self, clip: Clip) -> io::Result<()> {
+        let asset = render::asset(&self.store, &clip)?;
+        self.add_prepared(clip, asset)
+    }
+
+    fn add_prepared(&mut self, mut clip: Clip, asset: Option<Pixmap>) -> io::Result<()> {
         clip.start = clip.start.min(86_399.0);
         clip.end = clip.end.min(86_400.0).max(clip.start + 0.01);
         let mut next = self.project.clone();
@@ -329,7 +368,8 @@ impl Editor {
         self.project = next;
         self.selected = Some(self.project.clips.len() - 1);
         self.key = 0;
-        self.reload_assets();
+        self.assets.push(asset);
+        self.repaint_preview();
         self.inspector();
         self.status(tr("saved"));
         Ok(())
@@ -340,6 +380,11 @@ impl Editor {
             .extension()
             .and_then(OsStr::to_str)
             .ok_or_else(|| io::Error::other(tr("source_error")))?;
+        let (length, asset) = if audio {
+            (render::audio_length(file)?, None)
+        } else {
+            (3.0, Some(render::image_asset(file)?))
+        };
         let mut input = fs::File::open(file)?;
         let name = self
             .store
@@ -349,28 +394,42 @@ impl Editor {
             file_name(file).into_owned(),
             if audio {
                 Kind::Audio {
-                    asset: name,
+                    asset: name.clone(),
                     offset: 0.0,
                     volume: 1.0,
                     fade: 0.0,
                 }
             } else {
-                Kind::Image { asset: name }
+                Kind::Image {
+                    asset: name.clone(),
+                }
             },
         );
-        if audio && let Some(length) = render::audio_length(file) {
-            clip.end = self.time + length;
+        clip.end = self.time + length;
+        let result = self.add_prepared(clip, asset);
+        if result.is_err() {
+            let _ = fs::remove_file(self.store.asset(&name));
         }
-        self.add(clip)
+        result
     }
 
-    fn render(&mut self, output: PathBuf, preview: bool) -> io::Result<()> {
+    fn check_render_ready(&self) -> io::Result<()> {
         if self.job.is_some() {
             return Err(io::Error::other(tr("finish_render")));
         }
         if !self.has_facts {
-            return Err(io::Error::other(tr("ffmpeg")));
+            return Err(io::Error::other(
+                self.source_error
+                    .as_deref()
+                    .unwrap_or_else(|| tr("loading"))
+                    .to_owned(),
+            ));
         }
+        Ok(())
+    }
+
+    fn render(&mut self, output: PathBuf, preview: bool) -> io::Result<()> {
+        self.check_render_ready()?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicU32::new(0));
         let (stop, activity) = (Arc::clone(&cancelled), Arc::clone(&progress));
@@ -413,6 +472,21 @@ impl App {
             .path
             .clone()
             .ok_or_else(|| io::Error::other(tr("source_error")))?;
+        if let Some(source) = Store::source_for_preview(&path) {
+            let index = if let Some(index) = self.find_open_path(&source) {
+                index
+            } else {
+                self.open_path(&source)?;
+                self.find_open_path(&source)
+                    .ok_or_else(|| io::Error::other(tr("source_error")))?
+            };
+            return Editor::open(
+                self.window,
+                self.documents[index].editor,
+                self.root.as_deref(),
+                source,
+            );
+        }
         Editor::open(self.window, doc.editor, self.root.as_deref(), path)
     }
 
@@ -497,6 +571,18 @@ pub(super) fn rename(
                 after.join(relative)
             };
             editor.store = Store::new(root, &editor.source);
+            if !editor.has_facts {
+                editor.source_error = None;
+                let path = editor.source.clone();
+                match worker(move || render::probe(&path)) {
+                    Ok(probe) => editor.probe = Some(probe),
+                    Err(error) => {
+                        editor.probe = None;
+                        editor.source_error = Some(error.to_string());
+                        editor.status(&error.to_string());
+                    }
+                }
+            }
             editor.requested_time = -1.0;
             editor.request_frame();
             title(
