@@ -205,23 +205,30 @@ impl Project {
         }
         cuts.sort_by(f64::total_cmp);
         cuts.dedup();
-        cuts.windows(2)
-            .map(|pair| {
-                let (start, end) = (pair[0], pair[1]);
-                let rate = self
-                    .clips
-                    .iter()
-                    .rev()
-                    .find_map(|clip| match clip.kind {
-                        Kind::Section { rate, .. } if clip.start <= start && clip.end >= end => {
-                            Some(rate)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(1.0);
-                Segment { start, end, rate }
-            })
-            .collect()
+        let mut segments: Vec<Segment> = Vec::new();
+        for pair in cuts.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            let rate = self
+                .clips
+                .iter()
+                .rev()
+                .find_map(|clip| match clip.kind {
+                    Kind::Section { rate, .. } if clip.start <= start && clip.end >= end => {
+                        Some(rate)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(1.0);
+            if let Some(previous) = segments.last_mut()
+                && previous.rate == rate
+                && start != source_end
+            {
+                previous.end = end;
+            } else {
+                segments.push(Segment { start, end, rate });
+            }
+        }
+        segments
     }
 }
 
@@ -285,6 +292,21 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Project::default()),
             Err(error) => Err(error),
         }
+    }
+
+    pub(super) fn source_for_preview(preview: &Path) -> Option<PathBuf> {
+        let folder = preview.parent()?;
+        if preview.file_name()? != "preview.mp4" || !folder.join("project.json").is_file() {
+            return None;
+        }
+        folder.ancestors().find_map(|ancestor| {
+            let maker = ancestor.parent()?;
+            if ancestor.file_name()? != "video" || maker.file_name()? != ".maker" {
+                return None;
+            }
+            let source = maker.parent()?.join(folder.strip_prefix(ancestor).ok()?);
+            source.is_file().then_some(source)
+        })
     }
 
     pub(super) fn save(&self, project: &Project) -> io::Result<()> {

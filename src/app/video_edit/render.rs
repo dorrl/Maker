@@ -16,6 +16,7 @@ pub(super) struct Source {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) audio: bool,
+    video_index: u64,
 }
 
 impl Source {
@@ -81,7 +82,14 @@ pub(super) fn probe(path: &Path) -> io::Result<Source> {
         .ok_or_else(|| io::Error::other(tr("source_error")))?;
     let video = streams
         .iter()
-        .find(|stream| stream["codec_type"] == "video")
+        .find(|stream| {
+            stream["codec_type"] == "video"
+                && stream["disposition"]["attached_pic"] != 1
+                && stream["disposition"]["timed_thumbnails"] != 1
+        })
+        .ok_or_else(|| io::Error::other(tr("source_error")))?;
+    let video_index = video["index"]
+        .as_u64()
         .ok_or_else(|| io::Error::other(tr("source_error")))?;
     let mut width = video["width"].as_u64().unwrap_or(0) as u32;
     let mut height = video["height"].as_u64().unwrap_or(0) as u32;
@@ -104,28 +112,38 @@ pub(super) fn probe(path: &Path) -> io::Result<Source> {
         width,
         height,
         audio: streams.iter().any(|stream| stream["codec_type"] == "audio"),
+        video_index,
     })
 }
 
-pub(super) fn audio_length(path: &Path) -> Option<f64> {
+pub(super) fn audio_length(path: &Path) -> io::Result<f64> {
     let output = tool("ffprobe")
         .args([
             "-v",
             "error",
-            "-show_entries",
-            "format=duration",
+            "-select_streams",
+            "a:0",
+            "-show_streams",
+            "-show_format",
             "-of",
-            "csv=p=0",
+            "json",
         ])
         .arg(path)
         .output()
-        .ok()?;
-    let value: f64 = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    (output.status.success() && value > 0.0 && project::valid_time(value)).then_some(value)
+        .map_err(launch)?;
+    if !output.status.success() {
+        return Err(io::Error::other(tr("source_error")));
+    }
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let stream = data["streams"]
+        .as_array()
+        .and_then(|streams| streams.first())
+        .ok_or_else(|| io::Error::other(tr("source_error")))?;
+    [&stream["duration"], &data["format"]["duration"]]
+        .into_iter()
+        .filter_map(|value| value.as_str()?.parse::<f64>().ok())
+        .find(|&value| value > 0.0 && project::valid_time(value))
+        .ok_or_else(|| io::Error::other(tr("source_error")))
 }
 
 fn scale((width, height): (u32, u32)) -> String {
@@ -143,42 +161,42 @@ pub(super) fn frame(
     if time >= facts.length {
         return Ok(black(size));
     }
-    let output = tool("ffmpeg")
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-threads",
-            "2",
-            "-ss",
-            &format!("{time:.6}"),
-            "-i",
-        ])
-        .arg(source)
-        .args([
-            "-an",
-            "-sn",
-            "-vf",
-            &scale(size),
-            "-frames:v",
-            "1",
-            "-pix_fmt",
-            "rgba",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .output()
-        .map_err(launch)?;
-    if output.status.success() && output.stdout.len() == frame_bytes(size) {
-        Ok(output.stdout)
-    } else if output.status.success() {
-        Ok(black(size))
-    } else {
-        Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ))
+    // A seek within the last frame's display interval can land past the final frame's timestamp.
+    for seek in ["-accurate_seek", "-noaccurate_seek"] {
+        let output = tool("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-threads", "2", seek, "-ss"])
+            .arg(format!("{time:.6}"))
+            .arg("-i")
+            .arg(source)
+            .args([
+                "-map",
+                &format!("0:{}", facts.video_index),
+                "-an",
+                "-sn",
+                "-vf",
+            ])
+            .arg(scale(size))
+            .args([
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgba",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .map_err(launch)?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ));
+        }
+        if output.stdout.len() == frame_bytes(size) {
+            return Ok(output.stdout);
+        }
     }
+    Err(io::Error::other(tr("source_error")))
 }
 
 fn frame_bytes((width, height): (u32, u32)) -> usize {
@@ -195,17 +213,7 @@ pub(super) fn black(size: (u32, u32)) -> Vec<u8> {
 
 pub(super) fn asset(store: &Store, clip: &Clip) -> io::Result<Option<Pixmap>> {
     let image = match &clip.kind {
-        Kind::Image { asset } => {
-            let mut reader = image::ImageReader::open(store.asset(asset))?.with_guessed_format()?;
-            let mut limits = image::Limits::default();
-            limits.max_alloc = Some(128 * 1024 * 1024);
-            reader.limits(limits);
-            reader
-                .decode()
-                .map_err(io::Error::other)?
-                .thumbnail(1920, 1920)
-                .into_rgba8()
-        }
+        Kind::Image { asset } => return image_asset(&store.asset(asset)).map(Some),
         Kind::Text {
             value,
             family,
@@ -224,6 +232,10 @@ pub(super) fn asset(store: &Store, clip: &Clip) -> io::Result<Option<Pixmap>> {
         }
         _ => return Ok(None),
     };
+    pixmap(image).map(Some)
+}
+
+fn pixmap(image: image::RgbaImage) -> io::Result<Pixmap> {
     let size = IntSize::from_wh(image.width(), image.height())
         .ok_or_else(|| io::Error::other(tr("source_error")))?;
     let mut pixels = image.into_raw();
@@ -233,7 +245,22 @@ pub(super) fn asset(store: &Store, clip: &Clip) -> io::Result<Option<Pixmap>> {
             *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
         }
     }
-    Ok(Pixmap::from_vec(pixels, size))
+    Pixmap::from_vec(pixels, size).ok_or_else(|| io::Error::other(tr("source_error")))
+}
+
+pub(super) fn image_asset(path: &Path) -> io::Result<Pixmap> {
+    const MAX_IMAGE_SIDE: u32 = 1920;
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(io::Error::other)?;
+    let image = if image.width().max(image.height()) > MAX_IMAGE_SIDE {
+        image.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)
+    } else {
+        image
+    };
+    pixmap(image.into_rgba8())
 }
 
 pub(super) fn composite(
@@ -320,20 +347,22 @@ pub(super) fn export(
     cancelled: &AtomicBool,
     progress: &std::sync::atomic::AtomicU32,
 ) -> io::Result<()> {
+    check_cancelled(cancelled)?;
     let size = facts.size(if quick { 640 } else { 3840 });
     let length = project.duration(facts.length);
-    let segments = project.segments(length, facts.length);
+    let segments = render_segments(project, length, facts.length);
     let assets = project
         .clips
         .iter()
         .map(|clip| asset(store, clip))
         .collect::<io::Result<Vec<_>>>()?;
-    let frames = segments
-        .iter()
-        .map(|segment| frame_count(*segment))
-        .sum::<usize>();
-    fs::create_dir_all(&store.0)?;
-    let temp = store.0.join(format!(
+    let frames = segments.iter().map(|(_, count)| count).sum::<usize>();
+    let output = if output.exists() {
+        output.canonicalize()?
+    } else {
+        output.to_owned()
+    };
+    let temp = output.with_file_name(format!(
         ".render-{}-{}.mp4",
         std::process::id(),
         std::time::SystemTime::now()
@@ -341,6 +370,10 @@ pub(super) fn export(
             .unwrap_or_default()
             .as_nanos()
     ));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
     let cleanup = Temp(temp.clone());
     let mut encoder = tool("ffmpeg");
     encoder.args([
@@ -396,11 +429,11 @@ pub(super) fn export(
     });
     let mut done = 0;
     let render = (|| {
-        for segment in segments {
-            let count = frame_count(segment);
+        for (segment, count) in segments {
+            check_cancelled(cancelled)?;
             let mut decoder = if segment.start < facts.length {
                 let filter = format!(
-                    "setpts=(PTS-STARTPTS)/{},fps={FPS},{},tpad=stop_mode=clone:stop_duration=0.1",
+                    "settb=AVTB,tpad=stop_mode=clone:stop_duration=0.2,setpts=(PTS-STARTPTS)/{},fps={FPS},{}",
                     segment.rate,
                     scale(size)
                 );
@@ -416,12 +449,12 @@ pub(super) fn export(
                             "2",
                             "-ss",
                             &format!("{:.6}", segment.start),
-                            "-t",
-                            &format!("{:.6}", segment.end - segment.start),
                             "-i",
                         ])
                         .arg(source)
                         .args([
+                            "-map",
+                            &format!("0:{}", facts.video_index),
                             "-an",
                             "-sn",
                             "-vf",
@@ -445,9 +478,7 @@ pub(super) fn export(
             let mut last = black(size);
             let mut has_frame = false;
             for index in 0..count {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, tr("cancelled")));
-                }
+                check_cancelled(cancelled)?;
                 if let Some(process) = &mut decoder {
                     let mut pixels = vec![0; frame_bytes(size)];
                     match process.0.stdout.as_mut().unwrap().read_exact(&mut pixels) {
@@ -455,14 +486,20 @@ pub(super) fn export(
                             last = pixels;
                             has_frame = true;
                         }
-                        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && has_frame => {
+                        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                            if !process.0.wait()?.success() {
+                                return Err(io::Error::other(tr("source_error")));
+                            }
+                            if !has_frame {
+                                last = frame(source, facts, segment.start, size)?;
+                            }
                             decoder = None;
                         }
                         Err(error) => return Err(error),
                     }
                 }
                 let time = (segment.start + index as f64 * segment.rate / f64::from(FPS))
-                    .min(segment.end - 0.000_001);
+                    .min(segment.start + (segment.end - segment.start) * (1.0 - 1e-9));
                 input.write_all(&composite(project, &assets, time, size, last.clone()))?;
                 done += 1;
                 progress.store((done * 100 / frames.max(1)) as u32, Ordering::Relaxed);
@@ -477,7 +514,13 @@ pub(super) fn export(
     {
         let _ = encoder.0.kill();
     }
-    let status = encoder.0.wait()?;
+    let status = loop {
+        check_cancelled(cancelled)?;
+        if let Some(status) = encoder.0.try_wait()? {
+            break status;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    };
     let detail = log.join().unwrap_or_default();
     if !status.success() && !detail.trim().is_empty() {
         return Err(io::Error::other(detail));
@@ -486,12 +529,38 @@ pub(super) fn export(
     if !status.success() {
         return Err(io::Error::other(tr("export_error")));
     }
-    let mut input = fs::File::open(&cleanup.0)?;
-    text::write_atomically(output, |file| io::copy(&mut input, file).map(|_| ()))
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&cleanup.0)?
+        .sync_all()?;
+    check_cancelled(cancelled)?;
+    fs::rename(&cleanup.0, &output)
 }
 
-fn frame_count(segment: Segment) -> usize {
-    (segment.duration() * f64::from(FPS)).round().max(1.0) as usize
+fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, tr("cancelled")));
+    }
+    Ok(())
+}
+
+fn render_segments(project: &Project, length: f64, source_end: f64) -> Vec<(Segment, usize)> {
+    let mut elapsed = 0.0;
+    let mut frames = 0;
+    let mut planned = Vec::new();
+    let segments = project.segments(length, source_end);
+    for (index, segment) in segments.iter().copied().enumerate() {
+        elapsed += segment.duration();
+        let mut end = (elapsed * f64::from(FPS)).round() as usize;
+        if index + 1 == segments.len() {
+            end = end.max(1);
+        }
+        if end > frames {
+            planned.push((segment, end - frames));
+            frames = end;
+        }
+    }
+    planned
 }
 
 fn audio_filter(
@@ -499,7 +568,7 @@ fn audio_filter(
     facts: Source,
     project: &Project,
     store: &Store,
-    segments: &[Segment],
+    segments: &[(Segment, usize)],
     length: f64,
 ) -> (Vec<OsString>, String) {
     let mut args = Vec::<OsString>::new();
@@ -511,7 +580,7 @@ fn audio_filter(
     ));
     if facts.audio {
         args.extend(["-i".into(), source.as_os_str().to_owned()]);
-        graph.push(format!("[{index}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[original]"));
+        graph.push(format!("[{index}:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo[original]"));
         inputs.push("[original]".into());
         index += 1;
     }
@@ -546,9 +615,14 @@ fn audio_filter(
         index += 1;
     }
     graph.push(format!("{}amix=inputs={}:duration=first:normalize=0,alimiter=limit=0.95:level=0:latency=1,asplit={}[{}]", inputs.concat(), inputs.len(), segments.len(), (0..segments.len()).map(|i| format!("part{i}")).collect::<Vec<_>>().join("][")));
-    for (i, segment) in segments.iter().enumerate() {
+    for (i, (segment, count)) in segments.iter().enumerate() {
         let rate = segment.rate;
-        let mut pace = String::new();
+        // Give atempo enough samples to flush even when a section spans less than a frame.
+        let mut pace = if rate == 1.0 {
+            String::new()
+        } else {
+            ",apad=whole_dur=0.15".into()
+        };
         if rate < 0.5 {
             pace.push_str(&format!(",atempo=0.5,atempo={}", rate / 0.5));
         } else if rate > 2.0 {
@@ -556,8 +630,8 @@ fn audio_filter(
         } else if rate != 1.0 {
             pace.push_str(&format!(",atempo={rate}"));
         }
-        let duration = frame_count(*segment) as f64 / f64::from(FPS);
-        graph.push(format!("[part{i}]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS{pace},apad,atrim=duration={duration:.6}[out{i}]", segment.start, segment.end));
+        let duration = *count as f64 / f64::from(FPS);
+        graph.push(format!("[part{i}]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS{pace},apad,atrim=duration={duration:.6},asetpts=N/SR/TB[out{i}]", segment.start, segment.end));
     }
     graph.push(format!(
         "{}concat=n={}:v=0:a=1[sound]",
